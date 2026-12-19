@@ -1,0 +1,52 @@
+# ETS2 DockPilot
+
+M1 只验证启动、待命、失联恢复和本地诊断。驾驶权始终属于玩家。插件只导出 SCS Telemetry 的初始化与停用入口，无输入设备、画面采集、入库授权或网络服务。后续范围见[开发计划](docs/development-plan.md)。
+
+## 构建和自动验证
+
+在 Windows 10/11 x64 上使用 VS 2022 的 C++ 桌面工具、Windows SDK、CMake 3.22+ 和 Windows PowerShell。下载并解压 [SCS SDK 1.17](https://download.eurotrucksimulator2.com/scs_sdk_1_17.zip)，指向包含 `include/scssdk_telemetry.h` 的目录。构建和运行期间均无需联网。
+
+```powershell
+cmake -S . -B build-vs -G "Visual Studio 17 2022" -A x64 -DSCS_SDK_ROOT=C:/sdk/scs_sdk_1_17
+cmake --build build-vs --config Release --parallel
+ctest --test-dir build-vs -C Release --output-on-failure
+cmake --install build-vs --config Release --prefix build-vs/package
+```
+
+MSVC 使用 C++20、/W4 和 /WX。玩家机器需有 x64 Visual C++ 运行库。测试在构建目录下隔离日志，并使用模拟 SDK 宿主加载真实 DLL。可用 `ctest --test-dir build-vs -C Release -R crash -V` 单独复现。
+
+| 用例 | 操作及观察 |
+|---|---|
+| lifecycle、missing、no_frames | 重复初始化、停用、重载、缺失 EXE，检查单实例、错误提示、延后提示和退出 |
+| crash | 连续四次强制结束真实子进程，检查实例、退出证据、重新待命和重启上限 |
+| disconnect、timeout、version | 替代后台在握手或心跳时断开管道、停止应答、回复错误版本 |
+| probe | 检查两端拒启记录、同一尝试编号、唯一终态和无授权 |
+| slow_disk、disk_full、unwritable | 延迟写入、模拟写满、阻断真实目录，核对有界积压、关键事件、失败统计和恢复提示 |
+| rotation、export | 轮换、容量与保留期，脱敏导出、去重、截断和缺号，清除时保留打开的文件，跨运行标记中断，宿主突退时回收后台 |
+
+## Steam 实机检查
+
+1. 退出游戏。将包内的 `dockpilot.dll` 和 `dockpilot-core.exe` 一起复制到 Steam 游戏目录下的 `bin/win_x64/plugins`，避免重复注册插件。诊断工具可单独存放。需要卸载时，退出游戏后移除这两个文件。
+2. 从 Steam 正常启动 ETS2，按游戏提示允许 SDK。无需移动或发出驾驶操作。进入能产生遥测帧的场景，在开发者控制台或文档目录下的 `Euro Truck Simulator 2/game.log.txt` 查找 DockPilot。应出现 `STANDBY`，任务管理器中只有一个无主窗口的后台进程。提示通过下一个 SDK 帧回调显示，在无帧期间会延后。
+3. 从任务管理器结束本次游戏对应的后台。检查退出提示、新进程、日志中的自检和再次待命。使用已启用的开发者控制台执行 `sdk reinit`、`sdk unload`、`sdk reload`，检查后台数量。退出游戏后应无残留。移走后台 EXE 再启动可复现 `START_FAILED`。实机帧耗时需另测。
+4. 可选拒启演练。在 `build-vs/Release` 目录运行 `.\host.exe probe` 即可生成隔离记录。实机演练可在完全退出 Steam 后，从设置了 `$env:DOCKPILOT_PROBE='1'` 的 PowerShell 启动 Steam，再正常启动游戏。每次插件激活仅在首次待命时模拟一次请求，收到 `M1_DISABLED` 和尝试编号。重启后台不会再发。退出 Steam 后在普通环境重新启动可关闭演练。
+
+插件工作线程通过本机限定的重叠 I/O 命名管道握手，验证对端进程、协议版本、实例和递增序号。后台验证运行编号和协议，初始化独立日志并完成通信自检。每 200 ms 心跳，单次 I/O 超时 1.5 秒。异常后按 250、500、1000 ms 退避，连续第四次失败提示 `RESTART_LIMIT` 并停用，重新激活插件可重试。运行满 30 秒重置连续失败计数。停用只发出信号，工作线程负责清理，作业对象在游戏异常退出时回收后台。
+
+## 诊断和导出
+
+默认目录为 `%LOCALAPPDATA%\DockPilot\logs\<run_id>`。运行编号取游戏进程创建时间，重载保持不变。插件每次激活、后台每次启动使用独立实例。每端异步保存 UTF-8 JSON Lines，UTC 用于检索，单调微秒和实例内序号用于复盘。详见[诊断规范](docs/diagnostics.md)。
+
+在包目录使用 PowerShell，以下编号需换成本次运行目录名和提示中的尝试编号。
+
+```powershell
+Get-ChildItem "$env:LOCALAPPDATA\DockPilot\logs" -Directory
+.\dockpilot-diag.exe export 134421480989465827
+.\dockpilot-diag.exe export 134421480989465827 546356990547 | Set-Content -Encoding UTF8 attempt.jsonl
+```
+
+后台启动时会在日志线程检查前一次游戏已关闭的日志，为有请求但无终态的尝试补记 `attempt.interrupted`。若历史文件仍打开、不可读或已被清理，补记可能无法完成。
+
+按编号导出保留运行级上下文和该次尝试，重建允许字段，不包含画面、自由文本、路径或账号。末行摘要中 `gaps` 表示检测到的缺口，`missing_instances` 统计缺失后台日志的实例，`open_plugins` 统计未见停用事件的插件（包括仍在运行的插件）。缺失插件终态的尝试计入 `unknown_attempts`，按尝试导出时结果为 `unknown`。返回码 2 表示参数错误或未找到记录，1 表示操作失败。运行 `.\dockpilot-diag.exe clear` 会清除全部运行已关闭的日志，跳过正在写入的文件。单独导出的文件自行保管。
+
+每端队列上限 128 条，其中 16 条预留给非心跳事件。写入失败时在内存保留待写事件并重试，提示 `DIAGNOSTICS_LIMITED`，恢复后补写失败次数、丢弃量和队列峰值。强制结束或持续无法写入可能丢失未落盘记录。每个文件约 1 MiB 轮换，新建文件时按 30 天和总量 64 MiB 清理最旧的已关闭文件。两端并发轮换或文件仍在使用时，总量可能暂时超出此值。
