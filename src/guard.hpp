@@ -44,6 +44,13 @@ class Guard {
     int shiftedFrom{};
     bool pulsed{};
     Output drive(Id now, const Telemetry& t) {
+        if (!current.direction) {
+            if (t.engineGear != shiftedFrom) shifting = 0;
+            if (!t.parked) unparking = 0;
+            stationary = 0;
+            pulsed = false;
+            return {.brake = 1};
+        }
         if (t.parked) {
             if (unparking || !stopped(t) || !matches(1, t.serviceBrake)) return {.brake = 1};
             unparking = now;
@@ -122,7 +129,8 @@ class Guard {
             c.issued < current.issued || c.issued < grant ||
             !(c.steer >= -1 && c.steer <= 1 && c.brake >= 0 && c.brake <= 1 &&
               c.throttle >= 0 && c.throttle <= 1) || (c.throttle && c.brake) ||
-            (!c.stop && c.direction != 1 && c.direction != -1)) return "INVALID_COMMAND";
+            (!c.stop && c.direction != 1 && c.direction != -1 &&
+                !(c.direction == 0 && c.brake == 1 && !c.steer))) return "INVALID_COMMAND";
         return nullptr;
     }
     void revoke(const char* reason, auto& report) {

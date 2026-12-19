@@ -1,0 +1,239 @@
+#pragma once
+#include "control.hpp"
+#include "search.hpp"
+#include "tracking.hpp"
+
+namespace dp {
+struct Decision {
+    Command command;
+    const char* reason{""};
+    SearchStats search{};
+    std::optional<Feedback> tracking{};
+    Id plan{}, elapsedUs{}, changes{}, segment{}, retries{};
+    Id saturationUs{}, remainingUs{}, resumeUs{};
+    double ageSeconds{};
+};
+
+class Maneuver {
+    static constexpr Id timeLimit = 180000000, waitLimit = 15000000;
+    struct Tick {
+        Command hold;
+        const Telemetry& t;
+        const Scene& scene;
+        double age, dt;
+        bool stopped() const { return std::abs(t.speedMps) <= .02; }
+        Decision finish(const char* reason) const {
+            auto command = hold;
+            command.stop = true;
+            return {command, reason};
+        }
+    };
+
+    Search search;
+    Response response;
+    Id current{}, last{}, target{}, resumeAt{}, blocked{}, plan{}, elapsed{};
+    std::vector<Box> obstruction;
+    Route route;
+    size_t segment{};
+    bool prepared{}, braking{}, plannedLastTick{};
+    Tracking tracking;
+    std::optional<Feedback> feedback;
+    unsigned retries{};
+    Id progressAt{}, saturated{};
+    const char* recovery{};
+    double progress{}, bestError{INFINITY};
+
+    bool predictedSafe(const Tick& tick, const Command& cmd, bool stopping = false) const {
+        const auto& v = tick.scene.vehicle;
+        const double speedAlong = std::max(std::abs(tick.t.speedMps), v.creep);
+        const double horizon = stoppingDistance(v, speedAlong, tick.age) - v.margin;
+        double minimum = INFINITY;
+        for (double steer : {response.angle(tick.t.steer), response.angle(cmd.steer)}) {
+            Rig rig = tick.scene.rig;
+            for (double distance = 0; distance < horizon; distance += .2) {
+                const double ds = cmd.direction * std::min(.2, horizon - distance);
+                if (!sweep(tick.scene, rig, ds, steer, speedAlong, tick.age, minimum, stopping)) return false;
+                rig = advanceRig(v, rig, ds, steer);
+            }
+        }
+        return true;
+    }
+
+    Decision brake(const Tick& tick, const char* reason) const {
+        auto cmd = tick.hold;
+        if (!tick.stopped()) {
+            // While rolling, brake in the measured direction with the current lock.
+            cmd.direction = tick.t.speedMps > 0 ? 1 : -1;
+            cmd.steer = float(tick.t.steer);
+            // Emergency braking already requests full service brake. Keep it
+            // applied even if the remaining stop envelope is unconfirmed.
+            if (!predictedSafe(tick, cmd, true)) return {cmd, "UNCONFIRMED"};
+        }
+        return {cmd, reason};
+    }
+
+    Decision wait(const Tick& tick) {
+        if (!blocked) blocked = tick.t.captured;
+        resumeAt = 0;
+        prepared = false;
+        obstruction = tick.scene.obstacles;
+        return brake(tick, "BLOCKED");
+    }
+
+    void startSegment() {
+        tracking = {};
+        progressAt = saturated = 0;
+        braking = false;
+    }
+
+    Decision makePlan(const Tick& tick, Id remaining) {
+        const auto& scene = tick.scene;
+        const bool pull = std::abs(scene.rig.articulation) >= scene.vehicle.recoverable ||
+            (recovery && std::string_view(recovery) == "PULL_REQUIRED");
+        ++plan;
+        segment = 0;
+        startSegment();
+        const auto start = std::chrono::steady_clock::now();
+        const auto budget = std::min<Id>(4000000, remaining);
+        route = search.plan(scene, tick.age, response.angle(tick.t.steer),
+                            start + std::chrono::microseconds(budget), pull);
+        elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        plannedLastTick = true;
+        if (route.segments.empty() || elapsed >= budget) {
+            if (blocked) return wait(tick);
+            return tick.finish(elapsed >= budget ? "PLAN_TIMEOUT" : "NO_SAFE_PLAN");
+        }
+        prepared = true;
+        recovery = nullptr;
+        return {tick.hold};
+    }
+
+    Decision recover(const Tick& tick, const char* reason) {
+        recovery = reason;
+        if (!tick.stopped()) return brake(tick, reason);
+        auto e = poseError(tick.scene.rig.trailer, tick.scene.target);
+        const double error = std::hypot(e.x, e.y) + tick.scene.vehicle.drawbar * std::abs(e.angle);
+        if (error + .25 < bestError) {
+            retries = 0;
+            bestError = error;
+        }
+        route.segments.clear();
+        if (++retries >= 3) return tick.finish(reason);
+        return {tick.hold, reason};
+    }
+
+    const char* failure(const Tick& tick, int direction, const Feedback& f) {
+        const auto now = tick.t.captured;
+        if ((!progressAt && f.throttle) || (progressAt && f.progress > progress + .1)) {
+            progress = f.progress;
+            progressAt = now;
+        }
+        if (!f.saturated) saturated = 0;
+        else if (!saturated) saturated = now;
+        if (direction < 0 && std::abs(tick.scene.rig.articulation) >= tick.scene.vehicle.recoverable)
+            return "PULL_REQUIRED";
+        if (f.overshoot > .25) return "OVERSHOOT";
+        if (std::abs(f.lateral) > .45 || std::abs(f.heading) > .13 || std::abs(f.articulation) > .18)
+            return "DEVIATION";
+        if (saturated && now - saturated >= 500000) return "SATURATION";
+        if (progressAt && !braking && now - progressAt >= 3000000) return "NO_PROGRESS";
+        return nullptr;
+    }
+
+    Decision follow(const Tick& tick) {
+        const auto& leg = route.segments[segment];
+        feedback = tracking.follow(leg, tick.scene, tick.t, tick.dt, response);
+        const auto& f = *feedback;
+        if (auto reason = recovery ? recovery : failure(tick, leg.direction, f)) return recover(tick, reason);
+        if (braking || f.arrived) {
+            braking = true;
+            if (!tick.stopped()) return brake(tick, "");
+            if (atTarget(tick.scene.rig, tick.scene.target)) return tick.finish("ALIGNED");
+            if (segment + 1 == route.segments.size()) return recover(tick, "DEVIATION");
+            ++segment;
+            startSegment();
+            return {tick.hold};
+        }
+
+        auto cmd = tick.hold;
+        cmd.direction = leg.direction;
+        cmd.steer = f.steer;
+        cmd.brake = f.brake;
+        cmd.throttle = f.throttle;
+        if (!predictedSafe(tick, cmd)) return wait(tick);
+        return {cmd};
+    }
+
+    bool stillBlocked(const Scene& scene) const {
+        return obstruction.size() > scene.fixedCount && std::ranges::equal(obstruction, scene.obstacles, [](Box a, Box b) {
+            return a.center.x == b.center.x && a.center.y == b.center.y && a.center.angle == b.center.angle &&
+                a.halfLength == b.halfLength && a.halfWidth == b.halfWidth;
+        });
+    }
+
+    Decision decide(const Tick& tick, Id remaining) {
+        const auto& scene = tick.scene;
+        const auto& t = tick.t;
+        if (!remaining) return tick.finish("EXPIRED");
+        if (last && (t.captured <= last || t.captured - last > 160000 + (plannedLastTick ? elapsed : 0)))
+            return tick.finish("STALE_TELEMETRY");
+        plannedLastTick = false;
+        if (!(tick.age >= 0 && tick.age <= .2 && std::abs(t.steer) <= 1) || t.paused ||
+            !t.connected || !t.has(speed) || !t.has(steering) || !t.has(gear))
+            return tick.finish("STALE_TELEMETRY");
+        if (scene.targetId != target) return tick.finish("TARGET_CHANGED");
+        if (!target || (scene.reason != "clear" && scene.reason != "blocked")) return tick.finish("UNCONFIRMED");
+        if (!response.validFor(scene)) return tick.finish("INVALID_PROFILE");
+        if (!(std::abs(scene.rig.articulation) < scene.vehicle.hard)) return tick.finish("FOLD_LIMIT");
+        if (blocked && t.captured - blocked >= waitLimit) return tick.finish("BLOCKED");
+        const bool safe = scene.reason == "clear" &&
+            clearance(scene, scene.rig) > stoppingDistance(scene.vehicle, t.speedMps, tick.age);
+        if (!last && (!safe || !tick.stopped())) return tick.finish("NOT_READY");
+        if (!safe || (blocked && !prepared && (!tick.stopped() || stillBlocked(scene)))) return wait(tick);
+
+        if (route.segments.empty() || (blocked && !prepared)) {
+            if (!tick.stopped()) return brake(tick, "UNCONFIRMED");
+            if (atTarget(scene.rig, scene.target)) return tick.finish("ALIGNED");
+            return makePlan(tick, remaining);
+        }
+        if (prepared && !profile(route, scene, tick.age)) return wait(tick);
+        if (blocked) {
+            if (!resumeAt) resumeAt = t.captured + 3000000;
+            if (t.captured < resumeAt) return {tick.hold, "RESUMING"};
+            blocked = resumeAt = 0;
+        }
+        prepared = false;
+        return follow(tick);
+    }
+
+public:
+    explicit Maneuver(Response limits, Search precomputed = {}) : search(std::move(precomputed)), response(limits) {}
+    Decision next(Id instance, Id authorization, Id seq, const Telemetry& t, const Scene& scene, double age) {
+        if (!authorization) return {};
+        if (current != authorization) {
+            *this = Maneuver(response, std::move(search));
+            current = authorization;
+            target = scene.targetId;
+        }
+        const auto now = t.captured;
+        auto remaining = now < authorization || now - authorization >= timeLimit ? 0 : timeLimit - (now - authorization);
+        Command hold{instance, authorization, seq, now, now + 160000, 0, 0, 0, 1};
+        feedback.reset();
+        auto result = decide({hold, t, scene, age, std::min(.16, double(now - last) / 1e6)}, remaining);
+        last = now;
+        result.plan = plan;
+        result.elapsedUs = elapsed;
+        result.search = route.stats;
+        result.changes = route.segments.empty() ? 0 : route.segments.size() - 1;
+        result.segment = segment;
+        result.retries = retries;
+        result.tracking = feedback;
+        result.saturationUs = saturated && now >= saturated ? now - saturated : 0;
+        result.remainingUs = remaining;
+        result.resumeUs = resumeAt > now ? resumeAt - now : 0;
+        result.ageSeconds = age;
+        return result;
+    }
+};
+}

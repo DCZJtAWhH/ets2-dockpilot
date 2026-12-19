@@ -1,0 +1,410 @@
+#pragma once
+#include "tracking.hpp"
+#include <sstream>
+#include <tuple>
+#include <algorithm>
+#include <chrono>
+#include <functional>
+#include <map>
+#include <queue>
+
+namespace dp {
+class Search {
+    using Clock = std::chrono::steady_clock;
+    static constexpr double step = .2;
+    static constexpr unsigned steps = 10;
+
+    // Cached by calibration version and bay. The field is an ordering hint
+    // only; live occupancy and every vehicle body still go through sweep().
+    std::string calibration;
+    static constexpr int width = 65;
+    std::vector<double> field;
+    std::array<Pose, 4> approaches{};
+    using Ramp = std::array<double, steps>;
+    struct Action {
+        double steer;
+        double curvature;
+        std::array<Ramp, 5> ramps;
+    };
+    std::array<Action, 5> actions{};
+
+    struct Node {
+        Rig rig;
+        int direction;
+        double steer, cost, minimum;
+        size_t parent;
+        unsigned shifts, count;
+    };
+
+    static auto key(const Node& n) {
+        auto bin = [](double value, double scale) { return std::round(value / scale); };
+        return std::array<double, 7>{
+            bin(n.rig.truck.x, .25), bin(n.rig.truck.y, .25),
+            bin(n.rig.truck.angle, .04), bin(n.rig.trailer.angle, .025),
+            double(n.direction), bin(n.steer, .05), double(n.shifts)};
+    }
+
+    double estimate(const Scene& scene, const Node& node) const {
+        const auto& rig = node.rig;
+        auto e = poseError(rig.trailer, scene.target);
+        const double distance = std::hypot(e.x, e.y);
+        if (node.direction > 0) {
+            double approach = INFINITY;
+            for (auto p : approaches) {
+                auto delta = poseError(rig.trailer, p);
+                approach = std::min(approach, std::hypot(delta.x, delta.y) +
+                    std::hypot(p.x - scene.target.x, p.y - scene.target.y));
+            }
+            return approach + 8 * std::abs(e.angle) + 3 * std::abs(e.y) + 6 * std::abs(rig.articulation);
+        }
+        // Curvature of a cubic through both trailer positions and tangents
+        // supplies a soft hitch-angle target. Fade it out near the dock.
+        const double x = std::max(3., e.x);
+        const double beta = std::atan(scene.vehicle.drawbar * (4 * e.angle - 6 * e.y / x) / x);
+        const double heading = std::atan2(e.y, x);
+        return distance + 4 * std::abs(e.y) + 10 * std::abs(e.angle - heading) +
+            2 * std::min(1., distance / 5) * std::abs(rig.articulation - beta);
+    }
+
+    double fieldPenalty(Pose truck, Pose target) const {
+        auto x = std::round(truck.x - target.x) + width / 2;
+        auto y = std::round(truck.y - target.y) + width / 2;
+        if (x < 0 || x >= width || y < 0 || y >= width) return 0;
+        return std::max(0., 3 - field[size_t(y) * width + size_t(x)]);
+    }
+
+    // Bounded spatial slew also leaves tracking authority for feedback.
+    static double steerAt(const Vehicle& v, double start, double finish, unsigned index) {
+        double limit = index * step * std::min(.45, v.steerRate / std::max(v.creep, 1.));
+        return start + std::clamp(finish - start, -limit, limit);
+    }
+
+    Ramp ramp(const Vehicle& v, double initial, const Action& action) const {
+        for (size_t i = 0; i < actions.size(); ++i)
+            if (std::abs(actions[i].steer - initial) < 1e-12) return action.ramps[i];
+
+        // A measured starting angle or an interrupted primitive can fall
+        // between samples. Ramp from that angle instead of snapping to a bin.
+        Ramp result{};
+        for (unsigned i = 0; i < steps; ++i)
+            result[i] = steerAt(v, initial, action.steer, i + 1);
+        return result;
+    }
+
+    static Route trace(const Scene& scene, const std::vector<Node>& nodes,
+                       size_t goal, SearchStats stats) {
+        std::vector<size_t> path;
+        for (size_t i = goal; i; i = nodes[i].parent) path.push_back(i);
+        Route result{};
+        stats.minimum = nodes[goal].minimum;
+        for (auto it = path.rbegin(); it != path.rend(); ++it) {
+            const auto& n = nodes[*it];
+            const auto& from = nodes[n.parent];
+            const double initial = n.direction != from.direction ? n.steer : from.steer;
+            if (n.direction != from.direction)
+                result.segments.push_back({n.direction, {{from.rig, 0., initial, 0.}}});
+            auto& knots = result.segments.back().knots;
+            for (unsigned j = 1; j <= n.count; ++j) {
+                auto steer = steerAt(scene.vehicle, initial, n.steer, j);
+                const auto& k = knots.back();
+                Rig rig = advanceRig(scene.vehicle, k.rig, n.direction * step, (k.steer + steer) / 2);
+                knots.push_back({rig, k.s + step, steer, 0.});
+                stats.length += step;
+            }
+        }
+        result.stats = stats;
+        return result;
+    }
+
+    struct Stage {
+        const Scene& scene;
+        double age;
+        SearchStats& stats;
+        bool pullFirst;
+        Clock::time_point deadline;
+
+        bool allowed(const Node& n, int direction) const {
+            if (!n.direction) {
+                if (stats.stage == 1) return direction < 0;
+                if (stats.stage == 2 || pullFirst) return direction > 0;
+                return true;
+            }
+            if (direction == n.direction) return true;
+            if (stats.stage == 1) return false;
+            if (stats.stage == 2) return n.direction > 0;
+            return n.shifts < (stats.stage == 3 ? 3u : 5u);
+        }
+
+        bool inRange(Pose p) const {
+            if (stats.stage == 4) return true;
+            auto a = poseError(scene.rig.trailer, scene.target);
+            auto b = poseError(p, scene.target);
+            if (stats.stage == 1 && b.x < -.25) return false;
+            const auto span = stats.stage == 1 ? 2. : 14.;
+            return std::abs(b.x) <= std::abs(a.x) + span && std::abs(b.y) <= std::abs(a.y) + span;
+        }
+
+        bool move(Node& n, const Ramp& ramp) const {
+            const auto& v = scene.vehicle;
+            double best = INFINITY;
+            Node goal{};
+            for (unsigned i = 1; i <= steps; ++i) {
+                const double steer = ramp[i - 1];
+                const double mid = (n.steer + steer) / 2;
+                const double ds = n.direction * step;
+                Rig next = advanceRig(v, n.rig, ds, mid);
+                const auto limit = n.direction < 0 ? v.recoverable : v.hard;
+                if (std::abs(next.articulation) >= limit) {
+                    ++stats.fold;
+                    break;
+                }
+                if (!sweep(scene, n.rig, ds, mid, v.creep, age, n.minimum)) {
+                    ++stats.collision;
+                    break;
+                }
+                n.rig = next;
+                n.count = i;
+                n.steer = steer;
+                if (n.direction < 0 && atTarget(next, scene.target)) {
+                    auto e = poseError(next.trailer, scene.target);
+                    double error = std::hypot(e.x, e.y) + 2 * std::abs(e.angle);
+                    if (error < best) {
+                        best = error;
+                        goal = n;
+                    }
+                }
+            }
+            if (goal.count) n = goal;
+            return n.count >= 4 || goal.count;
+        }
+    };
+
+    // Prefer clearance until a full extra error margin is available.
+    // Then use travel time, planned shifts, and total steering variation.
+    static auto rank(const Route& route, const Stage& stage, double steer) {
+        const auto& v = stage.scene.vehicle;
+        double seconds = 0, variation = 0, reserve = v.margin;
+        for (const auto& segment : route.segments) {
+            const auto& knots = segment.knots;
+            seconds += v.stopSeconds + std::abs(knots.front().steer - steer) / v.steerRate;
+            variation += std::abs(knots.front().steer - steer);
+            for (size_t i = 1; i < knots.size(); ++i) {
+                const auto& a = knots[i - 1];
+                const auto& b = knots[i];
+                seconds += 2 * (b.s - a.s) / (a.speed + b.speed);
+                variation += std::abs(b.steer - a.steer);
+                auto speedMps = std::max(a.speed, b.speed);
+                double gap = INFINITY;
+                if (!sweep(stage.scene, a.rig, segment.direction * (b.s - a.s),
+                           (a.steer + b.steer) / 2, speedMps, stage.age, gap)) reserve = 0;
+                reserve = std::min(reserve, gap - stoppingDistance(v, speedMps, stage.age));
+            }
+            steer = knots.back().steer;
+        }
+        return std::tuple{-reserve, seconds, route.segments.size(), variation};
+    }
+
+    Route expand(Stage stage, double initialSteer, unsigned maxNodes) const {
+        const auto& scene = stage.scene;
+        auto& stats = stage.stats;
+        std::vector<Node> nodes{{scene.rig, 0, initialSteer, 0., clearance(scene, scene.rig), 0, 0, 0}};
+        std::map<decltype(key(nodes.front())), double> costs;
+        using Entry = std::pair<double, size_t>;
+        std::priority_queue<Entry, std::vector<Entry>, std::greater<>> open;
+        open.emplace(0., 0);
+        Route best{};
+        decltype(rank(best, stage, initialSteer)) bestRank{};
+        unsigned candidates = 0;
+        while (!open.empty() && maxNodes-- && candidates < 8 && Clock::now() < stage.deadline) {
+            auto parent = open.top().second;
+            open.pop();
+            const Node from = nodes[parent];
+            if (from.direction && costs.at(key(from)) < from.cost) continue;
+            ++stats.nodes;
+            for (int direction : {-1, 1}) {
+                if (!stage.allowed(from, direction)) continue;
+                const bool shift = from.direction && from.direction != direction;
+                for (const auto& action : actions) {
+                    // At a stop, tracking can slew to the next segment's
+                    // first angle under brake before requesting throttle.
+                    const double steer = direction != from.direction ? action.steer : from.steer;
+                    Node n{from.rig, direction, steer, from.cost, from.minimum,
+                           parent, from.shifts + shift, 0};
+                    if (!stage.move(n, ramp(scene.vehicle, n.steer, action))) continue;
+                    if (direction < 0 && atTarget(n.rig, scene.target)) {
+                        nodes.push_back(n);
+                        auto route = trace(scene, nodes, nodes.size() - 1, stats);
+                        if (!profile(route, scene, stage.age)) {
+                            ++stats.collision;
+                            continue;
+                        }
+                        auto quality = rank(route, stage, initialSteer);
+                        if (!(std::get<0>(quality) < 0)) {
+                            ++stats.collision;
+                            continue;
+                        }
+                        if (!candidates || quality < bestRank) {
+                            best = std::move(route);
+                            bestRank = quality;
+                        }
+                        ++candidates;
+                        maxNodes = std::min(maxNodes, 64u);
+                        continue;
+                    }
+                    if (!stage.inRange(n.rig.trailer)) {
+                        ++stats.pruned;
+                        continue;
+                    }
+                    n.cost += n.count * step + 2.5 * shift + .5 * std::abs(n.steer - from.steer) +
+                        .1 * std::abs(action.curvature);
+                    auto [it, added] = costs.try_emplace(key(n), n.cost);
+                    if (!added && it->second <= n.cost) {
+                        ++stats.pruned;
+                        continue;
+                    }
+                    it->second = n.cost;
+                    auto score = n.cost + 2 * estimate(scene, n) + fieldPenalty(n.rig.truck, scene.target);
+                    // After the first two stages have failed, favour branches
+                    // with a cusp over retrying the same single direction.
+                    if (stats.stage >= 3 && n.shifts) score -= scene.vehicle.drawbar;
+                    open.emplace(score, nodes.size());
+                    nodes.push_back(n);
+                }
+            }
+        }
+        stats.length = best.stats.length;
+        stats.minimum = best.stats.minimum;
+        best.stats = stats;
+        return best;
+    }
+    // Exact static inputs only. A changing view, load bucket, or actual
+    // occupancy must never be persisted as a static map.
+    static std::string identity(const Scene& scene) {
+        if (!scene.version || !scene.targetId || scene.fixedCount > scene.obstacles.size()) return {};
+        const auto& v = scene.vehicle;
+        std::ostringstream buffer;
+        buffer << "DockPilot.Search.1";
+        auto put = [&](const auto& x) { buffer.write(reinterpret_cast<const char*>(&x), sizeof(x)); };
+        put(scene.version);
+        put(scene.targetId);
+        put(scene.target);
+        put(scene.calibratedYard);
+        for (double x : {v.wheelbase, v.hitch, v.drawbar, v.maxSteer, v.steerRate, v.lag, v.creep,
+                         v.recoverable, v.hard, v.margin}) put(x);
+        put(v.bodies.size());
+        for (auto b : v.bodies) {
+            put(b.trailer);
+            put(b.forward);
+            put(b.left);
+            put(b.halfLength);
+            put(b.halfWidth);
+        }
+        put(scene.fixedCount);
+        for (size_t i = 0; i < scene.fixedCount; ++i) put(scene.obstacles[i]);
+        return buffer.str();
+    }
+
+    void prepareActions(const Scene& scene) {
+        const auto& v = scene.vehicle;
+        constexpr double bins[] = {0, -.45, .45, -.9, .9};
+        for (size_t i = 0; i < actions.size(); ++i) {
+            auto& action = actions[i];
+            action.steer = bins[i] * v.maxSteer;
+            action.curvature = std::tan(action.steer) / v.wheelbase;
+            for (size_t j = 0; j < actions.size(); ++j)
+                for (unsigned k = 0; k < steps; ++k)
+                    action.ramps[j][k] = steerAt(v, bins[j] * v.maxSteer, action.steer, k + 1);
+        }
+        for (size_t i = 0; i < approaches.size(); ++i)
+            approaches[i] = offset(scene.target, .5 * double(i + 1) * v.drawbar);
+    }
+
+    // The field only affects ordering within 3 m. Reject corrupt or
+    // truncated files before publishing any cached data.
+    static Id checksum(const std::vector<double>& values) {
+        Id sum = 14695981039346656037ull;
+        auto bytes = reinterpret_cast<const unsigned char*>(values.data());
+        for (size_t i = 0; i < values.size() * sizeof(double); ++i)
+            sum = (sum ^ bytes[i]) * 1099511628211ull;
+        return sum;
+    }
+
+    std::string header() const {
+        std::ostringstream out;
+        out << calibration;
+        out.write(reinterpret_cast<const char*>(&actions), sizeof(actions));
+        out.write(reinterpret_cast<const char*>(&approaches), sizeof(approaches));
+        return out.str();
+    }
+public:
+    bool save(const Scene& scene, std::ostream& output) {
+        prepare(scene);
+        if (calibration.empty()) return false;
+        output << header();
+        output.write(reinterpret_cast<const char*>(field.data()), width * width * sizeof(double));
+        Id sum = checksum(field);
+        output.write(reinterpret_cast<const char*>(&sum), sizeof(sum));
+        return bool(output);
+    }
+
+    bool load(const Scene& scene, std::istream& input) {
+        *this = {};
+        Search cache;
+        cache.calibration = identity(scene);
+        if (cache.calibration.empty()) return false;
+        cache.prepareActions(scene);
+        auto expected = cache.header();
+        std::string actual(expected.size(), '\0');
+        input.read(actual.data(), std::streamsize(actual.size()));
+        if (!input || actual != expected) return false;
+        cache.field.resize(width * width);
+        input.read(reinterpret_cast<char*>(cache.field.data()), width * width * sizeof(double));
+        Id sum{};
+        input.read(reinterpret_cast<char*>(&sum), sizeof(sum));
+        if (!input || sum != checksum(cache.field) || input.peek() != EOF) return false;
+        for (auto value : cache.field) if (!(value >= 0 && value <= 3)) return false;
+        *this = std::move(cache);
+        return true;
+    }
+
+    void prepare(const Scene& scene) {
+        auto id = identity(scene);
+        if (id.empty() || id == calibration) {
+            if (id.empty()) calibration.clear();
+            return;
+        }
+        calibration = std::move(id);
+        prepareActions(scene);
+        field.assign(width * width, 3.);
+        for (int y = 0; y < width; ++y)
+            for (int x = 0; x < width; ++x) {
+                auto& value = field[size_t(y) * width + x];
+                Pose p{scene.target.x + x - width / 2, scene.target.y + y - width / 2, 0.};
+                for (size_t i = 0; i < scene.fixedCount; ++i) {
+                    const auto& b = scene.obstacles[i];
+                    auto e = poseError(p, b.center);
+                    value = std::min(value, std::hypot(std::max(0., std::abs(e.x) - b.halfLength),
+                                                       std::max(0., std::abs(e.y) - b.halfWidth)));
+                }
+            }
+    }
+
+    Route plan(const Scene& scene, double ageSeconds, double initialSteer,
+               Clock::time_point deadline, bool pullFirst) {
+        const auto start = Clock::now();
+        if (scene.reason != "clear" || deadline <= start) return {};
+        prepare(scene);
+        if (calibration.empty()) return {};
+        SearchStats stats{};
+        constexpr unsigned caps[] = {2500, 4500, 6000, 8000};
+        for (unsigned stage = pullFirst ? 2u : 1u; stage <= 4 && Clock::now() < deadline; ++stage) {
+            stats.stage = stage;
+            auto end = start + (deadline - start) * stage / 4;
+            auto route = expand({scene, ageSeconds, stats, pullFirst, end}, initialSteer, caps[stage - 1]);
+            if (Clock::now() >= deadline) break;
+            if (!route.segments.empty()) return route;
+        }
+        return {{}, stats};
+    }
+};
+}

@@ -23,11 +23,12 @@ struct Scene {
     Pose target{};
     Vehicle vehicle{};
     Box yard{};
+    Box calibratedYard{};
     std::vector<Box> obstacles;
     Id targetId{}, version{};
     std::string_view reason{"uncalibrated"};
     double available{}, required{};
-    size_t moving{}, unknown{};
+    size_t moving{}, unknown{}, fixedCount{};
     static constexpr double positionLimit = 0.5, headingLimit = 0.15;
     std::optional<unsigned> matches{};
     double positionError{}, headingError{};
@@ -295,7 +296,9 @@ public:
         result.vehicle.stopMetres = stop->metres;
         result.vehicle.stopSeconds = stop->seconds;
         result.yard = yard;
+        result.calibratedYard = yard;
         result.obstacles = fixed;
+        result.fixedCount = fixed.size();
         auto marker = project(obs);
         if (std::abs(marker.x - surveyed.center.x) >= surveyed.halfLength ||
             std::abs(marker.y - surveyed.center.y) >= surveyed.halfWidth) return reject("unconfirmed");

@@ -1,0 +1,308 @@
+#include "check.hpp"
+#include "guard.hpp"
+#include "maneuver.hpp"
+#include "files.hpp"
+#include "maneuver_log.hpp"
+
+using namespace dp;
+
+struct Attempt {
+    Scene scene;
+    Telemetry t;
+    Guard guard;
+    Maneuver drive{Response{1, {-.6, -.3, 0., .3, .6}, .175}};
+    Id seq{};
+    bool stuck{}, stuckGear{};
+    double age{.02};
+    bool weakStop{};
+    double overshoot{};
+    std::vector<std::string_view> reasons;
+    Output output{};
+    Log* core{};
+    Log* plugin{};
+    void preload() {
+        std::stringstream file;
+        Search offline;
+        if (!offline.save(scene, file)) throw std::runtime_error("cannot save calibration");
+        Search prepared;
+        if (!prepared.load(scene, file)) throw std::runtime_error("cannot load calibration");
+        drive = Maneuver{Response{1, {-.6, -.3, 0., .3, .6}, .175}, std::move(prepared)};
+    }
+    void report(ControlEvent e) {
+        if (*e.reason) reasons.push_back(e.reason);
+        if (plugin) plugin->record(e.name, e.reason, e.attempt, {}, {}, ControlData{e.authorization, e.seq, e.output, t});
+    }
+    explicit Attempt(Log* backend = nullptr, Log* inputs = nullptr) : core(backend), plugin(inputs) {
+        t.captured = 1000000;
+        t.available = (1 << channelCount) - 1;
+        t.paused = 0;
+        t.connected = 1;
+        t.engineGear = 1;
+        t.job = 1;
+        scene.version = scene.targetId = 1;
+        scene.reason = "clear";
+        scene.vehicle = {3.6, .4, 7, .6, .8, .12, .15, .85, 1.15, .1,
+            {{false, 3, 0, 2, 1.25}, {false, 0, 0, 2, 1}, {true, 2, 0, 6, 1.25}}, .35, .5};
+        scene.rig = {{14.6, 0, 0}, {8, 0, 0}, 0};
+        scene.yard = {{}, 45, 32};
+        output = guard.tick(t.captured, t, {.start=true}, true, 42, {}, [&](ControlEvent e){ report(e); });
+    }
+    void place(Pose trailer, double beta) {
+        auto& v = scene.vehicle;
+        auto pin = offset(trailer, v.drawbar);
+        pin.angle += beta;
+        scene.rig = {offset(pin, -v.hitch), trailer, beta};
+    }
+    void step(Id intervalUs = 20000) {
+        const double dt = double(intervalUs) / 1e6;
+        t.captured += intervalUs;
+        t.serviceBrake = output.brake;
+        t.accelerator = output.throttle;
+        t.steer = output.steer;
+        if (output.up || output.down) {
+            CHECK(std::abs(t.speedMps) <= .02);
+            if (!stuckGear) t.engineGear += output.up ? 1 : -1;
+        }
+        if (output.park) t.parked = !t.parked;
+        CHECK(!output.throttle || t.engineGear != 0);
+        double deceleration = weakStop && scene.rig.trailer.x < .05 ? .3 : 3.;
+        double speedAlong = std::max(0., std::abs(t.speedMps) +
+            (2 * t.accelerator - .35 * std::abs(t.speedMps) - deceleration * t.serviceBrake) * dt);
+        t.speedMps = stuck ? 0 : t.engineGear * speedAlong;
+        CHECK(speedAlong <= 5. / 3.6);
+        if (std::hypot(scene.rig.trailer.x, scene.rig.trailer.y) < 1. && t.speedMps < 0)
+            CHECK(speedAlong <= 1. / 3.6);
+        auto& rig = scene.rig;
+        auto& v = scene.vehicle;
+        const double ds = t.speedMps * dt;
+        auto pin = offset(rig.truck, v.hitch);
+        rig.truck = offset(rig.truck, ds);
+        rig.truck.angle = wrap(rig.truck.angle + ds * std::tan(t.steer * v.maxSteer) / v.wheelbase);
+        auto next = offset(rig.truck, v.hitch);
+        double slip = (next.y - pin.y) * std::cos(rig.trailer.angle) - (next.x - pin.x) * std::sin(rig.trailer.angle);
+        next.angle = wrap(rig.trailer.angle + slip / v.drawbar);
+        rig.trailer = offset(next, -v.drawbar);
+        rig.articulation = wrap(rig.truck.angle - rig.trailer.angle);
+        if (std::abs(t.speedMps) > .02) CHECK(std::abs(rig.articulation) < v.hard);
+        CHECK(clearance(scene, scene.rig) > stoppingDistance(scene.vehicle, t.speedMps, age));
+        auto decision = drive.next(42, guard.authorization(), ++seq, t, scene, age);
+        if (decision.tracking) overshoot = std::max(overshoot, decision.tracking->overshoot);
+        if (core && decision.command.seq)
+            recordManeuver(*core, guard.attempt(), t.captured, decision, t, scene);
+        if (*decision.reason) reasons.push_back(decision.reason);
+        output = guard.tick(t.captured, t, {}, true, 42, decision.command, [&](ControlEvent e){ report(e); });
+        if (std::abs(t.speedMps) > .02 && guard.authorization())
+            CHECK(std::abs(output.steer - t.steer) * v.maxSteer <= dt * v.steerRate + 1e-6);
+    }
+};
+
+#include "placements.hpp"
+int main(int argc, char** argv) try {
+    if (argc > 1 && std::string_view(argv[1]) == "saturation") {
+        Attempt lost;
+        for (int i = 0; i < 80; ++i) lost.step();
+        for (int i = 0; i < 40; ++i) {
+            lost.place({lost.scene.rig.trailer.x, .4, -.12}, .16);
+            lost.step();
+            if (lost.output.brake == 1) break;
+        }
+        CHECK(std::ranges::find(lost.reasons, "SATURATION") != lost.reasons.end());
+        CHECK(lost.output.brake == 1 && !lost.output.throttle);
+        return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "trace") {
+        Source source{17, 42, "core"};
+        Files sink(source);
+        Log log(std::ref(sink), source);
+        Source control{17, 43, "plugin"};
+        Files input(control);
+        Log plugin(std::ref(input), control);
+        Attempt trapped(&log, &plugin);
+        trapped.scene.yard = {{11.8, 0, 0}, 8.4, 2};
+        for (int i = 0; i < 50 && trapped.guard.attempt(); ++i) {
+            trapped.step();
+            CHECK(!trapped.output.throttle && !trapped.output.up && !trapped.output.down);
+        }
+        CHECK(trapped.t.parked && !trapped.guard.attempt());
+        return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "invalid") {
+        Attempt stale;
+        stale.age = .21;
+        stale.step();
+        CHECK(!stale.guard.authorization());
+        Attempt aligned;
+        aligned.scene.rig.truck.x -= 8;
+        aligned.scene.rig.trailer.x = 0;
+        for (int i = 0; i < 10 && aligned.guard.attempt(); ++i) {
+            aligned.step();
+            CHECK(!aligned.output.throttle && !aligned.output.down);
+        }
+        CHECK(std::ranges::find(aligned.reasons, "ALIGNED") != aligned.reasons.end());
+        CHECK(aligned.t.parked);
+        for (std::string_view failure : {"TARGET_CHANGED", "FOLD_LIMIT", "EXPIRED", "STALE_TELEMETRY"}) {
+            Attempt a;
+            a.step(); // stationary, fresh scene required before releasing the brake
+            if (failure == "TARGET_CHANGED") ++a.scene.targetId;
+            if (failure == "FOLD_LIMIT") {
+                auto& rig = a.scene.rig;
+                rig.articulation = rig.truck.angle = 1.16;
+                rig.truck = offset({15, 0, 1.16}, -.4);
+            }
+            if (failure == "EXPIRED") a.t.captured += 180000000;
+            if (failure == "STALE_TELEMETRY") a.t.captured += 300000;
+            a.step();
+            CHECK(!a.guard.authorization() && a.output.brake == 1);
+            CHECK(std::ranges::find(a.reasons, failure) != a.reasons.end());
+        }
+        return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "deviation") {
+        Attempt folded;
+        for (int i = 0; i < 20; ++i) folded.step();
+        auto& r = folded.scene.rig;
+        r.articulation = .87;
+        r.truck = offset({r.trailer.x + 7, 0, .87}, -.4);
+        folded.step();
+        CHECK(folded.output.brake == 1 && !folded.output.throttle);
+        CHECK(std::ranges::find(folded.reasons, "PULL_REQUIRED") != folded.reasons.end());
+        for (int i = 0; i < 300 && folded.t.speedMps <= .02; ++i) folded.step();
+        CHECK(folded.t.speedMps > .02);
+        Attempt drift;
+        for (int i = 0; i < 65; ++i) drift.step();
+        CHECK(drift.t.speedMps < -.5);
+        auto& rig = drift.scene.rig;
+        rig.truck.y = rig.trailer.y = .58;
+        drift.step();
+        CHECK(drift.output.brake == 1 && !drift.output.throttle);
+        for (int i = 0; i < 8000 && drift.guard.attempt(); ++i) drift.step();
+        CHECK(std::ranges::find(drift.reasons, "DEVIATION") != drift.reasons.end());
+        CHECK(std::abs(rig.trailer.x) < .3 && std::abs(rig.trailer.y) < .3);
+        CHECK(drift.t.parked && std::abs(rig.trailer.angle) < .06);
+        return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "stuck") {
+        Attempt interrupted;
+        for (int i = 0; i < 3; ++i) {
+            interrupted.stuck = true;
+            for (int j = 0; j < 175 && interrupted.guard.attempt(); ++j) interrupted.step();
+            interrupted.stuck = false;
+            for (int j = 0; j < 65 && interrupted.guard.attempt(); ++j) interrupted.step();
+            CHECK(interrupted.guard.authorization() && interrupted.t.speedMps < -.2);
+        }
+        for (int i = 0; i < 1500 && interrupted.guard.attempt(); ++i) interrupted.step();
+        CHECK(interrupted.t.parked && std::abs(interrupted.scene.rig.trailer.x) < .3);
+        Attempt weak;
+        weak.weakStop = true;
+        for (int i = 0; i < 2000 && weak.guard.attempt(); ++i) weak.step();
+        CHECK(weak.scene.rig.trailer.x < -.01 && weak.overshoot > .01);
+        Attempt jammed;
+        jammed.stuck = true;
+        for (int i = 0; i < 1200 && jammed.guard.attempt(); ++i) jammed.step();
+        CHECK(!jammed.guard.attempt() && jammed.t.parked);
+        CHECK(std::ranges::find(jammed.reasons, "NO_PROGRESS") != jammed.reasons.end());
+        Attempt missing;
+        missing.stuckGear = true;
+        for (int i = 0; i < 150 && missing.guard.attempt(); ++i) {
+            missing.step();
+            CHECK(!missing.output.throttle);
+        }
+        CHECK(!missing.guard.attempt() && missing.t.parked);
+        CHECK(std::ranges::find(missing.reasons, "SHIFT_FAILED") != missing.reasons.end());
+        return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "placements") {
+        placements();
+        return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "blind") {
+        Attempt obsolete;
+        ++obsolete.scene.version;
+        for (int i = 0; i < 50 && obsolete.guard.attempt(); ++i) {
+            obsolete.step();
+            CHECK(!obsolete.output.down && !obsolete.output.throttle);
+        }
+        CHECK(!obsolete.guard.attempt());
+        CHECK(std::ranges::find(obsolete.reasons, "INVALID_PROFILE") != obsolete.reasons.end());
+        Attempt blind;
+        blind.scene.reason = "unconfirmed";
+        blind.t.parked = 1;
+        for (int i = 0; i < 50 && blind.guard.attempt(); ++i) {
+            blind.step();
+            CHECK(!blind.output.park && !blind.output.down && !blind.output.throttle);
+        }
+        CHECK(!blind.guard.attempt() && blind.t.parked);
+        return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "obstacle") {
+        Attempt neutral;
+        for (int i = 0; i < 8 && !neutral.output.down; ++i) neutral.step();
+        CHECK(neutral.output.down);
+        neutral.scene.reason = "blocked";
+        for (int i = 0; i < 125 && neutral.guard.attempt(); ++i) {
+            neutral.step();
+            CHECK(!neutral.output.down && !neutral.output.throttle);
+        }
+        CHECK(neutral.guard.authorization() && neutral.t.engineGear == 0);
+        neutral.scene.reason = "clear";
+        for (int i = 0; i < 1500 && neutral.guard.attempt(); ++i) neutral.step();
+        CHECK(neutral.t.parked && std::abs(neutral.scene.rig.trailer.x) < .3);
+        Attempt entered;
+        entered.t.parked = 1;
+        entered.step();
+        CHECK(entered.output.brake == 1 && !entered.output.park);
+        entered.scene.obstacles.push_back({{3, 0, 0}, .35, 5});
+        for (int i = 0; i < 25 && entered.guard.attempt(); ++i) {
+            entered.step();
+            CHECK(!entered.output.throttle && !entered.output.park);
+        }
+        CHECK(entered.t.parked && entered.scene.rig.trailer.x == 8);
+        Attempt moving;
+        for (int i = 0; i < 100 && moving.t.speedMps >= -.8; ++i) moving.step();
+        CHECK(moving.t.speedMps < -.8);
+        double tail = moving.scene.rig.trailer.x - 4.;
+        moving.scene.obstacles.push_back({{tail - 1.05, 0, 0}, .1, 2});
+        moving.step();
+        CHECK(moving.output.brake == 1 && !moving.output.throttle);
+        for (int i = 0; i < 100; ++i) moving.step();
+        CHECK(std::abs(moving.t.speedMps) <= .02 && moving.output.brake == 1);
+        moving.scene.obstacles.clear();
+        for (int i = 0; i < 75; ++i) moving.step();
+        CHECK(std::ranges::find(moving.reasons, "RESUMING") != moving.reasons.end());
+        moving.scene.obstacles.push_back({{tail - 1.05, 0, 0}, .1, 2});
+        moving.step();
+        CHECK(moving.output.brake == 1 && !moving.output.throttle);
+        moving.scene.obstacles.clear();
+        for (int i = 0; i < 150; ++i) {
+            moving.step();
+            CHECK(!moving.output.throttle);
+        }
+        for (int i = 0; i < 2500 && moving.guard.attempt(); ++i) moving.step();
+        CHECK(moving.t.parked && std::abs(moving.scene.rig.trailer.x) < .3);
+        return 0;
+    }
+    Attempt a;
+    a.scene.obstacles = {{{0, 2.6, 0}, 5, .5}, {{0, -2.6, 0}, 5, .5}};
+    a.scene.fixedCount = a.scene.obstacles.size();
+    a.scene.calibratedYard = a.scene.yard;
+    a.preload();
+    for (int i = 0; i < 9000 && a.guard.attempt(); ++i) a.step();
+    CHECK(std::abs(a.scene.rig.trailer.x) < .3);
+    CHECK(std::ranges::find(a.reasons, "ALIGNED") != a.reasons.end());
+    CHECK(a.t.parked && std::abs(a.t.speedMps) <= .02);
+
+    for (double side : {-1., 1.}) {
+        Attempt b;
+        auto& rig = b.scene.rig;
+        b.place({12, side * 1.8, .24 * side}, .2 * side);
+        if (side > 0) b.age = .08;
+        for (int i = 0; i < 9000 && b.guard.attempt(); ++i) b.step(side > 0 ? 80000 : 20000);
+        CHECK(std::abs(rig.trailer.x) < .3 && std::abs(rig.trailer.y) < .3);
+        CHECK(std::abs(rig.trailer.angle) < .06);
+        CHECK(std::ranges::find(b.reasons, "ALIGNED") != b.reasons.end());
+        CHECK(b.t.parked && std::abs(b.t.speedMps) <= .02);
+    }
+} catch (const std::exception& e) {
+    std::cerr << e.what();
+    return 1;
+}

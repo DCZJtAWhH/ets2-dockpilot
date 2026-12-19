@@ -90,7 +90,7 @@ inline Row decode(std::string_view line, std::string_view run) {
         "core.ready", "core.disconnected", "core.restart", "core.disabled", "heartbeat",
         "self_check.passed", "self_check.failed", "attempt.requested", "attempt.rejected",
         "attempt.finished", "attempt.interrupted", "observation", "observation.failed", "recording.failed",
-        "profile.invalid", "control.request", "authorization.granted", "authorization.revoked",
+        "profile.invalid", "control.request", "maneuver", "authorization.granted", "authorization.revoked",
         "brake.handover", "brake.released", "input.applied", "input.rejected", "input.feedback",
         "input.cleared", "takeover.requested", "takeover.player", "safety.brake_requested",
         "safety.stopped", "safety.parked", "safety.last_input", "safety.last_feedback", "bindings.checked"};
@@ -101,7 +101,9 @@ inline Row decode(std::string_view line, std::string_view run) {
         "EXIT", "DRIVING", "BRAKE", "NOT_READY", "FOCUS_LOST", "PAUSED", "RELOAD", "JOB_CHANGED",
         "STALE_TELEMETRY", "CORE_LOST", "INVALID_COMMAND", "EXPIRED", "SHIFT_FAILED", "PARK_FAILED",
         "NO_RESPONSE", "OVERSPEED", "TEST_STOP", "UNCONFIRMED", "WRONG_DIRECTION", "SUPERSEDED", "REVOKED",
-        "INPUT_TIMEOUT", "INACTIVE", "STEERING", "THROTTLE", "SHIFT", "PARK", "INVALID_BINDINGS"};
+        "INPUT_TIMEOUT", "INACTIVE", "STEERING", "THROTTLE", "SHIFT", "PARK", "INVALID_BINDINGS",
+        "NO_SAFE_PLAN", "PLAN_TIMEOUT", "FOLD_LIMIT", "BLOCKED", "NO_PROGRESS", "TARGET_CHANGED", "DEVIATION",
+        "RESUMING", "SATURATION", "ALIGNED", "PULL_REQUIRED", "OVERSHOOT"};
     auto json = JsonObject::Parse(winrt::to_hstring(line));
     auto text = [&](const wchar_t* key) { return winrt::to_string(json.GetNamedString(key)); };
     auto data = json.GetNamedObject(L"data");
@@ -140,7 +142,23 @@ inline Row decode(std::string_view line, std::string_view run) {
         if (json.GetNamedValue(L"sim_time").ValueType() != winrt::Windows::Data::Json::JsonValueType::Null)
             row.observation.simulation = number(json, L"sim_time");
     }
-    if (row.control) {
+    if (row.event == "maneuver") {
+        row.observation.fields = typedFields(data,
+            {L"authorization_id", L"command_id", L"captured_us", L"observation_id", L"plan_id",
+             L"search_stage", L"planning_us", L"nodes", L"collision_rejects", L"fold_rejects", L"pruned",
+             L"path_m", L"changes", L"segment", L"minimum_m", L"retries", L"progress_m",
+             L"target_longitudinal_m", L"target_lateral_m", L"target_heading_rad", L"articulation_rad",
+             L"lateral_m", L"heading_rad", L"articulation_error_rad", L"overshoot_m", L"reference_mps",
+             L"age_us", L"world_version", L"remaining_us", L"resume_us", L"saturation_us",
+             L"truck_x_m", L"truck_y_m", L"truck_rad", L"trailer_x_m", L"trailer_y_m", L"trailer_rad",
+             L"target_id", L"target_x_m", L"target_y_m", L"target_rad", L"available_m", L"required_m",
+             L"margin_m", L"recoverable_rad", L"hard_rad", L"reference_articulation_rad", L"reference_steer_rad",
+             L"reference_truck_x_m", L"reference_truck_y_m", L"reference_truck_rad",
+             L"reference_trailer_x_m", L"reference_trailer_y_m", L"reference_trailer_rad",
+             L"speed_mps", L"gear", L"steering", L"brake", L"throttle", L"issued_us", L"expires_us",
+             L"target_steering", L"target_throttle", L"target_brake", L"direction"},
+            {L"saturated", L"stop", L"parking_brake", L"connected"});
+    } else if (row.control) {
         row.observation.fields = typedFields(data,
             {L"authorization_id", L"command_id", L"captured_us", L"speed_mps", L"gear", L"steering",
              L"brake", L"throttle", L"target_steering", L"target_throttle", L"target_brake",

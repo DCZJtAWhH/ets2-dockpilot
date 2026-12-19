@@ -91,7 +91,8 @@ struct Row {
             gameSdk ? std::to_string(gameSdk) : "null", optionalText(gameBuild),
             utc, mono, simulation ? std::to_string(*simulation) : "null", attempt ? std::to_string(attempt) : "null",
             recording ? std::to_string(recording) : "null", reason.empty() ? "info" : "warning",
-            event, control ? "M3" : m2 ? "M2" : "M1", reason, dropped, peak, failures, connection.fields(), fields);
+            event, event == "maneuver" ? "M5" : control ? "M3" : m2 ? "M2" : "M1",
+            reason, dropped, peak, failures, connection.fields(), fields);
     }
 };
 
