@@ -1,5 +1,6 @@
 #include "decode.hpp"
 #include "monitor.hpp"
+#include "course.hpp"
 #include <utility>
 
 using namespace dp;
@@ -63,6 +64,7 @@ int respond(Link& link, Id run, Id instance, Log& log, DWORD game) {
     expected.kind = Kind::ready;
     if (!link.send(expected)) return 4;
     Monitor monitor(log, game);
+    Course course;
     while (link.receive(request)) {
         ++expected.seq;
         expected.kind = Kind::stop;
@@ -76,13 +78,26 @@ int respond(Link& link, Id run, Id instance, Log& log, DWORD game) {
         } else {
             expected.kind = Kind::ping;
             expected.sample = request.sample;
+            if (request.testAuthorization && request.attempt) {
+                expected.testAuthorization = request.testAuthorization;
+                expected.attempt = request.attempt;
+            }
             if (request != expected) return 5;
+            auto command = course.next(instance, request.testAuthorization, request.seq, request.sample);
+            if (command.seq) {
+                expected.command = command;
+                Output target{command.steer, command.throttle, command.brake};
+                log.record("control.request", "", request.attempt, {}, {},
+                           ControlData{command.authorization, command.seq, target, request.sample, command});
+            }
             if (request.sample.captured) monitor.push(request.sample);
             expected.kind = log.degraded() ? Kind::pongLimited : Kind::pong;
             if (expected.seq % 25 == 0) log.record("heartbeat");
         }
         if (!link.send(expected)) break;
         expected.attempt = 0;
+        expected.testAuthorization = 0;
+        expected.command = {};
         expected.sample = {};
     }
     return 6;

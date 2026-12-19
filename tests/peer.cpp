@@ -1,4 +1,5 @@
 #include "link.hpp"
+#include "course.hpp"
 #include "check.hpp"
 
 using namespace dp;
@@ -17,6 +18,20 @@ int main(int argc, char** argv) {
     if (std::string_view(fault) == "version") ++message.version;
     CHECK(link.send(message));
     if (message.version != Message{}.version) { Sleep(4000); return 0; }
+    if (std::string_view(fault) == "duplicate") {
+        Course course;
+        Command last;
+        while (link.receive(message) && message.kind == Kind::ping) {
+            message.kind = Kind::pong;
+            if (message.testAuthorization && message.sample.captured) {
+                if (!last.seq || message.sample.speedMps <= .1)
+                    last = course.next(message.instance, message.testAuthorization, message.seq, message.sample);
+                message.command = last;
+            }
+            if (!link.send(message)) break;
+        }
+        return 0;
+    }
     CHECK(link.receive(message) && message.kind == Kind::ping);
     if (std::string_view(fault) == "timeout") { Sleep(4000); return 0; }
     CloseHandle(pipe.value);

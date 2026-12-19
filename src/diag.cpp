@@ -29,7 +29,7 @@ int timeline(std::string_view run, Id attempt) {
     });
     std::map<std::pair<std::string, std::string>, Id> previous;
     std::set<std::string> peers;
-    struct Attempt { bool requested{}, finished{}, rejected{}, observed{}; };
+    struct Attempt { bool requested{}, finished{}, rejected{}, observed{}, test{}, granted{}, takeover{}; };
     std::map<Id, Attempt> attempts;
     std::set<std::string> openPlugins;
     for (const auto& row : rows) {
@@ -45,6 +45,9 @@ int timeline(std::string_view run, Id attempt) {
         if (row.event == "plugin.stopped") openPlugins.erase(row.instance);
         if (!key) continue;
         auto& status = attempts[key];
+        if (row.control) status.test = true;
+        if (row.event == "authorization.granted") status.granted = true;
+        if (row.event == "takeover.player") status.takeover = true;
         if (row.process == "core" && row.event == "observation") status.observed = true;
         if (row.process == "plugin" && row.event == "attempt.requested") status.requested = true;
         if (row.process == "plugin" && row.event == "attempt.finished") status.finished = true;
@@ -55,7 +58,7 @@ int timeline(std::string_view run, Id attempt) {
     for (auto& [id, status] : attempts) {
         if (status.observed && !status.requested) continue;
         if (!status.finished) ++unknown;
-        if (!status.finished || !status.requested || !status.rejected) ++gaps;
+        if (!status.finished || !status.requested || (!status.test && !status.rejected)) ++gaps;
     }
     gaps += openPlugins.size();
     size_t missing = 0;
@@ -63,7 +66,8 @@ int timeline(std::string_view run, Id attempt) {
         if (!previous.contains({"core", peer})) ++missing;
     gaps += missing;
     auto outcome = !attempt ? "run" : unknown ? "unknown" :
-        attempts.at(attempt).observed ? "observed" : "rejected";
+        attempts.at(attempt).observed ? "observed" : attempts.at(attempt).takeover ? "takeover" :
+        attempts.at(attempt).granted ? "incomplete" : "rejected";
     std::cout << std::format(
         R"({{"schema_version":1,"run_id":"{}","event":"summary","gaps":{},"missing_instances":{},"unknown_attempts":{},"open_plugins":{},"result":"{}"}})" "\n",
         run, gaps, missing, unknown, openPlugins.size(), outcome);

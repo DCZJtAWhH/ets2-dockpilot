@@ -31,6 +31,12 @@ install(TARGETS dockpilot dockpilot-core dockpilot-diag dockpilot-replay RUNTIME
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(course_test tests/course.cpp)
+    add_test(NAME course COMMAND course_test)
+    add_library(simulated SHARED src/plugin.cpp src/plugin.def)
+    target_compile_definitions(simulated PRIVATE DOCKPILOT_FAKE_KEYS)
+    add_executable(guard_test tests/guard.cpp)
+    add_test(NAME guard COMMAND guard_test)
     add_test(NAME replay COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
         -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.ps1" "$<TARGET_FILE_DIR:host>")
     add_test(NAME export COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
@@ -46,7 +52,8 @@ if(BUILD_TESTING)
     set_tests_properties(slow_disk PROPERTIES TIMEOUT 10)
     add_executable(peer tests/peer.cpp)
     add_executable(host tests/host.cpp)
-    foreach(scenario telemetry no_frames unwritable probe timeout version disconnect missing crash lifecycle)
+    foreach(scenario telemetry no_frames unwritable probe timeout version disconnect missing crash lifecycle
+                     bindings takeover interruption exercise duplicate)
         add_test(NAME ${scenario} COMMAND host ${scenario})
         set_tests_properties(${scenario} PROPERTIES TIMEOUT 20 WORKING_DIRECTORY "$<TARGET_FILE_DIR:host>")
     endforeach()

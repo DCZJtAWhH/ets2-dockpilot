@@ -1,5 +1,7 @@
 #include "check.hpp"
+#include "control.hpp"
 #include <scssdk_telemetry.h>
+#include <scssdk_input.h>
 #include <eurotrucks2/scssdk_telemetry_eut2.h>
 #include <map>
 #include <tlhelp32.h>
@@ -126,6 +128,171 @@ std::string readLogs(const fs::path& root, std::string_view prefix) {
     return text;
 }
 
+scs_input_device_t device;
+SCSAPI_RESULT registerDevice(const scs_input_device_t* info) {
+    device = *info;
+    CHECK(device.type == SCS_INPUT_DEVICE_TYPE_generic && device.input_count == 6);
+    const char* names[]{"steering", "throttle", "brake", "up", "down", "park"};
+    for (unsigned i = 0; i < device.input_count; ++i) {
+        CHECK(std::string_view(device.inputs[i].name) == names[i]);
+        CHECK(device.inputs[i].value_type == (i < 3 ? SCS_VALUE_TYPE_float : SCS_VALUE_TYPE_bool));
+    }
+    return SCS_RESULT_ok;
+}
+
+dp::Output poll() {
+    dp::Output out;
+    scs_input_event_t event{};
+    auto flags = SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame;
+    unsigned corrections = 0;
+    for (unsigned i = 0; ; ++i) {
+        auto result = device.input_event_callback(&event, flags, device.callback_context);
+        flags = 0;
+        if (result == SCS_RESULT_not_found) {
+            CHECK(i == 6);
+            return out;
+        }
+        CHECK(result == SCS_RESULT_ok);
+        // A disconnect can occur between two calls. Allow the transitions
+        // to protective braking and then to player takeover within this frame.
+        if (i && !event.input_index) {
+            CHECK(++corrections <= 2);
+            i = 0;
+        }
+        CHECK(i < 6 && event.input_index == i);
+        if (corrections) {
+            if (i == 2) CHECK(event.value_float.value == 0 || event.value_float.value == 1);
+            else if (i < 3) CHECK(!event.value_float.value);
+            else CHECK(!event.value_bool.value);
+        }
+        switch (i) {
+        case 0: out.steer = event.value_float.value; break;
+        case 1: out.throttle = event.value_float.value; break;
+        case 2: out.brake = event.value_float.value; break;
+        case 3: out.up = event.value_bool.value != 0; break;
+        case 4: out.down = event.value_bool.value != 0; break;
+        case 5: out.park = event.value_bool.value != 0; break;
+        }
+    }
+}
+
+void telemetry(dp::Output feedback, int gear, float speed, bool parked) {
+    scs_telemetry_frame_start_t info{};
+    info.simulation_time = GetTickCount64() * 1000;
+    emit(SCS_TELEMETRY_EVENT_frame_start, &info);
+    for (auto& [name, input] : channels) {
+        scs_value_t value{};
+        value.type = input.type;
+        if (name == SCS_TELEMETRY_TRUCK_CHANNEL_speed) value.value_float.value = speed;
+        if (name == SCS_TELEMETRY_TRUCK_CHANNEL_engine_gear) value.value_s32.value = gear;
+        if (name == SCS_TELEMETRY_TRUCK_CHANNEL_effective_steering) value.value_float.value = feedback.steer;
+        if (name == SCS_TELEMETRY_TRUCK_CHANNEL_effective_brake) value.value_float.value = feedback.brake;
+        if (name == SCS_TELEMETRY_TRUCK_CHANNEL_input_throttle) value.value_float.value = feedback.throttle;
+        if (name == SCS_TELEMETRY_TRUCK_CHANNEL_parking_brake) value.value_bool.value = parked;
+        input.callback(name.c_str(), SCS_U32_NIL, &value, input.context);
+    }
+    emit(SCS_TELEMETRY_EVENT_frame_end);
+}
+
+dp::Output sample(const char* keys, dp::Output feedback = {}, int gear = 1, float speed = 0,
+                  bool parked = false) {
+    CHECK(SetEnvironmentVariableA("SIM_KEYS", keys));
+    telemetry(feedback, gear, speed, parked);
+    return poll();
+}
+
+dp::Output pullAway() {
+    CHECK(sample("S") == dp::Output{});
+    auto result = sample("ZS");
+    CHECK(result.brake == 1);
+    eventually([&] {
+        result = sample("Z", result);
+        return result.throttle > 0;
+    });
+    CHECK(result.steer > 0 && result.brake == 0);
+    return result;
+}
+
+void interruption(const fs::path& root, bool duplicate) {
+    auto out = pullAway();
+    auto pid = children().at(0);
+    if (!duplicate) {
+        HANDLE process = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+        CHECK(process && TerminateProcess(process, 42));
+        CloseHandle(process);
+    }
+    eventually([&] {
+        out = sample("Z", out, 1, .5f);
+        return out.brake > 0;
+    });
+    CHECK(out.throttle == 0 && out.steer == 0 && !out.park);
+    eventually([&] {
+        out = sample("Z", out);
+        CHECK(!out.throttle && out.brake > 0);
+        return out.park;
+    });
+    CHECK(sample("Z", out, 1, 0, true) == dp::Output{});
+    eventually([&] {
+        auto evidence = readLogs(root, "plugin-");
+        CHECK(evidence.find("attempt.finished") == evidence.rfind("attempt.finished"));
+        if (duplicate && (evidence.find("input.rejected") == std::string::npos ||
+                          evidence.find("INVALID_COMMAND") == std::string::npos)) return false;
+        return evidence.find("authorization.revoked") != std::string::npos &&
+               evidence.find("safety.stopped") != std::string::npos &&
+               evidence.find("safety.parked") != std::string::npos;
+    });
+    if (!duplicate) {
+        expect("STANDBY");
+        CHECK(children().at(0) != pid);
+        CHECK(sample("Z") == dp::Output{});
+    }
+}
+
+void exercise() {
+    auto out = pullAway();
+    int gear = 1;
+    float speed = .5f;
+    bool reversed = false;
+    eventually([&] {
+        out = sample("Z", out, gear, speed);
+        if (out.brake) speed = 0;
+        if (out.down) {
+            CHECK(!out.throttle && !speed);
+            --gear;
+        }
+        if (gear < 0 && out.throttle) {
+            CHECK(out.steer < 0);
+            reversed = true;
+            speed = -.5f;
+        }
+        return out.park;
+    });
+    CHECK(reversed && !speed && gear == -1);
+    CHECK(sample("Z", out, gear, speed, true) == dp::Output{});
+    CHECK(sample("Z", {}, gear, speed, true) == dp::Output{});
+    CHECK(messages.find("safety.parked") != std::string::npos);
+}
+
+void midFrameInterruption(bool delay) {
+    auto moving = pullAway();
+    telemetry(moving, 1, .5f, false);
+    scs_input_event_t event{};
+    CHECK(device.input_event_callback(&event, SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame,
+                                      device.callback_context) == SCS_RESULT_ok);
+    CHECK(event.input_index == 0 && event.value_float.value > 0);
+    if (delay) Sleep(170);
+    else CHECK(SetEnvironmentVariableA("SIM_KEYS", "X"));
+    for (unsigned i = 0; i < 6; ++i) {
+        CHECK(device.input_event_callback(&event, 0, device.callback_context) == SCS_RESULT_ok);
+        CHECK(event.input_index == i);
+        if (delay && i == 2) CHECK(event.value_float.value == 1);
+        else if (i < 3) CHECK(!event.value_float.value);
+        else CHECK(!event.value_bool.value);
+    }
+    CHECK(device.input_event_callback(&event, 0, device.callback_context) == SCS_RESULT_not_found);
+    CHECK(sample("X") == dp::Output{});
+}
+
 int main(int argc, char** argv) try {
     CHECK(argc == 2);
     const std::string scenario = argv[1];
@@ -139,18 +306,52 @@ int main(int argc, char** argv) try {
     } else CHECK(SetEnvironmentVariableW(L"LOCALAPPDATA", root.c_str()));
     CHECK(SetEnvironmentVariableW(L"DOCKPILOT_PROBE", scenario == "probe" ? L"1" : L"0"));
     if (scenario == "unwritable" || scenario == "no_frames") std::ofstream(root / "DockPilot") << "blocked";
-    CHECK(SetEnvironmentVariableW(L"DOCKPILOT_RECORD", scenario == "record" ? L"1" : L"0"));
+    wchar_t record[2]{};
+    bool recording = scenario == "record" || (scenario == "exercise" &&
+        GetEnvironmentVariableW(L"DOCKPILOT_TEST_RECORD", record, 2) == 1 && record[0] == '1');
+    CHECK(SetEnvironmentVariableW(L"DOCKPILOT_RECORD", recording ? L"1" : L"0"));
     auto plugin = root / "dockpilot.dll";
-    fs::copy_file("dockpilot.dll", plugin);
+    bool simulation = scenario == "takeover" || scenario == "exercise" ||
+                      scenario == "duplicate" || scenario == "interruption";
+    fs::copy_file(simulation ? "simulated.dll" : "dockpilot.dll", plugin);
     bool faulty = scenario == "timeout" || scenario == "disconnect" || scenario == "version";
     CHECK(SetEnvironmentVariableA("PEER_FAULT", scenario.c_str()));
-    if (scenario != "missing" && scenario != "no_frames")
-        fs::copy_file(faulty ? "peer.exe" : "dockpilot-core.exe", root / "dockpilot-core.exe");
+    if (scenario != "missing" && scenario != "no_frames" && scenario != "bindings")
+        fs::copy_file(faulty || scenario == "duplicate" ? "peer.exe" : "dockpilot-core.exe",
+                      root / "dockpilot-core.exe");
     HMODULE dll = LoadLibraryW(plugin.c_str());
     CHECK(dll);
     auto init = std::bit_cast<decltype(&scs_telemetry_init)>(GetProcAddress(dll, "scs_telemetry_init"));
     auto shutdown = std::bit_cast<decltype(&scs_telemetry_shutdown)>(GetProcAddress(dll, "scs_telemetry_shutdown"));
-    CHECK(init && shutdown && !GetProcAddress(dll, "scs_input_init"));
+    auto inputInit = std::bit_cast<decltype(&scs_input_init)>(GetProcAddress(dll, "scs_input_init"));
+    auto inputShutdown = std::bit_cast<decltype(&scs_input_shutdown)>(GetProcAddress(dll, "scs_input_shutdown"));
+    CHECK(init && shutdown && inputInit && inputShutdown);
+    scs_input_init_params_v100_t input{};
+    input.common.game_id = "eut2";
+    input.common.log = report;
+    input.register_device = registerDevice;
+    for (auto name : {"DOCKPILOT_START_KEY", "DOCKPILOT_EXIT_KEY", "DOCKPILOT_DRIVING_KEYS", "DOCKPILOT_BRAKE_KEYS"})
+        SetEnvironmentVariableA(name, nullptr);
+    CHECK(SetEnvironmentVariableW(L"DOCKPILOT_TEST_DRIVE", L"0"));
+    CHECK(inputInit(SCS_INPUT_VERSION_CURRENT, &input) == SCS_RESULT_ok);
+    CHECK(!device.input_count);
+    inputShutdown();
+    if (scenario == "bindings") {
+        CHECK(SetEnvironmentVariableW(L"DOCKPILOT_TEST_DRIVE", L"1"));
+        for (auto invalid : {L"", L"221", L"83", L"65", L"160", L"999", L"91,92", L"bad"}) {
+            CHECK(SetEnvironmentVariableW(L"DOCKPILOT_START_KEY", invalid));
+            CHECK(inputInit(SCS_INPUT_VERSION_CURRENT, &input) == SCS_RESULT_invalid_parameter);
+            CHECK(!device.input_count);
+        }
+        CHECK(messages.find("INVALID_BINDINGS") != std::string::npos);
+        CHECK(SetEnvironmentVariableW(L"DOCKPILOT_START_KEY", L"90"));
+        CHECK(inputInit(SCS_INPUT_VERSION_CURRENT, &input) == SCS_RESULT_ok);
+        CHECK(device.input_count == 6);
+        CHECK(poll() == dp::Output{}); // Input SDK can load before telemetry.
+        inputShutdown();
+        FreeLibrary(dll);
+        return 0;
+    }
     scs_telemetry_init_params_v101_t params{};
     params.common.game_id = "eut2";
     params.common.log = report;
@@ -193,6 +394,82 @@ int main(int argc, char** argv) try {
     }
     expect("STANDBY");
     CHECK(children().size() == 1);
+    if (simulation) {
+        CHECK(SetEnvironmentVariableW(L"DOCKPILOT_TEST_DRIVE", L"1"));
+        CHECK(SetEnvironmentVariableW(L"DOCKPILOT_START_KEY", L"83"));
+        CHECK(inputInit(SCS_INPUT_VERSION_CURRENT, &input) == SCS_RESULT_invalid_parameter);
+        CHECK(SetEnvironmentVariableW(L"DOCKPILOT_START_KEY", L"90")); // Z
+        CHECK(SetEnvironmentVariableW(L"DOCKPILOT_EXIT_KEY", L"88")); // X
+        CHECK(inputInit(SCS_INPUT_VERSION_CURRENT, &input) == SCS_RESULT_ok);
+        eventually([&] {
+            auto evidence = readLogs(root, "plugin-");
+            return evidence.find("bindings.checked") != evidence.rfind("bindings.checked") &&
+                   evidence.find("INVALID_BINDINGS") != std::string::npos;
+        });
+        emit(SCS_TELEMETRY_EVENT_started);
+        if (scenario != "takeover") {
+            if (scenario == "exercise") exercise();
+            else interruption(root, scenario == "duplicate");
+            inputShutdown();
+            shutdown();
+            FreeLibrary(dll);
+            eventually([] { return children().empty(); });
+            std::cout << root.filename().string() << "\n";
+            return 0;
+        }
+        CHECK(sample("Z") == dp::Output{});
+        CHECK(sample("") == dp::Output{});
+        CHECK(sample("Z").brake == 1);
+        CHECK(device.input_active_callback);
+        device.input_active_callback(0, device.callback_context);
+        device.input_active_callback(1, device.callback_context);
+        CHECK(sample("Z") == dp::Output{});
+        CHECK(sample("") == dp::Output{});
+        CHECK(sample("ZS") == dp::Output{}); // The brake was not held before starting.
+        CHECK(sample("S") == dp::Output{});
+        CHECK(sample("ZS").brake == 1);
+        CHECK(sample("ZS").brake == 1);
+        CHECK(sample("X") == dp::Output{});
+        CHECK(sample("Z").brake == 1);
+        messages.clear();
+        emit(SCS_TELEMETRY_EVENT_paused);
+        CHECK(messages.find("TAKE OVER NOW") != std::string::npos);
+        CHECK(poll() == dp::Output{});
+        emit(SCS_TELEMETRY_EVENT_started);
+        CHECK(sample("Z") == dp::Output{});
+        auto lost = pullAway();
+        messages.clear();
+        scs_input_event_t partial{};
+        CHECK(device.input_event_callback(&partial, SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame,
+                                          device.callback_context) == SCS_RESULT_ok);
+        CHECK(partial.input_index == 0 && partial.value_float.value > 0);
+        for (int i = 0; i < 10; ++i) {
+            Sleep(20);
+            telemetry(lost, 1, .5f, false);
+        }
+        CHECK(messages.find("TAKE OVER NOW - stop unconfirmed INPUT_TIMEOUT") != std::string::npos);
+        CHECK(device.input_event_callback(&partial, 0, device.callback_context) == SCS_RESULT_ok);
+        CHECK(partial.input_index == 0 && !partial.value_float.value);
+        CHECK(poll() == dp::Output{});
+        CHECK(sample("Z") == dp::Output{});
+        midFrameInterruption(false);
+        midFrameInterruption(true);
+        const std::pair<const char*, const char*> actions[]{
+            {"A", "STEERING"}, {"D", "STEERING"}, {"W", "THROTTLE"}, {"\x10", "SHIFT"},
+            {" ", "PARK"}, {"S", "BRAKE"}, {"X", "EXIT"}
+        };
+        for (auto [key, action] : actions) {
+            auto out = pullAway();
+            messages.clear();
+            CHECK(sample(key, out, 1, .5f) == dp::Output{});
+            CHECK(messages.find(std::string("takeover.player ") + action) != std::string::npos);
+            CHECK(sample("", {}, 1, .5f) == dp::Output{});
+        }
+        auto moving = pullAway();
+        CHECK(sample("-", moving, 1, .5f).brake == 1);
+        CHECK(sample("X", {}, 1, .5f) == dp::Output{});
+        inputShutdown();
+    }
     if (scenario == "record") {
         drive();
         eventually([&] { return readLogs(root, "core-").find("observation_id") != std::string::npos; });

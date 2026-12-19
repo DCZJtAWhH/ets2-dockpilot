@@ -32,26 +32,34 @@ inline bool timestamp(std::string_view value) {
     return true;
 }
 
-inline std::string observationFields(const JsonObject& data) {
+inline std::string typedFields(const JsonObject& data, std::initializer_list<const wchar_t*> numbers,
+                               std::initializer_list<const wchar_t*> flags) {
     using Type = winrt::Windows::Data::Json::JsonValueType;
-    std::string fields = R"(,"source":"scs")";
-    for (auto key : {L"available", L"subscribed", L"marker_threshold", L"profile_version", L"patch_threshold",
-                     L"observation_id", L"captured_us", L"age_us", L"epoch", L"job_id", L"speed_mps",
-                     L"gear", L"steering", L"brake", L"throttle", L"truck_x_m", L"truck_y_m", L"truck_rad",
-                     L"trailer_x_m", L"trailer_y_m", L"trailer_rad", L"articulation_rad", L"frame_us",
-                     L"frame_age_us", L"width", L"height", L"view", L"candidates", L"score",
-                     L"marker_x_px", L"marker_y_px", L"marker_rad"}) {
+    std::string fields;
+    for (auto key : numbers) {
         if (!data.HasKey(key)) continue;
         auto v = data.GetNamedValue(key);
         fields += std::format(R"(,"{}":{})", winrt::to_string(key),
             v.ValueType() == Type::Null ? "null" : std::format("{}", v.GetNumber()));
     }
-    for (auto key : {L"paused", L"connected", L"parking_brake", L"rear_known", L"accepted"}) {
+    for (auto key : flags) {
         if (!data.HasKey(key)) continue;
         auto v = data.GetNamedValue(key);
         fields += std::format(R"(,"{}":{})", winrt::to_string(key),
             v.ValueType() == Type::Null ? "null" : v.GetBoolean() ? "true" : "false");
     }
+    return fields;
+}
+
+inline std::string observationFields(const JsonObject& data) {
+    auto fields = R"(,"source":"scs")" + typedFields(data,
+        {L"available", L"subscribed", L"marker_threshold", L"profile_version", L"patch_threshold",
+         L"observation_id", L"captured_us", L"age_us", L"epoch", L"job_id", L"speed_mps",
+         L"gear", L"steering", L"brake", L"throttle", L"truck_x_m", L"truck_y_m", L"truck_rad",
+         L"trailer_x_m", L"trailer_y_m", L"trailer_rad", L"articulation_rad", L"frame_us",
+         L"frame_age_us", L"width", L"height", L"view", L"candidates", L"score",
+         L"marker_x_px", L"marker_y_px", L"marker_rad"},
+        {L"paused", L"connected", L"parking_brake", L"rear_known", L"accepted"});
     static const std::set<std::string> reasons{
         "no_frame", "old_frame", "no_sample", "old_sample", "paused", "unknown_view", "view_changed",
         "frozen", "ambiguous", "no_marker", "direction_unknown", "marker", "old_prompt"};
@@ -69,11 +77,18 @@ inline Row decode(std::string_view line, std::string_view run) {
         "core.ready", "core.disconnected", "core.restart", "core.disabled", "heartbeat",
         "self_check.passed", "self_check.failed", "attempt.requested", "attempt.rejected",
         "attempt.finished", "attempt.interrupted", "observation", "observation.failed", "recording.failed",
-        "profile.invalid"};
+        "profile.invalid", "control.request", "authorization.granted", "authorization.revoked",
+        "brake.handover", "brake.released", "input.applied", "input.rejected", "input.feedback",
+        "input.cleared", "takeover.requested", "takeover.player", "safety.brake_requested",
+        "safety.stopped", "safety.parked", "safety.last_input", "safety.last_feedback", "bindings.checked"};
     static const std::set<std::string> reasons{
         "", "M1_DISABLED", "INVALID_HELLO", "START_FAILED", "CORE_EXITED", "PIPE_LOST",
         "VERSION_MISMATCH", "SELF_CHECK_FAILED", "HEARTBEAT_TIMEOUT", "INVALID_HEARTBEAT",
-        "RESTART_LIMIT", "RECORD_INTERRUPTED", "INVALID_PROFILE", "WRITE_FAILED", "OBSERVER_ERROR"};
+        "RESTART_LIMIT", "RECORD_INTERRUPTED", "INVALID_PROFILE", "WRITE_FAILED", "OBSERVER_ERROR",
+        "EXIT", "DRIVING", "BRAKE", "NOT_READY", "FOCUS_LOST", "PAUSED", "RELOAD", "JOB_CHANGED",
+        "STALE_TELEMETRY", "CORE_LOST", "INVALID_COMMAND", "EXPIRED", "SHIFT_FAILED", "PARK_FAILED",
+        "NO_RESPONSE", "OVERSPEED", "TEST_STOP", "UNCONFIRMED", "WRONG_DIRECTION", "SUPERSEDED", "REVOKED",
+        "INPUT_TIMEOUT", "INACTIVE", "STEERING", "THROTTLE", "SHIFT", "PARK", "INVALID_BINDINGS"};
     auto json = JsonObject::Parse(winrt::to_hstring(line));
     auto text = [&](const wchar_t* key) { return winrt::to_string(json.GetNamedString(key)); };
     auto data = json.GetNamedObject(L"data");
@@ -107,9 +122,18 @@ inline Row decode(std::string_view line, std::string_view run) {
         row.connection.exitCode = static_cast<DWORD>(number(data, L"exit_code"));
     if (json.GetNamedValue(L"attempt_id").ValueType() != winrt::Windows::Data::Json::JsonValueType::Null)
         row.attempt = number(json, L"attempt_id");
-    if (row.event == "observation") {
+    row.control = data.HasKey(L"authorization_id");
+    if (row.event == "observation" || row.control) {
         if (json.GetNamedValue(L"sim_time").ValueType() != winrt::Windows::Data::Json::JsonValueType::Null)
             row.observation.simulation = number(json, L"sim_time");
+    }
+    if (row.control) {
+        row.observation.fields = typedFields(data,
+            {L"authorization_id", L"command_id", L"captured_us", L"speed_mps", L"gear", L"steering",
+             L"brake", L"throttle", L"target_steering", L"target_throttle", L"target_brake",
+             L"direction", L"issued_us", L"expires_us"},
+            {L"parking_brake", L"up", L"down", L"park", L"stop"});
+    } else if (row.event == "observation") {
         if (json.GetNamedValue(L"recording_id").ValueType() != winrt::Windows::Data::Json::JsonValueType::Null)
             row.observation.recording = number(json, L"recording_id");
         row.observation.fields = observationFields(data);

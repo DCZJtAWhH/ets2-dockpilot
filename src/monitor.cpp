@@ -4,14 +4,6 @@
 #include "decode.hpp"
 
 namespace dp {
-namespace {
-bool enabled(const wchar_t* name) {
-    wchar_t flag[2]{};
-    return GetEnvironmentVariableW(name, flag, 2) == 1 && flag[0] == '1';
-}
-
-}
-
 void Monitor::push(Telemetry t) {
     std::lock_guard lock(mutex);
     if (pending.size() >= 64) pending.pop_front();

@@ -1,6 +1,10 @@
 #include "child.hpp"
 #include "files.hpp"
 #include "sdk.hpp"
+#include "keyboard.hpp"
+#include "guard.hpp"
+#include "exchange.hpp"
+#include <scssdk_input.h>
 #include <eurotrucks2/scssdk_eut2.h>
 #include <array>
 #include <atomic>
@@ -11,6 +15,10 @@ namespace {
 using namespace dp;
 struct Session {
     Sampler sampler;
+    Exchange exchange;
+    Guard guard;
+    bool armed{};
+    Id lastInput{};
     HMODULE module{};
     Handle stop{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     // The worker is the only producer. The SDK drains one notice per frame.
@@ -32,6 +40,80 @@ struct Session {
 };
 
 std::shared_ptr<Session> active; // Accessed only in SDK calls.
+bool initialized{};
+std::optional<bool> binding;
+Keyboard keyboard;
+unsigned nextInput{};
+Output output{};
+
+Output drive(Keys keys, bool focused) {
+    if (!active) return {};
+    auto [instance, command] = active->exchange.take();
+    auto& guard = active->guard;
+    auto& t = active->sampler.forInput();
+    if (!focused || t.paused) active->armed = false;
+    else if (!keys.start) active->armed = true;
+    keys.start &= active->armed;
+    auto emit = [&](const ControlEvent& event) {
+        active->exchange.record(event, t);
+        auto name = std::string_view(event.name);
+        if (name == "input.applied" || name == "input.feedback" || name == "input.cleared") return;
+        bool alarm = name == "takeover.requested";
+        std::string_view notice = name;
+        if (alarm) {
+            notice = "TAKE OVER NOW - stop unconfirmed";
+#ifndef DOCKPILOT_FAKE_KEYS
+            MessageBeep(MB_ICONERROR);
+#endif
+        }
+        if (name == "brake.handover") notice = "Release service brake when ready";
+        auto text = std::format("DockPilot TEST {} {} {}", event.attempt, notice, event.reason);
+        active->log(alarm ? SCS_LOG_TYPE_warning : SCS_LOG_TYPE_message, text.c_str());
+    };
+    auto result = guard.tick(monoUs(), t, keys, focused, instance, command, emit);
+    active->exchange.publish(instance, guard.attempt(), guard.authorization());
+    return result;
+}
+
+void resetInput(Keys cause) {
+    if (!active) return;
+    if (active->guard.attempt()) drive(cause, false);
+    active->armed = false;
+    output = {};
+    nextInput = 0;
+}
+
+SCSAPI_VOID activation(scs_u8_t enabled, scs_context_t) {
+    if (!enabled) resetInput({.inactive = true});
+}
+
+SCSAPI_RESULT inputEvent(scs_input_event_t* event, scs_u32_t flags, scs_context_t) {
+    if (flags & SCS_INPUT_EVENT_CALLBACK_FLAG_first_after_activation) resetInput({.inactive = true});
+    bool first = flags & SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame;
+    bool focused{};
+    auto keys = keyboard.read(focused);
+    if (active) active->lastInput = monoUs();
+    // The engine pulls one axis or button per call. A safety transition
+    // replaces the entire batch, including any nonzero axes already sent.
+    if (first || (active && active->guard.needsCheck(active->lastInput, active->sampler.forInput(),
+                                                     keys, focused, active->exchange.instance()))) {
+        output = drive(keys, focused);
+        nextInput = 0;
+    }
+    event->input_index = nextInput;
+    switch (nextInput) {
+    case 0: event->value_float.value = output.steer; break;
+    case 1: event->value_float.value = output.throttle; break;
+    case 2: event->value_float.value = output.brake; break;
+    case 3: event->value_bool.value = output.up; break;
+    case 4: event->value_bool.value = output.down; break;
+    case 5: event->value_bool.value = output.park; break;
+    default: return SCS_RESULT_not_found;
+    }
+    ++nextInput;
+    return SCS_RESULT_ok;
+}
+
 std::mutex owner; // Serializes workers across rapid unload/reload.
 
 const char* serve(Session& session, Id run, Log& log, Connection& connection) {
@@ -43,6 +125,7 @@ const char* serve(Session& session, Id run, Log& log, Connection& connection) {
     Child core;
     if (!pipe || !core.launch(session.module, run)) return "START_FAILED";
     auto disconnect = [&]() {
+        session.exchange.connect(0);
         DWORD code{};
         if (WaitForSingleObject(core.process.value, 20) == WAIT_OBJECT_0 &&
             GetExitCodeProcess(core.process.value, &code)) {
@@ -63,6 +146,11 @@ const char* serve(Session& session, Id run, Log& log, Connection& connection) {
     if (!message.instance || message != response) return "SELF_CHECK_FAILED";
     connection.peer = message.instance;
     log.record("core.ready", "", 0, connection);
+    session.exchange.connect(message.instance);
+    struct Disconnect {
+        Exchange& exchange;
+        ~Disconnect() { exchange.connect(0); }
+    } reset{session.exchange};
     session.notify("DockPilot STANDBY (manual driving)");
     if (session.probe) {
         session.probe = false;
@@ -89,6 +177,7 @@ const char* serve(Session& session, Id run, Log& log, Connection& connection) {
         if (signal == WAIT_TIMEOUT && sample.captured == lastSent && monoUs() - lastBeat < 200000) continue;
         ++message.seq;
         message.sample = {};
+        message.attempt = message.testAuthorization = 0;
         if (signal == WAIT_OBJECT_0) {
             message.kind = Kind::stop;
             link.send(message);
@@ -100,13 +189,21 @@ const char* serve(Session& session, Id run, Log& log, Connection& connection) {
         }
         lastBeat = monoUs();
         message.kind = Kind::ping;
+        session.exchange.request(message);
         if (!link.send(message) || !link.receive(response)) {
             if (link.timedOut) return "HEARTBEAT_TIMEOUT";
             return disconnect();
         }
         bool peerLimited = response.kind == Kind::pongLimited;
         message.kind = peerLimited ? Kind::pongLimited : Kind::pong;
+        auto command = std::exchange(response.command, {});
         if (response != message) return "INVALID_HEARTBEAT";
+        if (command.seq && !session.exchange.offer(message, command)) {
+            session.exchange.connect(0);
+            log.record("input.rejected", "INVALID_COMMAND", message.attempt, connection, {},
+                       ControlData{command.authorization, command.seq, {}, sample});
+            return "INVALID_COMMAND";
+        }
         connection.lastSeq = message.seq;
         session.limited = log.degraded() || peerLimited;
         if (message.seq % 25 == 0) log.record("heartbeat");
@@ -124,6 +221,11 @@ DWORD WINAPI worker(void* context) {
             Source source{run, monoUs(), "plugin", session.gameSdk};
             Files files(source);
             Log log(std::ref(files), source);
+            session.exchange.attach(&log);
+            struct Detach {
+                Exchange& exchange;
+                ~Detach() { exchange.attach(nullptr); }
+            } detach{session.exchange};
             log.record("plugin.loaded");
             wchar_t probe[2]{};
             session.probe = GetEnvironmentVariableW(L"DOCKPILOT_PROBE", probe, 2) == 1 && probe[0] == '1';
@@ -141,6 +243,7 @@ DWORD WINAPI worker(void* context) {
                 if (++failures > 3) {
                     log.record("core.disabled", "RESTART_LIMIT");
                     session.disabled = failure;
+                    WaitForSingleObject(session.stop.value, INFINITE);
                     break;
                 }
                 log.record("core.restart");
@@ -156,6 +259,8 @@ DWORD WINAPI worker(void* context) {
 
 SCSAPI_VOID frame(scs_event_t, const void* info, scs_context_t) {
     if (info) active->sampler.begin(*static_cast<const scs_telemetry_frame_start_t*>(info));
+    if (active->guard.attempt() && monoUs() - active->lastInput >= 160000)
+        resetInput({.inputTimeout = true});
     if (bool limited = active->limited; limited != active->reportedLimited) {
         active->reportedLimited = limited;
         active->log(SCS_LOG_TYPE_message,
@@ -184,13 +289,14 @@ SCSAPI_RESULT scs_telemetry_init(scs_u32_t version, const scs_telemetry_init_par
     if (std::string_view(params->common.game_id) != SCS_GAME_ID_EUT2) return SCS_RESULT_unsupported;
 
     auto session = std::make_shared<Session>();
+    if (binding) session->exchange.binding(*binding);
     auto context = std::make_unique<std::shared_ptr<Session>>(session);
     session->gameSdk = params->common.game_version;
     session->log = params->common.log;
     session->unsubscribe = params->unregister_from_event;
     if (!session->stop || params->register_for_event(SCS_TELEMETRY_EVENT_frame_start, frame, nullptr)
         != SCS_RESULT_ok) return SCS_RESULT_generic_error;
-    if (!session->sampler.subscribe(*params)) {
+    if (!session->sampler.subscribe(*params, [] { resetInput({}); })) {
         session->sampler.unsubscribe();
         session->unsubscribe(SCS_TELEMETRY_EVENT_frame_start);
         return SCS_RESULT_generic_error;
@@ -213,8 +319,48 @@ SCSAPI_RESULT scs_telemetry_init(scs_u32_t version, const scs_telemetry_init_par
 
 SCSAPI_VOID scs_telemetry_shutdown() {
     if (!active) return;
+    resetInput({.inactive = true});
     active->sampler.unsubscribe();
     active->unsubscribe(SCS_TELEMETRY_EVENT_frame_start);
     SetEvent(active->stop.value);
     active.reset();
+}
+
+SCSAPI_RESULT scs_input_init(scs_u32_t version, const scs_input_init_params_t* base) {
+    if (version != SCS_INPUT_VERSION_CURRENT) return SCS_RESULT_unsupported;
+    if (initialized) return SCS_RESULT_already_registered;
+    auto params = static_cast<const scs_input_init_params_v100_t*>(base);
+    if (!params || !params->common.game_id || !params->common.log || !params->register_device)
+        return SCS_RESULT_invalid_parameter;
+    if (std::string_view(params->common.game_id) != SCS_GAME_ID_EUT2) return SCS_RESULT_unsupported;
+    wchar_t enable[2]{};
+    if (GetEnvironmentVariableW(L"DOCKPILOT_TEST_DRIVE", enable, 2) == 1 && enable[0] == '1') {
+        keyboard = {};
+        binding = keyboard.configure();
+        if (active) active->exchange.binding(*binding);
+        if (!*binding) {
+            params->common.log(SCS_LOG_TYPE_error, "DockPilot INVALID_BINDINGS");
+            return SCS_RESULT_invalid_parameter;
+        }
+        static constexpr scs_input_device_input_t inputs[]{
+            {"steering", "Steering", SCS_VALUE_TYPE_float},
+            {"throttle", "Throttle", SCS_VALUE_TYPE_float},
+            {"brake", "Brake", SCS_VALUE_TYPE_float},
+            {"up", "Shift Up", SCS_VALUE_TYPE_bool},
+            {"down", "Shift Down", SCS_VALUE_TYPE_bool},
+            {"park", "Parking Brake", SCS_VALUE_TYPE_bool}
+        };
+        const scs_input_device_t device{"dockpilot", "DockPilot", SCS_INPUT_DEVICE_TYPE_generic,
+            std::size(inputs), inputs, nullptr, activation, inputEvent};
+        auto result = params->register_device(&device);
+        if (result != SCS_RESULT_ok) return result;
+    }
+    initialized = true;
+    return SCS_RESULT_ok;
+}
+
+SCSAPI_VOID scs_input_shutdown() {
+    resetInput({.inactive = true});
+    binding.reset();
+    initialized = false;
 }

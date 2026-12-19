@@ -1,6 +1,6 @@
 #pragma once
 #include <windows.h>
-#include "telemetry.hpp"
+#include "control.hpp"
 #include <string>
 
 namespace dp {
@@ -25,13 +25,15 @@ inline std::wstring pipeName(Id run) {
 
 enum class Kind : uint32_t { hello, ready, ping, pong, stop, probe, rejected, pongLimited };
 struct Message {
-    uint32_t version = 2;
+    uint32_t version = 3;
     Kind kind = Kind::hello;
     Id run = 0;
     Id instance = 0;
     Id seq = 0;
     Id attempt = 0;
     Telemetry sample{};
+    Id testAuthorization{};
+    Command command{};
     bool operator==(const Message&) const = default;
 };
 

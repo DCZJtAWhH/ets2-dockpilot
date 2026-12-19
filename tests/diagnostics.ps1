@@ -78,7 +78,7 @@ if ($LASTEXITCODE -ne 0 -or $trace[-1].gaps -ne 0 -or $trace[-1].result -ne 'rej
 }
 
 $startup = $trace | Where-Object event -eq 'plugin.loaded'
-if ($startup.mod_version -ne '0.1.0' -or $startup.protocol_version -ne 2 -or
+if ($startup.mod_version -ne '0.1.0' -or $startup.protocol_version -ne 3 -or
     $startup.game_sdk_version -ne 65538 -or !($startup.PSObject.Properties.Name -contains 'game_build')) {
     throw 'missing version evidence'
 }
@@ -92,3 +92,79 @@ $child = & .\host.exe quit
 if ($LASTEXITCODE -ne 0 -or !$child) { throw 'host did not launch a core' }
 $process = Get-Process -Id $child -ErrorAction SilentlyContinue
 if ($process -and !$process.WaitForExit(3000)) { throw 'orphaned core after host exit' }
+
+$env:LOCALAPPDATA = Join-Path $Bin ("diag-" + [guid]::NewGuid())
+$folder = Join-Path $env:LOCALAPPDATA 'DockPilot\logs\123'
+New-Item -ItemType Directory -Path $folder | Out-Null
+$sequence = 0
+@('attempt.requested', 'authorization.granted', 'authorization.revoked', 'takeover.player', 'attempt.finished') |
+    ForEach-Object {
+        ++$sequence
+        $row = New-Event plugin $sequence $sequence $_ 55 | ConvertFrom-Json
+        $row.reason_code = if ($sequence -gt 2) { 'BRAKE' } else { '' }
+        $row | Add-Member -NotePropertyName sim_time -NotePropertyValue $sequence
+        $row.data | Add-Member -NotePropertyName authorization_id -NotePropertyValue 55
+        $row | ConvertTo-Json -Compress
+    } | Set-Content -LiteralPath (Join-Path $folder 'plugin-456-0.jsonl') -Encoding Ascii
+$raw = & .\dockpilot-diag.exe export 123 55
+$trace = $raw | ConvertFrom-Json
+if ($trace[-1].result -ne 'takeover' -or $trace[-1].gaps -ne 0 -or $raw -match 'PRIVATE') {
+    throw 'wrong takeover outcome or leaked private data'
+}
+
+function Get-ControlRun([string]$Scenario) {
+    $folder = & .\host.exe $Scenario
+    if ($LASTEXITCODE -ne 0 -or !$folder) { throw "$Scenario failed" }
+    $env:LOCALAPPDATA = Join-Path $Bin $folder
+    Get-ChildItem (Join-Path $env:LOCALAPPDATA 'DockPilot\logs') -Directory | Select-Object -First 1
+}
+
+$env:DOCKPILOT_TEST_RECORD = '0'
+$run = Get-ControlRun 'exercise'
+$trace = & .\dockpilot-diag.exe export $run.Name | ConvertFrom-Json
+$command = $trace | Where-Object event -eq 'control.request' | Select-Object -First 1
+if (!$command.data.authorization_id -or !$command.data.command_id -or !$command.attempt_id) {
+    throw 'missing core command attribution'
+}
+$attempt = & .\dockpilot-diag.exe export $run.Name $command.attempt_id | ConvertFrom-Json
+if ($attempt[-1].result -ne 'incomplete' -or $attempt[-1].gaps -ne 0) {
+    throw 'unexpected controlled exercise outcome'
+}
+$peer = $command.instance_id
+$decisions = @($attempt | Where-Object { $_.event -in 'input.applied','input.rejected' })
+foreach ($request in ($attempt | Where-Object event -eq 'control.request')) {
+    if (!($decisions | Where-Object {
+        $_.data.authorization_id -eq $request.data.authorization_id -and
+        $_.data.command_id -eq $request.data.command_id -and $_.data.peer_instance_id -eq $peer
+    })) { throw 'missing input decision for a command' }
+}
+$feedback = $attempt | Where-Object { $_.event -eq 'input.feedback' -and $_.data.command_id }
+if (!$feedback -or !($attempt.event -contains 'safety.parked')) { throw 'missing subsequent telemetry' }
+foreach ($name in 'control.request','input.applied','input.feedback') {
+    $events = @($attempt | Where-Object event -eq $name)
+    $withDetails = @($events | Where-Object { $null -ne $_.data.speed_mps })
+    if (!$withDetails.Count -or $withDetails.Count -eq $events.Count) {
+        throw "expected sparse detail for $name by default"
+    }
+}
+
+$run = Get-ControlRun 'interruption'
+$fault = & .\dockpilot-diag.exe export $run.Name | ConvertFrom-Json
+$last = $fault | Where-Object event -eq 'safety.last_input'
+$later = $fault | Where-Object { $_.event -eq 'input.feedback' -and $_.mono_us -gt $last.mono_us }
+if (!$last.data.command_id -or $last.data.target_throttle -le 0 -or !($later.data.brake -contains 1)) {
+    throw 'missing pre-disconnect input or protection feedback'
+}
+if (!($fault.event -contains 'bindings.checked') -or !($fault.reason_code -contains 'INVALID_BINDINGS')) {
+    throw 'missing binding check evidence'
+}
+
+$env:DOCKPILOT_TEST_RECORD = '1'
+$run = Get-ControlRun 'exercise'
+$recorded = & .\dockpilot-diag.exe export $run.Name | ConvertFrom-Json
+foreach ($name in 'control.request','input.applied','input.feedback') {
+    $events = @($recorded | Where-Object event -eq $name)
+    if (!$events.Count -or ($events | Where-Object { $null -eq $_.data.speed_mps })) {
+        throw "missing detail for $name while recording"
+    }
+}

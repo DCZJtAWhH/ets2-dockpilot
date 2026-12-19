@@ -24,7 +24,15 @@ class Sampler {
     };
     static constexpr scs_event_t events[]{SCS_TELEMETRY_EVENT_configuration, SCS_TELEMETRY_EVENT_started,
         SCS_TELEMETRY_EVENT_paused, SCS_TELEMETRY_EVENT_frame_end};
-    Telemetry current, published;
+    Telemetry current, published, input;
+    void (*interrupt)(){};
+    void reset() {
+        ++current.epoch;
+        input.paused = current.paused;
+        input.epoch = current.epoch;
+        input.available = 0;
+        interrupt();
+    }
     Id jobSequence{};
     bool coupled{};
     std::mutex mutex;
@@ -77,6 +85,7 @@ class Sampler {
         }
         if (std::string_view(cfg.id) != SCS_TELEMETRY_CONFIG_job) return;
         current.job = cfg.attributes->name ? ++jobSequence : 0;
+        input.job = current.job;
         current.city = current.company = {};
         for (auto a = cfg.attributes; a->name; ++a) {
             if (a->value.type != SCS_VALUE_TYPE_string) continue;
@@ -98,15 +107,17 @@ class Sampler {
             bool attached = self.current.has(coupling) && self.current.connected;
             if (self.coupled && !attached) ++self.current.epoch;
             self.coupled = attached;
+            self.input = self.current;
             std::unique_lock lock(self.mutex, std::try_to_lock);
             if (lock) self.published = self.current;
         } else {
             self.current.paused = id == SCS_TELEMETRY_EVENT_paused;
-            ++self.current.epoch;
+            self.reset();
         }
     }
 public:
-    bool subscribe(const scs_telemetry_init_params_v100_t& sdk) {
+    bool subscribe(const scs_telemetry_init_params_v100_t& sdk, void (*onReset)()) {
+        interrupt = onReset;
         removeEvent = sdk.unregister_from_event;
         removeChannel = sdk.unregister_from_channel;
         if (!sdk.register_for_channel) return false;
@@ -131,10 +142,13 @@ public:
     void begin(const scs_telemetry_frame_start_t& start) {
         current.captured = monoUs();
         if ((start.flags & SCS_TELEMETRY_FRAME_START_FLAG_timer_restart) || start.simulation_time < current.sim)
-            ++current.epoch;
+            reset();
         current.sim = start.simulation_time;
         current.available = 0;
     }
+    // The SDK's main thread always sees its own complete frame, even if the
+    // worker occupied the publication lock when that frame ended.
+    const Telemetry& forInput() const { return input; }
     Telemetry latest() {
         std::lock_guard lock(mutex);
         return published;

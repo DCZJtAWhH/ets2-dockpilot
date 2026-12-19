@@ -13,6 +13,11 @@
 
 namespace dp {
 using Write = std::function<bool(std::string_view)>;
+inline bool enabled(const wchar_t* name) {
+    wchar_t flag[2]{};
+    return GetEnvironmentVariableW(name, flag, 2) == 1 && flag[0] == '1';
+}
+
 inline Id monoUs() {
     using namespace std::chrono;
     return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
@@ -34,6 +39,33 @@ struct ObservationData {
     Id recording{};
 };
 
+struct ControlData {
+    Id authorization{}, command{};
+    Output output{};
+    Telemetry sample{};
+    Command request{};
+    bool detailed{true};
+    std::string fields() const {
+        auto value = [](bool known, auto v) { return known ? std::format("{}", v) : "null"; };
+        const auto& t = sample;
+        auto result = std::format(R"(,"authorization_id":{},"command_id":{},"captured_us":{})",
+            value(authorization, authorization), value(command, command), value(t.captured, t.captured));
+        if (!detailed || !t.captured) return result;
+        result += std::format(
+            R"(,"speed_mps":{},"gear":{})"
+            R"(,"steering":{},"brake":{},"throttle":{},"parking_brake":{})"
+            R"(,"target_steering":{},"target_throttle":{},"target_brake":{},"up":{},"down":{},"park":{})",
+            value(t.has(speed), t.speedMps), value(t.has(gear), t.engineGear), value(t.has(steering), t.steer),
+            value(t.has(brake), t.serviceBrake), value(t.has(throttle), t.accelerator),
+            value(t.has(parkingBrake), !!t.parked), output.steer, output.throttle, output.brake,
+            output.up, output.down, output.park);
+        if (request.seq)
+            result += std::format(R"(,"direction":{},"stop":{},"issued_us":{},"expires_us":{})",
+                request.direction, request.stop, request.issued, request.expires);
+        return result;
+    }
+};
+
 struct Row {
     std::string process, instance, event, reason, utc;
     Id seq, mono, attempt, dropped, failures, peak;
@@ -42,6 +74,7 @@ struct Row {
     Id protocol{}, gameSdk{};
 
     ObservationData observation{};
+    bool control{};
     std::string encode(std::string_view run) const {
         auto optionalText = [](const std::string& text) {
             return text.empty() ? "null" : std::format("\"{}\"", text);
@@ -58,7 +91,7 @@ struct Row {
             gameSdk ? std::to_string(gameSdk) : "null", optionalText(gameBuild),
             utc, mono, simulation ? std::to_string(*simulation) : "null", attempt ? std::to_string(attempt) : "null",
             recording ? std::to_string(recording) : "null", reason.empty() ? "info" : "warning",
-            event, m2 ? "M2" : "M1", reason, dropped, peak, failures, connection.fields(), fields);
+            event, control ? "M3" : m2 ? "M2" : "M1", reason, dropped, peak, failures, connection.fields(), fields);
     }
 };
 
@@ -93,6 +126,7 @@ class Log {
         Id seq, attempt;
         Connection connection;
         ObservationData observation;
+        std::optional<ControlData> control;
         Id mono = monoUs();
         SYSTEMTIME utc{};
     };
@@ -105,6 +139,9 @@ class Log {
     Id seq{}, dropped{}, peak{};
     Id failures{};
     std::atomic<bool> limited{};
+    const bool recording = enabled(L"DOCKPILOT_RECORD");
+    std::array<Id, 3> nextDetail{};
+    Id protectionUntil{};
     std::thread writer;
 
     std::string encode(const Event& e, Id lost, Id high) const {
@@ -115,6 +152,11 @@ class Log {
         Row row{source.process, std::to_string(source.instance), e.name, e.reason, utc, e.seq, e.mono, e.attempt,
                 lost, failures, high, e.connection, DOCKPILOT_VERSION, build, Message{}.version, source.gameSdk};
         row.observation = e.observation;
+        if (e.control) {
+            row.control = true;
+            row.observation.fields = e.control->fields();
+            if (e.control->sample.captured) row.observation.simulation = e.control->sample.sim;
+        }
         return row.encode(std::to_string(source.run));
     }
 
@@ -157,15 +199,31 @@ public:
 
     // Only stable event names and reason codes from the runtime enter the log.
     void record(const char* name, const char* reason = "", Id attempt = 0, Connection connection = {},
-                ObservationData observation = {}) {
+                ObservationData observation = {}, std::optional<ControlData> control = {}) {
         std::lock_guard lock(mutex);
         ++seq;
-        const bool sample = std::string_view(name) == "heartbeat" || !observation.fields.empty();
+        std::string_view event = name;
+        const size_t stream = event == "control.request" ? 0 : event == "input.applied" ? 1 :
+                              event == "input.feedback" ? 2 : nextDetail.size();
+        const bool sample = event == "heartbeat" || !observation.fields.empty() || stream < nextDetail.size();
         if (queue.size() >= (sample ? 112u : 128u)) {
             ++dropped;
             return;
         }
-        queue.push_back({name, reason, seq, attempt, connection, std::move(observation)});
+        queue.push_back({name, reason, seq, attempt, connection, std::move(observation), control});
+        auto& item = queue.back();
+        if (event == "authorization.granted") {
+            protectionUntil = 0;
+            nextDetail = {};
+        }
+        if (event == "authorization.revoked") protectionUntil = item.mono + 2000000;
+        if (!recording && item.control && stream < nextDetail.size()) {
+            auto& evidence = *item.control;
+            const auto& out = evidence.output;
+            evidence.detailed = item.mono >= nextDetail[stream] || item.mono < protectionUntil ||
+                                out.up || out.down || out.park || evidence.request.stop || *reason;
+            if (evidence.detailed) nextDetail[stream] = item.mono + 200000;
+        }
         GetSystemTime(&queue.back().utc);
         peak = std::max<Id>(peak, queue.size());
         changed.notify_one();
