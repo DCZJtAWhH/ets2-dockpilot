@@ -1,6 +1,6 @@
 #pragma once
 #include <windows.h>
-#include <cstdint>
+#include "telemetry.hpp"
 #include <string>
 
 namespace dp {
@@ -13,7 +13,6 @@ struct Handle {
     explicit operator bool() const { return value && value != INVALID_HANDLE_VALUE; }
 };
 
-using Id = uint64_t;
 inline Id processStart() {
     FILETIME created{}, exit{}, kernel{}, user{};
     GetProcessTimes(GetCurrentProcess(), &created, &exit, &kernel, &user);
@@ -26,12 +25,13 @@ inline std::wstring pipeName(Id run) {
 
 enum class Kind : uint32_t { hello, ready, ping, pong, stop, probe, rejected, pongLimited };
 struct Message {
-    uint32_t version = 1;
+    uint32_t version = 2;
     Kind kind = Kind::hello;
     Id run = 0;
     Id instance = 0;
     Id seq = 0;
     Id attempt = 0;
+    Telemetry sample{};
     bool operator==(const Message&) const = default;
 };
 

@@ -32,17 +32,48 @@ inline bool timestamp(std::string_view value) {
     return true;
 }
 
+inline std::string observationFields(const JsonObject& data) {
+    using Type = winrt::Windows::Data::Json::JsonValueType;
+    std::string fields = R"(,"source":"scs")";
+    for (auto key : {L"available", L"subscribed", L"marker_threshold", L"profile_version", L"patch_threshold",
+                     L"observation_id", L"captured_us", L"age_us", L"epoch", L"job_id", L"speed_mps",
+                     L"gear", L"steering", L"brake", L"throttle", L"truck_x_m", L"truck_y_m", L"truck_rad",
+                     L"trailer_x_m", L"trailer_y_m", L"trailer_rad", L"articulation_rad", L"frame_us",
+                     L"frame_age_us", L"width", L"height", L"view", L"candidates", L"score",
+                     L"marker_x_px", L"marker_y_px", L"marker_rad"}) {
+        if (!data.HasKey(key)) continue;
+        auto v = data.GetNamedValue(key);
+        fields += std::format(R"(,"{}":{})", winrt::to_string(key),
+            v.ValueType() == Type::Null ? "null" : std::format("{}", v.GetNumber()));
+    }
+    for (auto key : {L"paused", L"connected", L"parking_brake", L"rear_known", L"accepted"}) {
+        if (!data.HasKey(key)) continue;
+        auto v = data.GetNamedValue(key);
+        fields += std::format(R"(,"{}":{})", winrt::to_string(key),
+            v.ValueType() == Type::Null ? "null" : v.GetBoolean() ? "true" : "false");
+    }
+    static const std::set<std::string> reasons{
+        "no_frame", "old_frame", "no_sample", "old_sample", "paused", "unknown_view", "view_changed",
+        "frozen", "ambiguous", "no_marker", "direction_unknown", "marker", "old_prompt"};
+    static const std::set<std::string> prompts{"none", "acceptance", "skip", "detach"};
+    auto reason = winrt::to_string(data.GetNamedString(L"visual_reason"));
+    auto prompt = winrt::to_string(data.GetNamedString(L"prompt"));
+    if (!reasons.contains(reason) || !prompts.contains(prompt)) throw std::invalid_argument("unknown evidence");
+    return fields + std::format(R"(,"visual_reason":"{}","prompt":"{}")", reason, prompt);
+}
+
 // Rebuild from typed fields and known codes. Never forward raw input or data objects.
 inline Row decode(std::string_view line, std::string_view run) {
     static const std::set<std::string> events{
         "plugin.loaded", "plugin.stopped", "core.started", "core.stopped", "core.launch",
         "core.ready", "core.disconnected", "core.restart", "core.disabled", "heartbeat",
         "self_check.passed", "self_check.failed", "attempt.requested", "attempt.rejected",
-        "attempt.finished", "attempt.interrupted"};
+        "attempt.finished", "attempt.interrupted", "observation", "observation.failed", "recording.failed",
+        "profile.invalid"};
     static const std::set<std::string> reasons{
         "", "M1_DISABLED", "INVALID_HELLO", "START_FAILED", "CORE_EXITED", "PIPE_LOST",
         "VERSION_MISMATCH", "SELF_CHECK_FAILED", "HEARTBEAT_TIMEOUT", "INVALID_HEARTBEAT",
-        "RESTART_LIMIT", "RECORD_INTERRUPTED"};
+        "RESTART_LIMIT", "RECORD_INTERRUPTED", "INVALID_PROFILE", "WRITE_FAILED", "OBSERVER_ERROR"};
     auto json = JsonObject::Parse(winrt::to_hstring(line));
     auto text = [&](const wchar_t* key) { return winrt::to_string(json.GetNamedString(key)); };
     auto data = json.GetNamedObject(L"data");
@@ -76,6 +107,13 @@ inline Row decode(std::string_view line, std::string_view run) {
         row.connection.exitCode = static_cast<DWORD>(number(data, L"exit_code"));
     if (json.GetNamedValue(L"attempt_id").ValueType() != winrt::Windows::Data::Json::JsonValueType::Null)
         row.attempt = number(json, L"attempt_id");
+    if (row.event == "observation") {
+        if (json.GetNamedValue(L"sim_time").ValueType() != winrt::Windows::Data::Json::JsonValueType::Null)
+            row.observation.simulation = number(json, L"sim_time");
+        if (json.GetNamedValue(L"recording_id").ValueType() != winrt::Windows::Data::Json::JsonValueType::Null)
+            row.observation.recording = number(json, L"recording_id");
+        row.observation.fields = observationFields(data);
+    }
     if (number(json, L"schema_version") != 1 || text(L"run_id") != run ||
         (row.process != "plugin" && row.process != "core") || !digits(row.instance) ||
         !events.contains(row.event) || !reasons.contains(row.reason) || !timestamp(row.utc) || !row.seq)

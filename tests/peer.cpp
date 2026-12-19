@@ -16,7 +16,7 @@ int main(int argc, char** argv) {
     GetEnvironmentVariableA("PEER_FAULT", fault, sizeof(fault));
     if (std::string_view(fault) == "version") ++message.version;
     CHECK(link.send(message));
-    if (message.version != 1) { Sleep(4000); return 0; }
+    if (message.version != Message{}.version) { Sleep(4000); return 0; }
     CHECK(link.receive(message) && message.kind == Kind::ping);
     if (std::string_view(fault) == "timeout") { Sleep(4000); return 0; }
     CloseHandle(pipe.value);

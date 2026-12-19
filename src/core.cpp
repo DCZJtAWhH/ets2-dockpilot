@@ -1,4 +1,5 @@
 #include "decode.hpp"
+#include "monitor.hpp"
 #include <utility>
 
 using namespace dp;
@@ -48,8 +49,8 @@ void recoverPreviousRun(Source current) {
     for (Id attempt : requests) history.record("attempt.interrupted", "RECORD_INTERRUPTED", attempt);
 }
 
-int respond(Link& link, Id run, Id instance, Log& log) {
-    Message expected{1, Kind::hello, run};
+int respond(Link& link, Id run, Id instance, Log& log, DWORD game) {
+    Message expected{Message{}.version, Kind::hello, run};
     Message request;
     if (!link.receive(request)) return 3;
     if (request != expected || !instance) {
@@ -61,6 +62,7 @@ int respond(Link& link, Id run, Id instance, Log& log) {
     expected.instance = instance;
     expected.kind = Kind::ready;
     if (!link.send(expected)) return 4;
+    Monitor monitor(log, game);
     while (link.receive(request)) {
         ++expected.seq;
         expected.kind = Kind::stop;
@@ -73,17 +75,21 @@ int respond(Link& link, Id run, Id instance, Log& log) {
             expected.kind = Kind::rejected;
         } else {
             expected.kind = Kind::ping;
+            expected.sample = request.sample;
             if (request != expected) return 5;
+            if (request.sample.captured) monitor.push(request.sample);
             expected.kind = log.degraded() ? Kind::pongLimited : Kind::pong;
             if (expected.seq % 25 == 0) log.record("heartbeat");
         }
         if (!link.send(expected)) break;
         expected.attempt = 0;
+        expected.sample = {};
     }
     return 6;
 }
 }
 
+_Use_decl_annotations_
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR args, int) try {
     wchar_t* end{};
     Id run = wcstoull(args, &end, 10);
@@ -108,7 +114,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR args, int) try {
                            nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT |
                            SECURITY_IDENTIFICATION, nullptr));
     Link link(pipe.value);
-    int result = pipe ? respond(link, run, instance, log) : 2;
+    ULONG game{};
+    int result = pipe && GetNamedPipeServerProcessId(pipe.value, &game)
+        ? respond(link, run, instance, log, game) : 2;
     log.record("core.stopped", result ? "PIPE_LOST" : "");
     return result;
 } catch (...) { return 7; }

@@ -1,13 +1,13 @@
 # ETS2 DockPilot
 
-M1 只验证启动、待命、失联恢复和本地诊断。驾驶权始终属于玩家。插件只导出 SCS Telemetry 的初始化与停用入口，无输入设备、画面采集、入库授权或网络服务。后续范围见[开发计划](docs/development-plan.md)。
+M2 在 M1 启停与诊断基础上只读观察手动停车。驾驶权始终属于玩家。DLL 只导出 SCS Telemetry 的初始化与停用入口，无输入设备、入库授权或网络服务。显式开启观测或录制后，后台在有货运任务且未暂停时尝试采集游戏前台窗口。只开启观测时画面仅在内存中处理。识别需要本地样本标定，见[录制、回放与实机验收](docs/observation.md)。后续范围见[开发计划](docs/development-plan.md)。
 
 ## 构建和自动验证
 
-在 Windows 10/11 x64 上使用 VS 2022 的 C++ 桌面工具、Windows SDK、CMake 3.22+ 和 Windows PowerShell。下载并解压 [SCS SDK 1.17](https://download.eurotrucksimulator2.com/scs_sdk_1_17.zip)，指向包含 `include/scssdk_telemetry.h` 的目录。构建和运行期间均无需联网。
+在 Windows 10 1903+ 或 Windows 11 x64 上使用 VS 2022 的 C++ 桌面工具、Windows SDK、CMake 3.22+ 和 Windows PowerShell。下载并解压 [SCS SDK 1.17](https://download.eurotrucksimulator2.com/scs_sdk_1_17.zip)，指向包含 `include/scssdk_telemetry.h` 的目录。另需 [OpenCV 4.12 Windows x64](https://github.com/opencv/opencv/releases/tag/4.12.0) 预编译包，指向包含 OpenCVConfig.cmake 的 build 目录。准备好后构建和运行期间均无需联网。
 
 ```powershell
-cmake -S . -B build-vs -G "Visual Studio 17 2022" -A x64 -DSCS_SDK_ROOT=C:/sdk/scs_sdk_1_17
+cmake -S . -B build-vs -G "Visual Studio 17 2022" -A x64 -DSCS_SDK_ROOT=C:/sdk/scs_sdk_1_17 -DOpenCV_DIR=C:/opencv/build
 cmake --build build-vs --config Release --parallel
 ctest --test-dir build-vs -C Release --output-on-failure
 cmake --install build-vs --config Release --prefix build-vs/package
@@ -17,6 +17,7 @@ MSVC 使用 C++20、/W4 和 /WX。玩家机器需有 x64 Visual C++ 运行库。
 
 | 用例 | 操作及观察 |
 |---|---|
+| telemetry、observation、replay | 模拟 SDK 传入任务、车轮和各通道，验证跨进程观测、合成图像时序与提示、按尝试回放、导出和清除 |
 | lifecycle、missing、no_frames | 重复初始化、停用、重载、缺失 EXE，检查单实例、错误提示、延后提示和退出 |
 | crash | 连续四次强制结束真实子进程，检查实例、退出证据、重新待命和重启上限 |
 | disconnect、timeout、version | 替代后台在握手或心跳时断开管道、停止应答、回复错误版本 |
@@ -26,12 +27,12 @@ MSVC 使用 C++20、/W4 和 /WX。玩家机器需有 x64 Visual C++ 运行库。
 
 ## Steam 实机检查
 
-1. 退出游戏。将包内的 `dockpilot.dll` 和 `dockpilot-core.exe` 一起复制到 Steam 游戏目录下的 `bin/win_x64/plugins`，避免重复注册插件。诊断工具可单独存放。需要卸载时，退出游戏后移除这两个文件。
+1. 退出游戏。将包内的 `dockpilot.dll`、`dockpilot-core.exe` 和同包 `opencv_world4120.dll` 一起复制到 Steam 游戏目录下的 `bin/win_x64/plugins`，避免重复注册插件。诊断工具可单独存放。需要卸载时，退出游戏后移除本次部署的文件。回放工具也需要同版本 OpenCV DLL。
 2. 从 Steam 正常启动 ETS2，按游戏提示允许 SDK。无需移动或发出驾驶操作。进入能产生遥测帧的场景，在开发者控制台或文档目录下的 `Euro Truck Simulator 2/game.log.txt` 查找 DockPilot。应出现 `STANDBY`，任务管理器中只有一个无主窗口的后台进程。提示通过下一个 SDK 帧回调显示，在无帧期间会延后。
 3. 从任务管理器结束本次游戏对应的后台。检查退出提示、新进程、日志中的自检和再次待命。使用已启用的开发者控制台执行 `sdk reinit`、`sdk unload`、`sdk reload`，检查后台数量。退出游戏后应无残留。移走后台 EXE 再启动可复现 `START_FAILED`。实机帧耗时需另测。
 4. 可选拒启演练。在 `build-vs/Release` 目录运行 `.\host.exe probe` 即可生成隔离记录。实机演练可在完全退出 Steam 后，从设置了 `$env:DOCKPILOT_PROBE='1'` 的 PowerShell 启动 Steam，再正常启动游戏。每次插件激活仅在首次待命时模拟一次请求，收到 `M1_DISABLED` 和尝试编号。重启后台不会再发。退出 Steam 后在普通环境重新启动可关闭演练。
 
-插件工作线程通过本机限定的重叠 I/O 命名管道握手，验证对端进程、协议版本、实例和递增序号。后台验证运行编号和协议，初始化独立日志并完成通信自检。每 200 ms 心跳，单次 I/O 超时 1.5 秒。异常后按 250、500、1000 ms 退避，连续第四次失败提示 `RESTART_LIMIT` 并停用，重新激活插件可重试。运行满 30 秒重置连续失败计数。停用只发出信号，工作线程负责清理，作业对象在游戏异常退出时回收后台。
+插件工作线程通过本机限定的重叠 I/O 命名管道握手，验证对端进程、协议版本、实例和递增序号。后台验证运行编号和协议，初始化独立日志并完成通信自检。协议 v2 需要同时更新两端。约每 20 ms 尝试发送最新遥测，空闲约每 200 ms 心跳，单次 I/O 超时 1.5 秒。异常后按 250、500、1000 ms 退避，连续第四次失败提示 `RESTART_LIMIT` 并停用，重新激活插件可重试。运行满 30 秒重置连续失败计数。停用只发出信号，工作线程负责清理，作业对象在游戏异常退出时回收后台。
 
 ## 诊断和导出
 

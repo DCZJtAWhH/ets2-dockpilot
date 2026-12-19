@@ -1,0 +1,141 @@
+#pragma once
+#include "profile.hpp"
+#include "evidence.hpp"
+#include <fstream>
+#include <opencv2/imgcodecs.hpp>
+
+namespace dp {
+inline fs::path recordingPath(std::string_view attempt) {
+    if (!digits(attempt)) throw std::invalid_argument("invalid attempt");
+    auto dir = dataRoot() / "recordings";
+    auto path = dir / (std::string(attempt) + ".dpr");
+    for (auto& item : {dir.parent_path(), dir, path}) {
+        DWORD attributes = GetFileAttributesW(item.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT))
+            throw std::invalid_argument("redirected recording");
+    }
+    return path;
+}
+
+// Local x64 debug format. Version and record size must match before decoding.
+struct Header {
+    uint32_t version = 0x31525044, stride = sizeof(Telemetry);
+    Origin origin;
+};
+
+inline constexpr std::array<std::string_view, 4> promptCodes{"none", "acceptance", "detach", "skip"};
+struct Original {
+    uint32_t candidates, accepted, located, view;
+    uint32_t prompt, inspected;
+    Marker marker;
+    double score;
+};
+
+class Recording {
+    std::ofstream output;
+public:
+    Recording(Id attempt, Origin origin) {
+        auto path = recordingPath(std::to_string(attempt));
+        fs::create_directories(path.parent_path());
+        if (fs::exists(path)) throw std::runtime_error("attempt already exists");
+        output.exceptions(std::ios::failbit | std::ios::badbit);
+        output.open(path, std::ios::binary, _SH_DENYWR);
+        Header header{.origin = origin};
+        output.write(reinterpret_cast<const char*>(&header), sizeof(header));
+    }
+    void append(const std::deque<Telemetry>& samples, Id now, const Frame& frame, const Observation& obs) {
+        Id count = samples.size();
+        output.write(reinterpret_cast<const char*>(&now), sizeof(now));
+        output.write(reinterpret_cast<const char*>(&count), sizeof(count));
+        for (const auto& t : samples) output.write(reinterpret_cast<const char*>(&t), sizeof(t));
+        Original original{obs.candidates, obs.accepted, obs.marker.has_value(), obs.view,
+                          static_cast<uint32_t>(std::ranges::find(promptCodes, obs.prompt) - promptCodes.begin()),
+                          obs.inspected, obs.marker.value_or(Marker{}), obs.score};
+        output.write(reinterpret_cast<const char*>(&original), sizeof(original));
+        std::vector<unsigned char> png;
+        if (!frame.image.empty() && !cv::imencode(".png", frame.image, png, {cv::IMWRITE_PNG_COMPRESSION, 1}))
+            throw std::runtime_error("frame encoding failed");
+        Id bytes = png.size();
+        output.write(reinterpret_cast<const char*>(&frame.captured), sizeof(frame.captured));
+        output.write(reinterpret_cast<const char*>(&bytes), sizeof(bytes));
+        if (bytes) output.write(reinterpret_cast<const char*>(png.data()), bytes);
+        output.flush();
+    }
+};
+
+template<typename T>
+T readRecord(std::istream& input) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    T value{};
+    input.read(reinterpret_cast<char*>(&value), sizeof(value));
+    return value;
+}
+
+inline std::string destination(const std::array<char, 64>& code) {
+    std::string id(code.begin(), std::find(code.begin(), code.end(), '\0'));
+    if (id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.") != id.npos)
+        throw std::invalid_argument("bad destination");
+    return id;
+}
+
+inline void extractFrame(std::string_view attempt, Id id, const std::vector<unsigned char>& png) {
+    auto path = std::format("{}-{}.png", attempt, id);
+    Handle output(CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+    DWORD written{};
+    if (!output || !WriteFile(output.value, png.data(), static_cast<DWORD>(png.size()), &written, nullptr)
+        || written != png.size()) throw std::runtime_error("cannot save frame");
+}
+
+inline void replay(std::string_view attempt, std::ostream& out, Id extract = 0) {
+    std::ifstream input(recordingPath(attempt), std::ios::binary, _SH_DENYWR);
+    input.exceptions(std::ios::badbit | std::ios::failbit);
+    auto header = readRecord<Header>(input);
+    if (header.version != Header{}.version || header.stride != sizeof(Telemetry))
+        throw std::invalid_argument("wrong recording version");
+    Observer observer(header.origin, extract ? Profile{} : loadCalibration().profile);
+    Id id{};
+    while (input.peek() != EOF) {
+        ++id;
+        Id now = readRecord<Id>(input);
+        auto count = readRecord<Id>(input);
+        if (count > 64) throw std::invalid_argument("bad sample count");
+        while (count--) observer.push(readRecord<Telemetry>(input));
+        auto original = readRecord<Original>(input);
+        Frame frame{readRecord<Id>(input)};
+        Id bytes = readRecord<Id>(input);
+        if (bytes > 64 * segmentBytes) throw std::invalid_argument("bad frame size");
+        if (extract && id != extract) {
+            input.seekg(bytes, std::ios::cur);
+            continue;
+        }
+        if (bytes) {
+            std::vector<unsigned char> png(bytes);
+            input.read(reinterpret_cast<char*>(png.data()), bytes);
+            frame.image = cv::imdecode(png, cv::IMREAD_COLOR);
+            if (frame.image.empty()) throw std::invalid_argument("bad frame");
+            if (extract) return extractFrame(attempt, id, png);
+        }
+        if (extract) throw std::invalid_argument("no frame");
+        auto obs = observer.observe(frame, now);
+        auto& t = obs.sample;
+        auto raw = [&](Channel c, const Placement& p) {
+            return t.has(c) ? std::format("[{},{},{},{}]", p.x, p.height, p.z, p.turns) : std::string("null");
+        };
+        out << std::format(
+            R"({{"recording_id":"{}","sim_time":{},"destination_city":"{}","destination_company":"{}")"
+            R"(,"original_accepted":{},"original_prompt":"{}","original_candidates":{},"original_view":{},"original_score":{}{})"
+            R"(,"origin_x":{},"origin_z":{},"rear_z":{},"truck_sdk":{},"trailer_sdk":{}{}}})" "\n",
+            attempt, t.captured ? std::to_string(t.sim) : "null", destination(t.city), destination(t.company),
+            !!original.accepted, promptCodes.at(original.prompt),
+            original.inspected ? std::to_string(original.candidates) : "null",
+            original.view ? std::to_string(original.view) : "null",
+            original.candidates ? std::format("{}", original.score) : "null",
+            original.located ? std::format(
+                R"(,"original_marker_x_px":{},"original_marker_y_px":{},"original_marker_rad":{})",
+                original.marker.x, original.marker.y, original.marker.angle) : "",
+            header.origin.x, header.origin.z, t.rearKnown ? std::format("{}", t.rearZ) : "null",
+            raw(truckPose, t.truck), raw(trailerPose, t.trailer), evidence(id, obs, frame));
+    }
+    if (!id || extract) throw std::invalid_argument("empty recording");
+}
+}

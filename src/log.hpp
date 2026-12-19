@@ -28,6 +28,12 @@ struct Connection {
     }
 };
 
+struct ObservationData {
+    std::string fields;
+    std::optional<Id> simulation;
+    Id recording{};
+};
+
 struct Row {
     std::string process, instance, event, reason, utc;
     Id seq, mono, attempt, dropped, failures, peak;
@@ -35,35 +41,39 @@ struct Row {
     std::string modVersion{}, gameBuild{};
     Id protocol{}, gameSdk{};
 
+    ObservationData observation{};
     std::string encode(std::string_view run) const {
         auto optionalText = [](const std::string& text) {
             return text.empty() ? "null" : std::format("\"{}\"", text);
         };
+        auto& [fields, simulation, recording] = observation;
+        bool m2 = event.starts_with("observation") || event == "profile.invalid" || event == "recording.failed";
         return std::format(
             R"({{"schema_version":1,"run_id":"{}","process":"{}","instance_id":"{}","seq":{},)"
             R"("mod_version":{},"protocol_version":{},"game_sdk_version":{},"game_build":{},)"
-            R"("utc":"{}","mono_us":{},"sim_time":null,"attempt_id":{},"level":"{}",)"
-            R"("module":"runtime","event":"{}","stage":"M1","reason_code":"{}",)"
-            R"("data":{{"dropped":{},"queue_peak":{},"write_failures":{},{}}}}})" "\n",
+            R"("utc":"{}","mono_us":{},"sim_time":{},"attempt_id":{},"recording_id":{},"level":"{}",)"
+            R"("module":"runtime","event":"{}","stage":"{}","reason_code":"{}",)"
+            R"("data":{{"dropped":{},"queue_peak":{},"write_failures":{},{}{}}}}})" "\n",
             run, process, instance, seq, optionalText(modVersion), protocol ? std::to_string(protocol) : "null",
             gameSdk ? std::to_string(gameSdk) : "null", optionalText(gameBuild),
-            utc, mono, attempt ? std::to_string(attempt) : "null",
-            reason.empty() ? "info" : "warning", event, reason, dropped, peak, failures, connection.fields());
+            utc, mono, simulation ? std::to_string(*simulation) : "null", attempt ? std::to_string(attempt) : "null",
+            recording ? std::to_string(recording) : "null", reason.empty() ? "info" : "warning",
+            event, m2 ? "M2" : "M1", reason, dropped, peak, failures, connection.fields(), fields);
     }
 };
 
 // Executed only by the plugin's log writer. The SDK version is separate
 // from the product version stored in the host executable.
 inline std::string gameVersion() {
-    wchar_t exe[32768]{};
-    if (!GetModuleFileNameW(nullptr, exe, 32768)) return {};
+    std::vector<wchar_t> exe(32768);
+    if (!GetModuleFileNameW(nullptr, exe.data(), 32768)) return {};
     DWORD unused{};
-    auto bytes = GetFileVersionInfoSizeW(exe, &unused);
+    auto bytes = GetFileVersionInfoSizeW(exe.data(), &unused);
     if (!bytes) return {};
     std::vector<char> info(bytes);
     void* block{};
     UINT size{};
-    if (!GetFileVersionInfoW(exe, 0, bytes, info.data()) ||
+    if (!GetFileVersionInfoW(exe.data(), 0, bytes, info.data()) ||
         !VerQueryValueW(info.data(), L"\\", &block, &size) || size < sizeof(VS_FIXEDFILEINFO)) return {};
     auto& version = *static_cast<VS_FIXEDFILEINFO*>(block);
     return std::format("{}.{}.{}.{}", HIWORD(version.dwProductVersionMS), LOWORD(version.dwProductVersionMS),
@@ -82,6 +92,7 @@ class Log {
         const char* reason;
         Id seq, attempt;
         Connection connection;
+        ObservationData observation;
         Id mono = monoUs();
         SYSTEMTIME utc{};
     };
@@ -103,6 +114,7 @@ class Log {
         static const auto build = source.gameSdk ? gameVersion() : std::string{};
         Row row{source.process, std::to_string(source.instance), e.name, e.reason, utc, e.seq, e.mono, e.attempt,
                 lost, failures, high, e.connection, DOCKPILOT_VERSION, build, Message{}.version, source.gameSdk};
+        row.observation = e.observation;
         return row.encode(std::to_string(source.run));
     }
 
@@ -144,15 +156,16 @@ public:
     }
 
     // Only stable event names and reason codes from the runtime enter the log.
-    void record(const char* name, const char* reason = "", Id attempt = 0, Connection connection = {}) {
+    void record(const char* name, const char* reason = "", Id attempt = 0, Connection connection = {},
+                ObservationData observation = {}) {
         std::lock_guard lock(mutex);
         ++seq;
-        const bool sample = std::string_view(name) == "heartbeat";
+        const bool sample = std::string_view(name) == "heartbeat" || !observation.fields.empty();
         if (queue.size() >= (sample ? 112u : 128u)) {
             ++dropped;
             return;
         }
-        queue.push_back({name, reason, seq, attempt, connection});
+        queue.push_back({name, reason, seq, attempt, connection, std::move(observation)});
         GetSystemTime(&queue.back().utc);
         peak = std::max<Id>(peak, queue.size());
         changed.notify_one();

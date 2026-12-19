@@ -1,6 +1,6 @@
 #include "child.hpp"
 #include "files.hpp"
-#include <scssdk_telemetry.h>
+#include "sdk.hpp"
 #include <eurotrucks2/scssdk_eut2.h>
 #include <array>
 #include <atomic>
@@ -10,6 +10,7 @@
 namespace {
 using namespace dp;
 struct Session {
+    Sampler sampler;
     HMODULE module{};
     Handle stop{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     // The worker is the only producer. The SDK drains one notice per frame.
@@ -53,7 +54,7 @@ const char* serve(Session& session, Id run, Log& log, Connection& connection) {
     Link link(pipe.value);
     ULONG peer{};
     if (!link.connect() || !GetNamedPipeClientProcessId(pipe.value, &peer) || peer != core.pid) return disconnect();
-    Message message{1, Kind::hello, run}, response;
+    Message message{Message{}.version, Kind::hello, run}, response;
     if (!link.send(message) || !link.receive(response))
         return disconnect();
     if (response.version != message.version) return "VERSION_MISMATCH";
@@ -80,15 +81,24 @@ const char* serve(Session& session, Id run, Log& log, Connection& connection) {
         message.attempt = 0;
     }
     HANDLE signals[]{session.stop.value, core.process.value};
+    Id lastSent{}, lastBeat = monoUs();
     for (;;) {
-        ++message.seq;
-        auto signal = WaitForMultipleObjects(2, signals, FALSE, 200);
+        auto signal = WaitForMultipleObjects(2, signals, FALSE, 20);
         if (signal == WAIT_OBJECT_0 + 1) return disconnect();
+        auto sample = session.sampler.latest();
+        if (signal == WAIT_TIMEOUT && sample.captured == lastSent && monoUs() - lastBeat < 200000) continue;
+        ++message.seq;
+        message.sample = {};
         if (signal == WAIT_OBJECT_0) {
             message.kind = Kind::stop;
             link.send(message);
             return nullptr;
         }
+        if (sample.captured != lastSent) {
+            message.sample = sample;
+            lastSent = sample.captured;
+        }
+        lastBeat = monoUs();
         message.kind = Kind::ping;
         if (!link.send(message) || !link.receive(response)) {
             if (link.timedOut) return "HEARTBEAT_TIMEOUT";
@@ -144,7 +154,8 @@ DWORD WINAPI worker(void* context) {
     FreeLibraryAndExitThread(module, 0);
 }
 
-SCSAPI_VOID frame(scs_event_t, const void*, scs_context_t) {
+SCSAPI_VOID frame(scs_event_t, const void* info, scs_context_t) {
+    if (info) active->sampler.begin(*static_cast<const scs_telemetry_frame_start_t*>(info));
     if (bool limited = active->limited; limited != active->reportedLimited) {
         active->reportedLimited = limited;
         active->log(SCS_LOG_TYPE_message,
@@ -179,6 +190,11 @@ SCSAPI_RESULT scs_telemetry_init(scs_u32_t version, const scs_telemetry_init_par
     session->unsubscribe = params->unregister_from_event;
     if (!session->stop || params->register_for_event(SCS_TELEMETRY_EVENT_frame_start, frame, nullptr)
         != SCS_RESULT_ok) return SCS_RESULT_generic_error;
+    if (!session->sampler.subscribe(*params)) {
+        session->sampler.unsubscribe();
+        session->unsubscribe(SCS_TELEMETRY_EVENT_frame_start);
+        return SCS_RESULT_generic_error;
+    }
     // Keep our code mapped until the worker and its resources have finished.
     if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                            reinterpret_cast<LPCWSTR>(&active), &session->module)) {
@@ -190,12 +206,14 @@ SCSAPI_RESULT scs_telemetry_init(scs_u32_t version, const scs_telemetry_init_par
         }
         FreeLibrary(session->module);
     }
+    session->sampler.unsubscribe();
     session->unsubscribe(SCS_TELEMETRY_EVENT_frame_start);
     return SCS_RESULT_generic_error;
 } catch (...) { return SCS_RESULT_generic_error; }
 
 SCSAPI_VOID scs_telemetry_shutdown() {
     if (!active) return;
+    active->sampler.unsubscribe();
     active->unsubscribe(SCS_TELEMETRY_EVENT_frame_start);
     SetEvent(active->stop.value);
     active.reset();

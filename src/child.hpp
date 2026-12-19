@@ -30,7 +30,7 @@ public:
         InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
         std::vector<char> storage(size);
         auto attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
-        if (!InitializeProcThreadAttributeList(attrs, 1, 0, &size)) return false;
+        if (!attrs || !InitializeProcThreadAttributeList(attrs, 1, 0, &size)) return false;
         startup.lpAttributeList = attrs;
         PROCESS_INFORMATION info{};
         bool ok = UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,

@@ -29,7 +29,7 @@ int timeline(std::string_view run, Id attempt) {
     });
     std::map<std::pair<std::string, std::string>, Id> previous;
     std::set<std::string> peers;
-    struct Attempt { bool requested{}, finished{}, rejected{}; };
+    struct Attempt { bool requested{}, finished{}, rejected{}, observed{}; };
     std::map<Id, Attempt> attempts;
     std::set<std::string> openPlugins;
     for (const auto& row : rows) {
@@ -37,13 +37,15 @@ int timeline(std::string_view run, Id attempt) {
         if (row.seq <= last) continue;
         if (row.seq != last + 1) ++gaps;
         last = row.seq;
-        if (attempt && row.attempt && row.attempt != attempt) continue;
+        auto key = row.observation.recording ? row.observation.recording : row.attempt;
+        if (attempt && key && key != attempt) continue;
         if (row.connection.peer) peers.insert(std::to_string(row.connection.peer));
         std::cout << row.encode(run);
         if (row.event == "plugin.loaded") openPlugins.insert(row.instance);
         if (row.event == "plugin.stopped") openPlugins.erase(row.instance);
-        if (!row.attempt) continue;
-        auto& status = attempts[row.attempt];
+        if (!key) continue;
+        auto& status = attempts[key];
+        if (row.process == "core" && row.event == "observation") status.observed = true;
         if (row.process == "plugin" && row.event == "attempt.requested") status.requested = true;
         if (row.process == "plugin" && row.event == "attempt.finished") status.finished = true;
         if (row.process == "core" && row.event == "attempt.rejected") status.rejected = true;
@@ -51,6 +53,7 @@ int timeline(std::string_view run, Id attempt) {
     if (rows.empty() || (attempt && !attempts.contains(attempt))) return 2;
     size_t unknown = 0;
     for (auto& [id, status] : attempts) {
+        if (status.observed && !status.requested) continue;
         if (!status.finished) ++unknown;
         if (!status.finished || !status.requested || !status.rejected) ++gaps;
     }
@@ -59,7 +62,8 @@ int timeline(std::string_view run, Id attempt) {
     for (auto& peer : peers)
         if (!previous.contains({"core", peer})) ++missing;
     gaps += missing;
-    auto outcome = !attempt ? "run" : !unknown ? "rejected" : "unknown";
+    auto outcome = !attempt ? "run" : unknown ? "unknown" :
+        attempts.at(attempt).observed ? "observed" : "rejected";
     std::cout << std::format(
         R"({{"schema_version":1,"run_id":"{}","event":"summary","gaps":{},"missing_instances":{},"unknown_attempts":{},"open_plugins":{},"result":"{}"}})" "\n",
         run, gaps, missing, unknown, openPlugins.size(), outcome);

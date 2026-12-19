@@ -6,12 +6,14 @@
 namespace dp {
 namespace fs = std::filesystem;
 
-inline fs::path logsRoot() {
-    wchar_t path[32768]{};
-    auto size = GetEnvironmentVariableW(L"LOCALAPPDATA", path, 32768);
+inline fs::path dataRoot() {
+    std::vector<wchar_t> path(32768);
+    auto size = GetEnvironmentVariableW(L"LOCALAPPDATA", path.data(), 32768);
     if (!size || size >= 32768) throw std::runtime_error("LOCALAPPDATA unavailable");
-    return fs::path(path) / "DockPilot" / "logs";
+    return fs::path(path.data()) / "DockPilot";
 }
+
+inline fs::path logsRoot() { return dataRoot() / "logs"; }
 
 inline bool digits(std::string_view text) {
     return !text.empty() && text.size() <= 20 && text.find_first_not_of("0123456789") == text.npos;
