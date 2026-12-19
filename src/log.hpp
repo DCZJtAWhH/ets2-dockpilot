@@ -95,7 +95,7 @@ struct Row {
     }
 };
 
-// Executed only by the plugin's log writer. The SDK version is separate
+// Executed only by plugin workers. The SDK version is separate
 // from the product version stored in the host executable.
 inline std::string gameVersion() {
     std::vector<wchar_t> exe(32768);

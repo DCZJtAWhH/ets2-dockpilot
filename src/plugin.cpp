@@ -169,11 +169,13 @@ const char* serve(Session& session, Id run, Log& log, Connection& connection) {
         message.attempt = 0;
     }
     HANDLE signals[]{session.stop.value, core.process.value};
+    auto build = gameVersion();
     Id lastSent{}, lastBeat = monoUs();
     for (;;) {
         auto signal = WaitForMultipleObjects(2, signals, FALSE, 20);
         if (signal == WAIT_OBJECT_0 + 1) return disconnect();
         auto sample = session.sampler.latest();
+        if (sample.captured) strcpy_s(sample.geometry.build.data(), sample.geometry.build.size(), build.c_str());
         if (signal == WAIT_TIMEOUT && sample.captured == lastSent && monoUs() - lastBeat < 200000) continue;
         ++message.seq;
         message.sample = {};

@@ -5,6 +5,11 @@
 #include <opencv2/imgcodecs.hpp>
 
 namespace dp {
+inline WorldModel loadWorld(Origin origin) {
+    std::ifstream input(dataRoot() / "profile" / "world.txt");
+    return input ? WorldModel(input, origin) : WorldModel{};
+}
+
 inline fs::path recordingPath(std::string_view attempt) {
     if (!digits(attempt)) throw std::invalid_argument("invalid attempt");
     auto dir = dataRoot() / "recordings";
@@ -71,7 +76,7 @@ T readRecord(std::istream& input) {
     return value;
 }
 
-inline std::string destination(const std::array<char, 64>& code) {
+inline std::string destination(const auto& code) {
     std::string id(code.begin(), std::find(code.begin(), code.end(), '\0'));
     if (id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.") != id.npos)
         throw std::invalid_argument("bad destination");
@@ -96,6 +101,7 @@ inline void replay(std::string_view attempt, std::ostream& out, Id extract = 0) 
     if (header.version != Header{}.version || (header.stride != sizeof(Telemetry) && header.stride != m2Stride))
         throw std::invalid_argument("wrong recording version");
     Observer observer(header.origin, extract ? Profile{} : loadCalibration().profile);
+    auto world = extract ? WorldModel{} : loadWorld(header.origin);
     Id id{};
     while (input.peek() != EOF) {
         ++id;
@@ -124,15 +130,18 @@ inline void replay(std::string_view attempt, std::ostream& out, Id extract = 0) 
         }
         if (extract) throw std::invalid_argument("no frame");
         auto obs = observer.observe(frame, now);
+        auto scene = world.observe(obs, frame);
         auto& t = obs.sample;
         auto raw = [&](Channel c, const Placement& p) {
             return t.has(c) ? std::format("[{},{},{},{}]", p.x, p.height, p.z, p.turns) : std::string("null");
         };
         out << std::format(
             R"({{"recording_id":"{}","sim_time":{},"destination_city":"{}","destination_company":"{}")"
+            R"(,"truck_model":"{}","trailer_model":"{}","game_build":"{}")"
             R"(,"original_accepted":{},"original_prompt":"{}","original_candidates":{},"original_view":{},"original_score":{}{})"
             R"(,"origin_x":{},"origin_z":{},"rear_z":{},"truck_sdk":{},"trailer_sdk":{}{}}})" "\n",
             attempt, t.captured ? std::to_string(t.sim) : "null", destination(t.city), destination(t.company),
+            destination(t.geometry.truck), destination(t.geometry.trailer), destination(t.geometry.build),
             !!original.accepted, promptCodes.at(original.prompt),
             original.inspected ? std::to_string(original.candidates) : "null",
             original.view ? std::to_string(original.view) : "null",
@@ -141,7 +150,7 @@ inline void replay(std::string_view attempt, std::ostream& out, Id extract = 0) 
                 R"(,"original_marker_x_px":{},"original_marker_y_px":{},"original_marker_rad":{})",
                 original.marker.x, original.marker.y, original.marker.angle) : "",
             header.origin.x, header.origin.z, t.rearKnown ? std::format("{}", t.rearZ) : "null",
-            raw(truckPose, t.truck), raw(trailerPose, t.trailer), evidence(id, obs, frame));
+            raw(truckPose, t.truck), raw(trailerPose, t.trailer), evidence(id, obs, frame, scene));
     }
     if (!id || extract) throw std::invalid_argument("empty recording");
 }

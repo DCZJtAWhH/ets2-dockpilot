@@ -1,0 +1,188 @@
+#include "check.hpp"
+#include "world.hpp"
+#include "recording.hpp"
+#include <sstream>
+using namespace dp;
+
+namespace {
+// Synthetic overhead reference. Right is east, down is south, 10 px/m.
+const char* survey = R"(1 7 1.62.4.2 city yard truck trailer 100 200
+3.5 0.5 8 6 0
+0.5 0.8 0.25 0.15 0.6 1.0 0.1
+2
+10000 0.5 1
+20000 1 2
+3
+0 3 0 1 1
+0 0.5 0 1.5 1
+1 3 0 5 1
+0 0 20 15
+1
+14 8 0 1 1
+2
+1 -8 0 0 3 5 1.5 0.23 1.65
+2 -8 4 0 3 5 1.5 0.23 1.65
+1 400 300
+20 20 -18 13
+380 20 18 13
+380 280 18 -13
+20 280 -18 -13
+80 80 80 8 2
+)";
+
+Telemetry telemetry(Id time) {
+    Telemetry t;
+    t.captured = t.sim = time;
+    t.available = (1u << channelCount) - 1;
+    t.job = t.connected = t.rearKnown = 1;
+    t.paused = 0;
+    strcpy_s(t.city.data(), t.city.size(), "city");
+    strcpy_s(t.company.data(), t.company.size(), "yard");
+    t.truck = {105.5, 0, 200, -0.25};
+    t.rearZ = 1.5;
+    t.trailer = {101.5, 0, 200, -0.25};
+    t.geometry = {{"truck"}, {"trailer"}, {"1.62.4.2"}, 3.5, 0.5, 5, 8, 15000, 6};
+    return t;
+}
+
+Frame picture(Id time) {
+    Frame f{time, cv::Mat(300, 400, CV_8UC3, cv::Scalar::all(80))};
+    cv::rectangle(f.image, {70, 135}, {170, 165}, cv::Scalar::all(255), 3);
+    cv::rectangle(f.image, {154, 138}, {169, 162}, cv::Scalar::all(255), cv::FILLED);
+    return f;
+}
+
+Profile camera() {
+    Profile profile;
+    profile.version = 7;
+    profile.views[0] = {{0, 0}, cv::Mat(8, 8, CV_8UC3, cv::Scalar::all(80))};
+    return profile;
+}
+
+struct Attempt {
+    Observer observer{{100, 200}, camera()};
+    WorldModel world;
+    Attempt() {
+        std::istringstream input(survey);
+        world = WorldModel(input, {100, 200});
+    }
+    Scene next(Telemetry t, const Frame& frame, Id delay = 0) {
+        observer.push(t);
+        return world.observe(observer.observe(frame, frame.captured + delay), frame);
+    }
+};
+}
+
+int main() try {
+    Attempt attempt;
+    auto scene = attempt.next(telemetry(10000), picture(10000));
+    CHECK(scene.targetId == 1);
+    CHECK(scene.target.x == -11 && scene.target.y == 0);
+    CHECK(scene.rig.truck.x == 4 && scene.rig.trailer.x == -3.5);
+    CHECK(scene.vehicle.drawbar == 8);
+    for (int i = 0; i < 7; ++i) {
+        auto t = telemetry(20000 + i);
+        if (!i) t.geometry.wheelbase = 3.7;
+        if (i == 1) t.geometry.build[0] = '2';
+        if (i == 2) t.geometry.additionalTrailer = 1;
+        if (i == 3) t.city[0] = 'b';
+        if (i == 4) t.geometry.cargoKg = 25000;
+        if (i == 5) t.rearKnown = 0;
+        if (i == 6) t.truck.x = 200;
+        CHECK(!attempt.next(t, picture(t.captured)).targetId);
+    }
+    auto reversed = picture(30000);
+    cv::flip(reversed.image, reversed.image, 1);
+    CHECK(!attempt.next(telemetry(30000), reversed).targetId);
+    auto occluded = picture(40000);
+    occluded.image.setTo(cv::Scalar::all(80));
+    CHECK(!attempt.next(telemetry(40000), occluded).targetId);
+    CHECK(scene.reason == "clear");
+    auto moving = telemetry(50000);
+    moving.speedMps = -1.0;
+    auto occupied = picture(50000);
+    cv::rectangle(occupied.image, {231, 120}, {251, 132}, cv::Scalar(30, 180, 220), cv::FILLED);
+    auto stopped = attempt.next(moving, occupied, 150000);
+    CHECK(stopped.reason == "blocked");
+    CHECK(stopped.available < 1 && stopped.required > 1.4);
+    auto another = telemetry(100000);
+    auto intrusion = picture(100000);
+    cv::rectangle(intrusion.image, {231, 124}, {251, 136}, cv::Scalar(30, 180, 220), cv::FILLED);
+    CHECK(attempt.next(another, intrusion).moving == 1);
+    auto unknown = picture(150000);
+    cv::rectangle(unknown.image, {231, 135}, {251, 140}, cv::Scalar::all(0), cv::FILLED);
+    auto blind = attempt.next(telemetry(150000), unknown);
+    CHECK(blind.unknown && blind.reason == "blocked");
+    auto shadow = picture(155000);
+    cv::rectangle(shadow.image, {231, 90}, {251, 114}, cv::Scalar::all(0), cv::FILLED);
+    CHECK(attempt.next(telemetry(155000), shadow).reason == "blocked");
+    auto trailer = picture(160000);
+    cv::rectangle(trailer.image, {106, 146}, {132, 154}, cv::Scalar(30, 180, 220), cv::FILLED);
+    auto parked = attempt.next(telemetry(160000), trailer);
+    CHECK(parked.obstacles.size() > scene.obstacles.size());
+    CHECK(parked.unknown > 0); // The yard exceeds the observed quadrilateral.
+    for (int n = 1; n <= 3; ++n) {
+        auto next = telemetry(160000 + n);
+        next.truck.x += n;
+        next.trailer.x += n;
+        auto clear = attempt.next(next, picture(next.captured));
+        CHECK(clear.reason == "clear");
+        CHECK(clear.rig.truck.x == 4 + n);
+    }
+    for (const auto& [before, after] : {
+            std::pair{"20000 1 2", "20000 -1 2"}, {"3.5 0.5 8", "3.5 0.5 -8"},
+            {"1 400 300", "1 0 300"}, {"1 3 0 5 1", "0 3 0 5 1"},
+            {"0.6 1.0 0.1", "1.2 1.0 0.1"}, {"80 80 80 8", "80 80 80 255"}}) {
+        std::string invalid(survey);
+        invalid.replace(invalid.find(before), strlen(before), after);
+        std::istringstream input(invalid);
+        bool refused{};
+        try { WorldModel model(input, {100, 200}); }
+        catch (const std::invalid_argument&) { refused = true; }
+        CHECK(refused);
+    }
+    auto white = picture(170000);
+    cv::rectangle(white.image, {105, 136}, {130, 143}, cv::Scalar::all(255), cv::FILLED);
+    auto intrusionOnFrame = attempt.next(telemetry(170000), white);
+    CHECK(intrusionOnFrame.reason != "clear");
+    CHECK(scene.required > 1 && scene.required < 1.2);
+    auto root = fs::absolute("yard-test-" + std::to_string(monoUs()));
+    CHECK(SetEnvironmentVariableW(L"LOCALAPPDATA", root.c_str()));
+    auto folder = dataRoot() / "profile";
+    fs::create_directories(folder);
+    std::ofstream(folder / "profile.txt") << "100 200 400 300\n0 0\n-1 -1\n0 0\n0 0\n0 0\n7\n";
+    std::ofstream(folder / "world.txt") << survey;
+    CHECK(cv::imwrite((folder / "view1.png").string(), camera().views[0].image));
+    for (auto name : {"acceptance.png", "detach.png", "skip.png"})
+        CHECK(cv::imwrite((folder / name).string(), cv::Mat(8, 8, CV_8UC3, cv::Scalar::all(20))));
+    {
+        Recording recording(33, {100, 200});
+        recording.append({telemetry(10000)}, 10000, picture(10000), Observation{});
+        recording.append({moving}, 200000, occupied, Observation{});
+    }
+    std::stringstream rows;
+    replay("33", rows);
+    std::string line;
+    CHECK(std::getline(rows, line) && line.find("\"target_id\":1") != line.npos);
+    CHECK(line.find("\"world_reason\":\"clear\"") != line.npos);
+    CHECK(line.find("\"map_candidates\":1") != line.npos);
+    CHECK(line.find("\"position_limit_m\":0.5") != line.npos);
+    CHECK(line.find("\"trailer_model\":\"trailer\"") != line.npos);
+    CHECK(std::getline(rows, line) && line.find("\"world_reason\":\"blocked\"") != line.npos);
+    CHECK(line.find("\"required_m\":1.5") != line.npos);
+    std::string slope(survey);
+    auto start = slope.find("380 20");
+    slope.replace(start, slope.find("20 280", start) - start, "380 100 18 13\n380 200 18 -13\n");
+    std::istringstream tilted(slope);
+    Attempt angled;
+    angled.world = WorldModel(tilted, {100, 200});
+    cv::Point2f top[]{{20,20}, {380,20}, {380,280}, {20,280}};
+    cv::Point2f oblique[]{{20,20}, {380,100}, {380,200}, {20,280}};
+    Frame view{10000};
+    cv::warpPerspective(picture(10000).image, view.image, cv::getPerspectiveTransform(top, oblique),
+                        {400,300}, cv::INTER_NEAREST, cv::BORDER_CONSTANT, cv::Scalar::all(80));
+    CHECK(angled.next(telemetry(10000), view).targetId == 1);
+} catch (const std::exception& e) {
+    std::cerr << e.what();
+    return 1;
+}

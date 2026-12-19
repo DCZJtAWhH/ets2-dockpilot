@@ -37,7 +37,10 @@ void emit(scs_event_t id, const void* info = nullptr) {
     event.callback(id, info, event.context);
 }
 void drive() {
-    scs_named_value_t job[3]{};
+    scs_named_value_t job[4]{};
+    job[2].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_cargo_mass;
+    job[2].value.type = SCS_VALUE_TYPE_float;
+    job[2].value.value_float.value = 14500;
     job[0].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_destination_city_id;
     job[1].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_destination_company_id;
     for (int i = 0; i < 2; ++i) {
@@ -46,15 +49,33 @@ void drive() {
     }
     scs_telemetry_configuration_t config{SCS_TELEMETRY_CONFIG_job, job};
     emit(SCS_TELEMETRY_EVENT_configuration, &config);
-    scs_named_value_t wheels[5]{};
-    for (int i = 0; i < 4; ++i) {
-        wheels[i].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_position;
-        wheels[i].index = i;
-        wheels[i].value.type = SCS_VALUE_TYPE_fvector;
-        wheels[i].value.value_fvector.z = i < 2 ? -2.0f : 1.5f;
+    for (bool truck : {true, false}) {
+        scs_named_value_t wheels[16]{};
+        wheels[0].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_id;
+        wheels[0].value.type = SCS_VALUE_TYPE_string;
+        wheels[0].value.value_string.value = truck ? "truck" : "trailer";
+        wheels[1].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_count;
+        wheels[1].value.type = SCS_VALUE_TYPE_u32;
+        wheels[1].value.value_u32.value = 4;
+        wheels[2].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_hook_position;
+        wheels[2].value.type = SCS_VALUE_TYPE_fvector;
+        wheels[2].value.value_fvector.z = truck ? 1.0f : -3.0f;
+        for (int i = 0; i < 4; ++i) {
+            auto* w = &wheels[3 + i * 3];
+            w[0].index = w[1].index = w[2].index = i;
+            w[0].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_position;
+            w[0].value.type = SCS_VALUE_TYPE_fvector;
+            w[0].value.value_fvector.z = truck ? (i < 2 ? -2.0f : 1.5f) : (i < 2 ? 4.0f : 6.0f);
+            w[1].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_steerable;
+            w[1].value.type = SCS_VALUE_TYPE_bool;
+            w[1].value.value_bool.value = truck && i < 2;
+            w[2].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_powered;
+            w[2].value.type = SCS_VALUE_TYPE_bool;
+            w[2].value.value_bool.value = truck && i >= 2;
+        }
+        config = {truck ? SCS_TELEMETRY_CONFIG_truck : SCS_TELEMETRY_CONFIG_trailer, wheels};
+        emit(SCS_TELEMETRY_EVENT_configuration, &config);
     }
-    config = {SCS_TELEMETRY_CONFIG_truck, wheels};
-    emit(SCS_TELEMETRY_EVENT_configuration, &config);
     emit(SCS_TELEMETRY_EVENT_started);
     scs_telemetry_frame_start_t info{};
     info.simulation_time = 42000;
@@ -494,6 +515,10 @@ int main(int argc, char** argv) try {
         CHECK(log.find("\"job_id\":1") != std::string::npos);
         CHECK(log.find("\"observation_id\":1") != std::string::npos);
         CHECK(log.find("\"truck_y_m\":-21.5") != std::string::npos);
+        CHECK(log.find("\"wheelbase_m\":3.5") != std::string::npos);
+        CHECK(log.find("\"hitch_m\":0.5") != std::string::npos);
+        CHECK(log.find("\"drawbar_m\":8") != std::string::npos);
+        CHECK(log.find("\"cargo_kg\":14500") != std::string::npos);
         CHECK(log.find("\"articulation_rad\":0") != std::string::npos);
         CHECK(log.find("\"visual_reason\":\"no_frame\"") != std::string::npos);
         CHECK(!fs::exists(root / "DockPilot" / "recordings"));

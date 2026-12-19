@@ -31,6 +31,10 @@ install(TARGETS dockpilot dockpilot-core dockpilot-diag dockpilot-replay RUNTIME
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(world_test tests/world.cpp)
+    target_link_libraries(world_test PRIVATE opencv_world)
+    add_dependencies(world_test opencv_runtime)
+    add_test(NAME world COMMAND world_test)
     add_executable(course_test tests/course.cpp)
     add_test(NAME course COMMAND course_test)
     add_library(simulated SHARED src/plugin.cpp src/plugin.def)

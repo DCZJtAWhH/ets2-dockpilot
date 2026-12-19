@@ -32,6 +32,7 @@ struct Observation {
     unsigned view{}, candidates{};
     double score{};
     std::optional<Marker> marker{};
+    std::array<cv::Point2f, 4> outline{}; // Front pair first. Not part of the recording layout.
     std::string_view prompt = "none";
     bool inspected{}, accepted{};
 };
@@ -46,12 +47,17 @@ struct Profile {
     Patch views[2];
     Patch acceptance, detach, skip;
 };
-// Rectify each outline. Only an asymmetric end marking resolves the 180 degree ambiguity.
-inline std::string_view locate(const cv::Mat& image, Observation& result) {
+inline cv::Mat markerMask(const cv::Mat& image) {
     cv::Mat white, green, mask;
     cv::inRange(image, cv::Scalar(195, 195, 195), cv::Scalar::all(255), white);
     cv::inRange(image, cv::Scalar(0, 170, 0), cv::Scalar(135, 255, 135), green);
     cv::bitwise_or(white, green, mask);
+    return mask;
+}
+
+// Rectify each outline. Only an asymmetric end marking resolves the 180 degree ambiguity.
+inline std::string_view locate(const cv::Mat& image, Observation& result) {
+    auto mask = markerMask(image);
     std::vector<std::vector<cv::Point>> contours;
     cv::findContours(mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
     for (auto& contour : contours) {
@@ -77,7 +83,11 @@ inline std::string_view locate(const cv::Mat& image, Observation& result) {
         result.score = score;
         double contrast = fill({7, 6, 18, 12}) - fill({7, 78, 18, 12});
         if (std::abs(contrast) < 0.4) continue;
-        if (contrast < 0) std::swap(a, b);
+        if (contrast < 0) {
+            std::swap(a, b);
+            std::rotate(p, p + 2, p + 4);
+        }
+        std::copy_n(p, 4, result.outline.begin());
         auto center = (a + b) * 0.5f;
         result.marker = Marker{center.x, center.y, std::atan2(b.y - a.y, a.x - b.x)};
     }

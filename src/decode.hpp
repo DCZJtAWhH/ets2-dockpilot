@@ -58,6 +58,11 @@ inline std::string observationFields(const JsonObject& data) {
          L"gear", L"steering", L"brake", L"throttle", L"truck_x_m", L"truck_y_m", L"truck_rad",
          L"trailer_x_m", L"trailer_y_m", L"trailer_rad", L"articulation_rad", L"frame_us",
          L"frame_age_us", L"width", L"height", L"view", L"candidates", L"score",
+         L"wheelbase_m", L"hitch_m", L"drawbar_m", L"axle_z_m", L"cargo_kg", L"trailer_wheels",
+         L"world_version", L"target_id", L"target_x_m", L"target_y_m", L"target_rad", L"obstacles",
+         L"moving", L"unknown_areas", L"available_m", L"required_m", L"margin_m",
+         L"map_candidates", L"position_limit_m", L"heading_limit_rad", L"position_error_m", L"heading_error_rad",
+         L"safe_x_m", L"safe_y_m", L"safe_half_length_m", L"safe_half_width_m",
          L"marker_x_px", L"marker_y_px", L"marker_rad"},
         {L"paused", L"connected", L"parking_brake", L"rear_known", L"accepted"});
     static const std::set<std::string> reasons{
@@ -66,6 +71,14 @@ inline std::string observationFields(const JsonObject& data) {
     static const std::set<std::string> prompts{"none", "acceptance", "skip", "detach"};
     auto reason = winrt::to_string(data.GetNamedString(L"visual_reason"));
     auto prompt = winrt::to_string(data.GetNamedString(L"prompt"));
+    if (data.HasKey(L"world_reason")) {
+        static const std::set<std::string> worldReasons{
+            "uncalibrated", "wrong_job", "wrong_rig", "unconfirmed", "misaligned", "overload",
+            "ambiguous_target", "no_target", "clear", "blocked"};
+        auto world = winrt::to_string(data.GetNamedString(L"world_reason"));
+        if (!worldReasons.contains(world)) throw std::invalid_argument("unknown world evidence");
+        fields += std::format(R"(,"world_reason":"{}")", world);
+    }
     if (!reasons.contains(reason) || !prompts.contains(prompt)) throw std::invalid_argument("unknown evidence");
     return fields + std::format(R"(,"visual_reason":"{}","prompt":"{}")", reason, prompt);
 }
