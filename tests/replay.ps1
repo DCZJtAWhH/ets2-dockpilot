@@ -41,6 +41,25 @@ if ($LASTEXITCODE) { throw 'synthetic recording failed' }
 $env:LOCALAPPDATA = Join-Path $Bin $images
 $tool = Join-Path $Bin 'dockpilot-replay.exe'
 Set-Location -LiteralPath $env:LOCALAPPDATA
+# The first observation contains one sample. Recreate its original M2 layout
+# with a 296-byte telemetry record, before rig geometry was appended.
+$bytes = [IO.File]::ReadAllBytes((Resolve-Path 'DockPilot\recordings\42.dpr').Path)
+$stride = [BitConverter]::ToUInt32($bytes, 4)
+$sampleStart = 24 + 16 # file header, observation time and sample count
+$tail = $sampleStart + $stride
+$lengthOffset = $tail + 56 + 8 # original observation and frame timestamp
+$end = $lengthOffset + 8 + [BitConverter]::ToUInt64($bytes, $lengthOffset) - 1
+[BitConverter]::GetBytes([uint32]296).CopyTo($bytes, 4)
+$legacy = $bytes[0..($sampleStart + 296 - 1)] + $bytes[$tail..$end]
+[IO.File]::WriteAllBytes((Join-Path $env:LOCALAPPDATA 'DockPilot\recordings\43.dpr'), $legacy)
+$first = & $tool replay 43 | ConvertFrom-Json
+if ($LASTEXITCODE -or $first.captured_us -ne 10000 -or $first.truck_x_m -ne 12 -or $first.candidates -ne 1) {
+    throw 'lost legacy M2 telemetry or marker'
+}
+[BitConverter]::GetBytes([uint32]295).CopyTo($legacy, 4)
+[IO.File]::WriteAllBytes((Join-Path $env:LOCALAPPDATA 'DockPilot\recordings\43.dpr'), $legacy)
+& $tool replay 43 | Out-Null
+if (!$LASTEXITCODE) { throw 'unknown telemetry size accepted' }
 & $tool frame 42 2
 if ($LASTEXITCODE -or !(Test-Path '42-2.png')) { throw 'image extraction failed' }
 & $tool frame 42 2
@@ -52,6 +71,13 @@ if ($LASTEXITCODE -or !$rows[1].accepted -or $rows[2].visual_reason -ne 'ambiguo
 if ($rows[5].visual_reason -ne 'old_prompt' -or $rows[5].accepted -or $rows[5].job_id -ne 3 -or
     $rows[6].prompt -ne 'none' -or $rows[6].accepted -or $rows[7].visual_reason -ne 'no_marker') {
     throw 'task change, prompt disappearance or occlusion was lost'
+}
+$profile = 'DockPilot\profile\profile.txt'
+$settings = Get-Content -Raw -LiteralPath $profile
+foreach ($version in '0', '-1', 'unknown', '1.2') {
+    Set-Content -LiteralPath $profile -Encoding Ascii -Value ($settings + $version)
+    & $tool replay 42 | Out-Null
+    if (!$LASTEXITCODE) { throw "invalid calibration version accepted: $version" }
 }
 Rename-Item -LiteralPath 'DockPilot\profile\profile.txt' -NewName 'old.txt'
 $again = @(& $tool replay 42 | ConvertFrom-Json)

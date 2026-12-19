@@ -90,6 +90,7 @@ inline std::string_view locate(const cv::Mat& image, Observation& result) {
 }
 
 class Observer {
+    static constexpr Id maxAgeUs = 200000;
     Origin origin;
     std::deque<Telemetry> history;
     Profile profile;
@@ -119,10 +120,11 @@ class Observer {
 
     std::string_view inspect(const Frame& f, Observation& result, Id now) {
         if (!f.captured) return "no_frame";
-        if (f.captured > now || result.frameAge > 200000 || f.captured <= lastFrame) return "old_frame";
+        if (f.captured > now || result.frameAge > maxAgeUs || f.captured <= lastFrame) return "old_frame";
+        if (f.captured - lastFrame > maxAgeUs) armed.reset();
         lastFrame = f.captured;
         if (!result.sample.captured) return "no_sample";
-        if (result.age > 200000) return "old_sample";
+        if (result.age > maxAgeUs) return "old_sample";
         if (result.sample.paused) return "paused";
         if (f.image.empty()) return "no_frame";
         auto oldView = view;

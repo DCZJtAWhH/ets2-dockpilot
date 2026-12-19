@@ -90,7 +90,10 @@ inline void replay(std::string_view attempt, std::ostream& out, Id extract = 0) 
     std::ifstream input(recordingPath(attempt), std::ios::binary, _SH_DENYWR);
     input.exceptions(std::ios::badbit | std::ios::failbit);
     auto header = readRecord<Header>(input);
-    if (header.version != Header{}.version || header.stride != sizeof(Telemetry))
+    // M2 records end before rig geometry. Leave any appended fields unknown.
+    constexpr uint32_t m2Stride = 296;
+    static_assert(sizeof(Telemetry) >= m2Stride);
+    if (header.version != Header{}.version || (header.stride != sizeof(Telemetry) && header.stride != m2Stride))
         throw std::invalid_argument("wrong recording version");
     Observer observer(header.origin, extract ? Profile{} : loadCalibration().profile);
     Id id{};
@@ -99,7 +102,11 @@ inline void replay(std::string_view attempt, std::ostream& out, Id extract = 0) 
         Id now = readRecord<Id>(input);
         auto count = readRecord<Id>(input);
         if (count > 64) throw std::invalid_argument("bad sample count");
-        while (count--) observer.push(readRecord<Telemetry>(input));
+        while (count--) {
+            Telemetry sample{};
+            input.read(reinterpret_cast<char*>(&sample), header.stride);
+            observer.push(sample);
+        }
         auto original = readRecord<Original>(input);
         Frame frame{readRecord<Id>(input)};
         Id bytes = readRecord<Id>(input);

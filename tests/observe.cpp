@@ -113,6 +113,11 @@ void recognition() {
     CHECK(!next(profile.acceptance).accepted);
     next({});
     CHECK(next(profile.acceptance).accepted);
+    t.captured += 300000;
+    auto afterGap = next(profile.acceptance);
+    CHECK(!afterGap.accepted && afterGap.reason == "old_prompt");
+    CHECK(!next({}).accepted);
+    CHECK(next(profile.acceptance).accepted);
     t.connected = 0;
     t.captured += 2000;
     observer.push(t);

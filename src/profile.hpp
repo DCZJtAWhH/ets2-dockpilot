@@ -35,7 +35,13 @@ inline Calibration loadCalibration() {
     read("acceptance.png", p.acceptance);
     read("detach.png", p.detach);
     read("skip.png", p.skip);
-    if (!(settings >> p.version)) p.version = 1;
+    std::string version;
+    p.version = 1;
+    if (settings >> version) {
+        if (!digits(version)) throw std::invalid_argument("invalid profile version");
+        p.version = std::stoull(version);
+        if (!p.version || settings >> version) throw std::invalid_argument("invalid profile version");
+    }
     return c;
 }
 }
