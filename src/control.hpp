@@ -2,11 +2,26 @@
 #include "telemetry.hpp"
 
 namespace dp {
+enum class Phase : uint32_t {
+    idle, checking, switching, ready, planning, adjusting, reversing,
+    waiting, resuming, accepted, incomplete, rejected, completed, takeover, player
+};
+
+struct Status {
+    Phase phase{};
+    std::array<char, 32> reason{};
+    unsigned seconds{}, view{}, requestedView{};
+    double hard{}, reserve{};
+    Id parkedSample{}; // Telemetry aligned with a clear, recognized frame after parking.
+    bool operator==(const Status&) const = default;
+};
+
 struct Command {
     Id instance{}, authorization{}, seq{}, issued{}, expires{};
     int direction{}; // +1 drive, -1 reverse
     float steer{}, throttle{}, brake{};
     bool stop{};
+    Status status{};
     bool operator==(const Command&) const = default;
 };
 

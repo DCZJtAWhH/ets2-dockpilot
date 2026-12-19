@@ -29,7 +29,10 @@ int timeline(std::string_view run, Id attempt) {
     });
     std::map<std::pair<std::string, std::string>, Id> previous;
     std::set<std::string> peers;
-    struct Attempt { bool requested{}, finished{}, rejected{}, observed{}, test{}, granted{}, takeover{}; };
+    struct Attempt {
+        bool requested{}, finished{}, rejected{}, observed{}, test{}, granted{}, takeover{}, accepted{}, parked{};
+        std::string first, finalReason;
+    };
     std::map<Id, Attempt> attempts;
     std::set<std::string> openPlugins;
     for (const auto& row : rows) {
@@ -37,7 +40,7 @@ int timeline(std::string_view run, Id attempt) {
         if (row.seq <= last) continue;
         if (row.seq != last + 1) ++gaps;
         last = row.seq;
-        auto key = row.observation.recording ? row.observation.recording : row.attempt;
+        auto key = row.attempt ? row.attempt : row.observation.recording;
         if (attempt && key && key != attempt) continue;
         if (row.connection.peer) peers.insert(std::to_string(row.connection.peer));
         std::cout << row.encode(run);
@@ -45,18 +48,28 @@ int timeline(std::string_view run, Id attempt) {
         if (row.event == "plugin.stopped") openPlugins.erase(row.instance);
         if (!key) continue;
         auto& status = attempts[key];
+        if (row.warning() && status.first.empty()) status.first = row.reason;
         if (row.control) status.test = true;
         if (row.event == "authorization.granted") status.granted = true;
         if (row.event == "takeover.player") status.takeover = true;
-        if (row.process == "core" && row.event == "observation") status.observed = true;
+        if (row.process == "core" && row.event == "observation") {
+            status.observed = !row.attempt && row.observation.recording;
+            if (status.granted && row.accepted) status.accepted = true;
+        }
+        if (row.process == "plugin" && status.accepted && row.parked) status.parked = true;
         if (row.process == "plugin" && row.event == "attempt.requested") status.requested = true;
-        if (row.process == "plugin" && row.event == "attempt.finished") status.finished = true;
+        if (row.process == "plugin" && row.event == "attempt.finished") {
+            status.finished = true;
+            status.finalReason = row.reason;
+        }
         if (row.process == "core" && row.event == "attempt.rejected") status.rejected = true;
     }
     if (rows.empty() || (attempt && !attempts.contains(attempt))) return 2;
     size_t unknown = 0;
     for (auto& [id, status] : attempts) {
         if (status.observed && !status.requested) continue;
+        if (status.finalReason == "COMPLETED" && !(status.parked && status.requested && !status.takeover))
+            status.finished = false;
         if (!status.finished) ++unknown;
         if (!status.finished || !status.requested || (!status.test && !status.rejected)) ++gaps;
     }
@@ -65,12 +78,14 @@ int timeline(std::string_view run, Id attempt) {
     for (auto& peer : peers)
         if (!previous.contains({"core", peer})) ++missing;
     gaps += missing;
+    const auto& status = attempts[attempt];
     auto outcome = !attempt ? "run" : unknown ? "unknown" :
-        attempts.at(attempt).observed ? "observed" : attempts.at(attempt).takeover ? "takeover" :
-        attempts.at(attempt).granted ? "incomplete" : "rejected";
+        status.observed && !status.requested ? "observed" : status.takeover ? "takeover" :
+        status.finalReason == "COMPLETED" ? "completed" : status.granted ? "incomplete" : "rejected";
+    auto code = [](const auto& value) { return value.empty() ? "null" : std::format("\"{}\"", value); };
     std::cout << std::format(
-        R"({{"schema_version":1,"run_id":"{}","event":"summary","gaps":{},"missing_instances":{},"unknown_attempts":{},"open_plugins":{},"result":"{}"}})" "\n",
-        run, gaps, missing, unknown, openPlugins.size(), outcome);
+        R"({{"schema_version":1,"run_id":"{}","event":"summary","gaps":{},"missing_instances":{},"unknown_attempts":{},"open_plugins":{},"result":"{}","first_anomaly":{},"final_reason":{}}})" "\n",
+        run, gaps, missing, unknown, openPlugins.size(), outcome, code(status.first), code(status.finalReason));
     return std::cout ? 0 : 1;
 }
 }

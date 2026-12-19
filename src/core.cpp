@@ -78,25 +78,32 @@ int respond(Link& link, Id run, Id instance, Log& log, DWORD game) {
         } else {
             expected.kind = Kind::ping;
             expected.sample = request.sample;
-            if (request.testAuthorization && request.attempt) {
+            if (request.attempt) {
                 expected.testAuthorization = request.testAuthorization;
                 expected.attempt = request.attempt;
+                if (!request.testAuthorization) {
+                    expected.authorization = request.authorization;
+                    expected.released = request.released;
+                }
             }
             if (request != expected) return 5;
-            auto command = course.next(instance, request.testAuthorization, request.seq, request.sample);
+            auto command = monitor.update(request);
+            if (request.testAuthorization)
+                command = course.next(instance, request.testAuthorization, request.seq, request.sample);
             if (command.seq) {
                 expected.command = command;
                 Output target{command.steer, command.throttle, command.brake};
-                log.record("control.request", "", request.attempt, {}, {},
+                log.record("control.request", command.status.reason.data(), request.attempt, {}, {},
                            ControlData{command.authorization, command.seq, target, request.sample, command});
             }
-            if (request.sample.captured) monitor.push(request.sample);
             expected.kind = log.degraded() ? Kind::pongLimited : Kind::pong;
             if (expected.seq % 25 == 0) log.record("heartbeat");
         }
         if (!link.send(expected)) break;
         expected.attempt = 0;
         expected.testAuthorization = 0;
+        expected.authorization = 0;
+        expected.released = false;
         expected.command = {};
         expected.sample = {};
     }

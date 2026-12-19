@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <vector>
+#include <opencv2/imgcodecs.hpp>
 namespace fs = std::filesystem;
 
 std::string messages;
@@ -150,11 +151,14 @@ std::string readLogs(const fs::path& root, std::string_view prefix) {
 }
 
 scs_input_device_t device;
+bool parking{};
+unsigned viewPulse{};
+double trailerX{-10.2};
 SCSAPI_RESULT registerDevice(const scs_input_device_t* info) {
     device = *info;
-    CHECK(device.type == SCS_INPUT_DEVICE_TYPE_generic && device.input_count == 6);
+    CHECK(device.type == SCS_INPUT_DEVICE_TYPE_generic && device.input_count == (parking ? 8u : 6u));
     const char* names[]{"steering", "throttle", "brake", "up", "down", "park"};
-    for (unsigned i = 0; i < device.input_count; ++i) {
+    for (unsigned i = 0; i < 6; ++i) {
         CHECK(std::string_view(device.inputs[i].name) == names[i]);
         CHECK(device.inputs[i].value_type == (i < 3 ? SCS_VALUE_TYPE_float : SCS_VALUE_TYPE_bool));
     }
@@ -162,6 +166,7 @@ SCSAPI_RESULT registerDevice(const scs_input_device_t* info) {
 }
 
 dp::Output poll() {
+    viewPulse = 0;
     dp::Output out;
     scs_input_event_t event{};
     auto flags = SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame;
@@ -170,7 +175,7 @@ dp::Output poll() {
         auto result = device.input_event_callback(&event, flags, device.callback_context);
         flags = 0;
         if (result == SCS_RESULT_not_found) {
-            CHECK(i == 6);
+            CHECK(i == device.input_count);
             return out;
         }
         CHECK(result == SCS_RESULT_ok);
@@ -180,7 +185,7 @@ dp::Output poll() {
             CHECK(++corrections <= 2);
             i = 0;
         }
-        CHECK(i < 6 && event.input_index == i);
+        CHECK(i < device.input_count && event.input_index == i);
         if (corrections) {
             if (i == 2) CHECK(event.value_float.value == 0 || event.value_float.value == 1);
             else if (i < 3) CHECK(!event.value_float.value);
@@ -193,6 +198,10 @@ dp::Output poll() {
         case 3: out.up = event.value_bool.value != 0; break;
         case 4: out.down = event.value_bool.value != 0; break;
         case 5: out.park = event.value_bool.value != 0; break;
+        case 6:
+        case 7:
+            if (event.value_bool.value) viewPulse = i - 5;
+            break;
         }
     }
 }
@@ -204,6 +213,11 @@ void telemetry(dp::Output feedback, int gear, float speed, bool parked) {
     for (auto& [name, input] : channels) {
         scs_value_t value{};
         value.type = input.type;
+        if (parking && input.type == SCS_VALUE_TYPE_bool) value.value_bool.value = true;
+        if (parking && input.type == SCS_VALUE_TYPE_dplacement) {
+            value.value_dplacement.position = {trailerX + (name.starts_with("truck") ? 9. : 5.), 0, 0};
+            value.value_dplacement.orientation.heading = -.25f;
+        }
         if (name == SCS_TELEMETRY_TRUCK_CHANNEL_speed) value.value_float.value = speed;
         if (name == SCS_TELEMETRY_TRUCK_CHANNEL_engine_gear) value.value_s32.value = gear;
         if (name == SCS_TELEMETRY_TRUCK_CHANNEL_effective_steering) value.value_float.value = feedback.steer;
@@ -314,6 +328,168 @@ void midFrameInterruption(bool delay) {
     CHECK(sample("X") == dp::Output{});
 }
 
+void calibrated(const fs::path& root) {
+    auto profile = root / "DockPilot" / "profile";
+    fs::create_directories(profile);
+    std::ofstream(profile / "profile.txt") << "0 0 400 300 0 0 0 0 20 0 30 0 40 0 7";
+    for (auto name : {"view1.png", "view2.png", "acceptance.png", "detach.png", "skip.png"}) {
+        cv::Mat patch(8, 8, CV_8UC3, cv::Scalar::all(std::string_view(name) == "view1.png" ? 80 : 140));
+        CHECK(cv::imwrite((profile / name).string(), patch));
+    }
+    std::ofstream(profile / "world.txt") << R"(1 7 1.62.0.65535 city company truck trailer 0 0
+3.5 0.5 8 4 0
+0.6 0.8 0.12 0.15 0.85 1.15 0.1
+1 20000 0.35 0.5
+3 0 3 0 1 1  0 0.5 0 1.5 1  1 3 0 5 1
+0 0 18 13
+0
+1 1 -8 0 0 3 5 1.5 0.23 1.65
+1 400 300
+20 20 -18 13
+380 20 18 13
+380 280 18 -13
+20 280 -18 -13
+80 80 80 8 2
+)";
+    std::ofstream(profile / "parking.txt") << "1 -0.6 -0.3 0 0.3 0.6 0.175";
+}
+
+void park(const fs::path& root, std::string_view scenario = "parking_complete") {
+    bool recognize = scenario != "parking_unrecognized";
+    bool lateFailure = scenario == "parking_post_contact" || scenario == "parking_lost_prompt";
+    if (lateFailure) trailerX = -10.73;
+    if (!recognize) trailerX = -10.8; // Inside the geometric tolerance.
+    auto out = sample("Z");
+    CHECK(out.brake == 1);
+    int gear = 1;
+    float speed{};
+    bool parked{}, accepted{};
+    auto deadline = GetTickCount64() + 9000;
+    while (messages.find("attempt.finished") == std::string::npos) {
+        CHECK(GetTickCount64() < deadline);
+        Sleep(20);
+        CHECK(!out.up && (!out.down || !speed));
+        if (out.down) --gear;
+        CHECK(!out.throttle || (gear == -1 && !parked));
+        if (out.park) {
+            CHECK((accepted || !recognize) && !speed && !parked);
+            if (lateFailure) {
+                if (scenario == "parking_lost_prompt") CHECK(fs::remove(root / "DockPilot" / "allowed"));
+                else std::ofstream(root / "DockPilot" / "contact");
+            }
+            parked = true;
+        }
+        speed = -std::max(0.f, -speed + .02f * (2 * out.throttle + .35f * speed - 3 * out.brake));
+        trailerX += .02 * speed;
+        if (recognize && trailerX <= -10.82 && !accepted) {
+            accepted = true;
+            std::ofstream(root / "DockPilot" / "allowed");
+        }
+        out = sample("Z", out, gear, speed, parked);
+    }
+    CHECK(parked && !speed && out == dp::Output{});
+    if (lateFailure) {
+        CHECK(messages.find(scenario == "parking_lost_prompt" ? "attempt.finished UNCONFIRMED" :
+                            "attempt.finished CONTACT_RISK") != std::string::npos);
+        CHECK(messages.find("COMPLETED") == std::string::npos);
+        if (scenario == "parking_lost_prompt") {
+            messages.clear();
+            trailerX = -10.2;
+            CHECK(sample("") == dp::Output{});
+            out = sample("Z");
+            CHECK(out.brake == 1);
+            eventually([&] {
+                out = sample("Z", out);
+                return messages.find("authorization.granted") != std::string::npos;
+            });
+            CHECK(sample("X", out) == dp::Output{});
+        }
+    } else if (recognize) {
+        CHECK(accepted && messages.find("attempt.finished COMPLETED") != std::string::npos);
+        CHECK(sample("", {}, gear, 0, true) == dp::Output{});
+        CHECK(sample("Z", {}, gear, 0, true) == dp::Output{});
+        CHECK(messages.find("attempt.finished ALREADY_ACCEPTED") != std::string::npos);
+    } else {
+        CHECK(trailerX < -10.90 && trailerX > -11.08);
+        CHECK(messages.find("COMPLETED") == std::string::npos);
+        CHECK(messages.find("attempt.finished NOT_RECOGNIZED") != std::string::npos);
+    }
+}
+
+#include "parking_camera.hpp"
+#include "parking_exit.hpp"
+
+void stalePrompt(const fs::path& root) {
+    auto prompt = root / "DockPilot" / "allowed";
+    std::ofstream(prompt).close();
+    auto out = sample("Z");
+    eventually([&] {
+        out = sample("Z", out);
+        CHECK(!out.throttle && !out.up && !out.down && !out.park);
+        return messages.find("attempt.finished") != std::string::npos;
+    });
+    CHECK(messages.find("attempt.finished OLD_PROMPT") != std::string::npos);
+    CHECK(messages.find("authorization.granted") == std::string::npos);
+    CHECK(fs::remove(prompt));
+    CHECK(sample("") == dp::Output{});
+    eventually([&] {
+        out = sample("Z", out);
+        return messages.find("authorization.granted") != std::string::npos;
+    });
+    CHECK(sample("X", out) == dp::Output{});
+}
+
+void interruptedView(const fs::path& root, std::string_view scene) {
+    auto out = sample("Z", {}, -1);
+    eventually([&] {
+        out = sample("Z", out, -1);
+        return out.throttle > 0;
+    });
+    bool blocked = scene == "parking_blocked";
+    auto signal = root / "DockPilot" / scene.substr(8);
+    std::ofstream(signal).close();
+    float speed = -.08f;
+    eventually([&] {
+        speed = std::min(0.f, speed + .06f * out.brake);
+        trailerX += speed * .02;
+        out = sample("Z", out, -1, speed);
+        return blocked ? !speed && out.brake == 1 && hint().find(L"遇阻等待") != std::wstring::npos : out.park;
+    });
+    CHECK(!speed && out.brake == 1 && !out.throttle);
+    if (blocked) {
+        auto wait = [&](std::wstring_view text) {
+            eventually([&] {
+                out = sample("Z", out, -1);
+                CHECK(!out.throttle && out.brake == 1 && !out.park);
+                return hint().find(text) != std::wstring::npos;
+            });
+        };
+        CHECK(fs::remove(signal));
+        wait(L"3 秒后继续");
+        std::ofstream(root / "DockPilot" / "paced");
+        wait(L"2 秒后继续");
+        std::ofstream(root / "DockPilot" / "brief");
+        wait(L"3 秒后继续");
+        CHECK(fs::remove(root / "DockPilot" / "paced"));
+        std::ofstream(signal).close();
+        wait(L"遇阻等待");
+        auto clear = GetTickCount64();
+        CHECK(fs::remove(signal));
+        wait(L"3 秒后继续");
+        eventually([&] {
+            out = sample("Z", out, -1);
+            return out.throttle > 0;
+        });
+        CHECK(GetTickCount64() - clear >= 3000);
+        CHECK(sample("X", out, -1) == dp::Output{});
+        return;
+    }
+    CHECK(sample("Z", out, -1, 0, true) == dp::Output{});
+    CHECK(messages.find(scene == "parking_blind" ? "attempt.finished VIEW_LOST" :
+                        "attempt.finished CONTACT_RISK") != std::string::npos);
+    CHECK(messages.find("COMPLETED") == std::string::npos);
+}
+
 int main(int argc, char** argv) try {
     CHECK(argc == 2);
     const std::string scenario = argv[1];
@@ -332,13 +508,19 @@ int main(int argc, char** argv) try {
         GetEnvironmentVariableW(L"DOCKPILOT_TEST_RECORD", record, 2) == 1 && record[0] == '1');
     CHECK(SetEnvironmentVariableW(L"DOCKPILOT_RECORD", recording ? L"1" : L"0"));
     auto plugin = root / "dockpilot.dll";
-    bool simulation = scenario == "takeover" || scenario == "exercise" ||
+    parking = scenario.starts_with("parking_");
+    bool simulatedView = parking && scenario != "parking_reject";
+    if (simulatedView) calibrated(root);
+    if (scenario == "parking_camera") std::ofstream(root / "DockPilot" / "camera");
+    if (scenario == "parking_unverified") simulatedView = false;
+    bool simulation = parking || scenario == "takeover" || scenario == "exercise" ||
                       scenario == "duplicate" || scenario == "interruption";
     fs::copy_file(simulation ? "simulated.dll" : "dockpilot.dll", plugin);
     bool faulty = scenario == "timeout" || scenario == "disconnect" || scenario == "version";
     CHECK(SetEnvironmentVariableA("PEER_FAULT", scenario.c_str()));
     if (scenario != "missing" && scenario != "no_frames" && scenario != "bindings")
-        fs::copy_file(faulty || scenario == "duplicate" ? "peer.exe" : "dockpilot-core.exe",
+        fs::copy_file(faulty || scenario == "duplicate" ? "peer.exe" :
+                      simulatedView ? "parking-core.exe" : "dockpilot-core.exe",
                       root / "dockpilot-core.exe");
     HMODULE dll = LoadLibraryW(plugin.c_str());
     CHECK(dll);
@@ -354,6 +536,7 @@ int main(int argc, char** argv) try {
     for (auto name : {"DOCKPILOT_START_KEY", "DOCKPILOT_EXIT_KEY", "DOCKPILOT_DRIVING_KEYS", "DOCKPILOT_BRAKE_KEYS"})
         SetEnvironmentVariableA(name, nullptr);
     CHECK(SetEnvironmentVariableW(L"DOCKPILOT_TEST_DRIVE", L"0"));
+    CHECK(SetEnvironmentVariableW(L"DOCKPILOT_PARKING", L"0"));
     CHECK(inputInit(SCS_INPUT_VERSION_CURRENT, &input) == SCS_RESULT_ok);
     CHECK(!device.input_count);
     inputShutdown();
@@ -415,6 +598,47 @@ int main(int argc, char** argv) try {
     }
     expect("STANDBY");
     CHECK(children().size() == 1);
+    if (parking) {
+        CHECK(SetEnvironmentVariableW(L"DOCKPILOT_PARKING", L"1"));
+        CHECK(SetEnvironmentVariableW(L"DOCKPILOT_START_KEY", L"90"));
+        CHECK(SetEnvironmentVariableW(L"DOCKPILOT_EXIT_KEY", L"88"));
+        CHECK(inputInit(SCS_INPUT_VERSION_CURRENT, &input) == SCS_RESULT_ok);
+        CHECK(device.input_count == 8);
+        drive();
+        CHECK(sample("") == dp::Output{});
+        if (simulatedView) {
+            if (scenario == "parking_camera") camera(root);
+            else if (scenario == "parking_old") stalePrompt(root);
+            else if (scenario == "parking_blind" || scenario == "parking_blocked" || scenario == "parking_contact")
+                interruptedView(root, scenario);
+            else if (scenario == "parking_exit" || scenario == "parking_lost")
+                exitParking(root, scenario == "parking_lost");
+            else park(root, scenario);
+            inputShutdown();
+            shutdown();
+            FreeLibrary(dll);
+            eventually([] { return children().empty(); });
+            std::cout << root.filename().string() << "\n";
+            return 0;
+        }
+        auto out = sample("Z");
+        eventually([&] {
+            out = sample("Z", out);
+            CHECK(!out.throttle && !out.steer && !out.park && !out.up && !out.down);
+            return messages.find(scenario == "parking_reject" ?
+                "attempt.finished INVALID_PROFILE" : "attempt.finished UNSUPPORTED") != std::string::npos;
+        });
+        CHECK(out == dp::Output{});
+        CHECK(messages.find("authorization.granted") == std::string::npos);
+        CHECK(messages.find("attempt.requested") == messages.rfind("attempt.requested"));
+        inputShutdown();
+        shutdown();
+        FreeLibrary(dll);
+        eventually([] { return children().empty(); });
+        CHECK(readLogs(root, "core-").find(scenario == "parking_reject" ?
+              "INVALID_PROFILE" : "UNSUPPORTED") != std::string::npos);
+        return 0;
+    }
     if (simulation) {
         CHECK(SetEnvironmentVariableW(L"DOCKPILOT_TEST_DRIVE", L"1"));
         CHECK(SetEnvironmentVariableW(L"DOCKPILOT_START_KEY", L"83"));

@@ -4,6 +4,7 @@
 #include "keyboard.hpp"
 #include "guard.hpp"
 #include "exchange.hpp"
+#include "display.hpp"
 #include <scssdk_input.h>
 #include <eurotrucks2/scssdk_eut2.h>
 #include <array>
@@ -17,6 +18,8 @@ struct Session {
     Sampler sampler;
     Exchange exchange;
     Guard guard;
+    Display display;
+    std::atomic<bool> showDisplay{};
     bool armed{};
     Id lastInput{};
     HMODULE module{};
@@ -41,6 +44,8 @@ struct Session {
 
 std::shared_ptr<Session> active; // Accessed only in SDK calls.
 bool initialized{};
+bool parkingMode{};
+unsigned viewPulse{};
 std::optional<bool> binding;
 Keyboard keyboard;
 unsigned nextInput{};
@@ -54,11 +59,22 @@ Output drive(Keys keys, bool focused) {
     if (!focused || t.paused) active->armed = false;
     else if (!keys.start) active->armed = true;
     keys.start &= active->armed;
+    Id attempt = guard.attempt();
+    Status terminal{};
     auto emit = [&](const ControlEvent& event) {
         active->exchange.record(event, t);
         auto name = std::string_view(event.name);
         if (name == "input.applied" || name == "input.feedback" || name == "input.cleared") return;
         bool alarm = name == "takeover.requested";
+        if (name == "attempt.requested") attempt = event.attempt;
+        if (alarm) terminal.phase = Phase::takeover;
+        if (name == "takeover.player") terminal.phase = Phase::player;
+        if (name == "attempt.finished") {
+            if (terminal.phase == Phase::idle)
+                terminal.phase = !event.authorization ? Phase::rejected :
+                    std::string_view(event.reason) == "COMPLETED" ? Phase::completed : Phase::incomplete;
+            strcpy_s(terminal.reason.data(), terminal.reason.size(), event.reason);
+        }
         std::string_view notice = name;
         if (alarm) {
             notice = "TAKE OVER NOW - stop unconfirmed";
@@ -67,11 +83,17 @@ Output drive(Keys keys, bool focused) {
 #endif
         }
         if (name == "brake.handover") notice = "Release service brake when ready";
-        auto text = std::format("DockPilot TEST {} {} {}", event.attempt, notice, event.reason);
+        auto text = std::format("DockPilot {} {} {} {}", parkingMode ? "PARKING" : "TEST",
+                                event.attempt, notice, event.reason);
         active->log(alarm ? SCS_LOG_TYPE_warning : SCS_LOG_TYPE_message, text.c_str());
     };
-    auto result = guard.tick(monoUs(), t, keys, focused, instance, command, emit);
-    active->exchange.publish(instance, guard.attempt(), guard.authorization());
+    const auto now = monoUs();
+    auto result = guard.tick(now, t, keys, focused, instance, command, emit, parkingMode, active->display.ready());
+    active->exchange.publish(instance, guard.requested(), guard.authorization(), parkingMode, guard.releasedBrake());
+    if (parkingMode) {
+        auto status = guard.attempt() ? guard.status() : terminal;
+        viewPulse = active->display.tick(now, attempt, status, keyboard.view(), focused, keyboard.exit, active->limited);
+    }
     return result;
 }
 
@@ -80,6 +102,7 @@ void resetInput(Keys cause) {
     if (active->guard.attempt()) drive(cause, false);
     active->armed = false;
     output = {};
+    viewPulse = 0;
     nextInput = 0;
 }
 
@@ -108,6 +131,11 @@ SCSAPI_RESULT inputEvent(scs_input_event_t* event, scs_u32_t flags, scs_context_
     case 3: event->value_bool.value = output.up; break;
     case 4: event->value_bool.value = output.down; break;
     case 5: event->value_bool.value = output.park; break;
+    case 6:
+    case 7:
+        if (!parkingMode) return SCS_RESULT_not_found;
+        event->value_bool.value = viewPulse == nextInput - 5 && !keyboard.view() && focused;
+        break;
     default: return SCS_RESULT_not_found;
     }
     ++nextInput;
@@ -176,22 +204,25 @@ const char* serve(Session& session, Id run, Log& log, Connection& connection) {
         if (signal == WAIT_OBJECT_0 + 1) return disconnect();
         auto sample = session.sampler.latest();
         if (sample.captured) strcpy_s(sample.geometry.build.data(), sample.geometry.build.size(), build.c_str());
-        if (signal == WAIT_TIMEOUT && sample.captured == lastSent && monoUs() - lastBeat < 200000) continue;
-        ++message.seq;
         message.sample = {};
-        message.attempt = message.testAuthorization = 0;
+        message.attempt = message.testAuthorization = message.authorization = 0;
+        message.released = false;
         if (signal == WAIT_OBJECT_0) {
+            ++message.seq;
             message.kind = Kind::stop;
             link.send(message);
             return nullptr;
         }
-        if (sample.captured != lastSent) {
+        session.exchange.request(message);
+        bool parking = message.attempt && !message.testAuthorization;
+        if (!parking && sample.captured == lastSent && monoUs() - lastBeat < 200000) continue;
+        ++message.seq;
+        if (parking || sample.captured != lastSent) {
             message.sample = sample;
             lastSent = sample.captured;
         }
         lastBeat = monoUs();
         message.kind = Kind::ping;
-        session.exchange.request(message);
         if (!link.send(message) || !link.receive(response)) {
             if (link.timedOut) return "HEARTBEAT_TIMEOUT";
             return disconnect();
@@ -232,6 +263,11 @@ DWORD WINAPI worker(void* context) {
             wchar_t probe[2]{};
             session.probe = GetEnvironmentVariableW(L"DOCKPILOT_PROBE", probe, 2) == 1 && probe[0] == '1';
             std::lock_guard lock(owner);
+            std::jthread ui([&](std::stop_token stop) {
+                while (!session.showDisplay && !stop.stop_requested())
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                if (!stop.stop_requested()) session.display.run(stop);
+            });
             unsigned failures = 0;
             while (WaitForSingleObject(session.stop.value, 0) == WAIT_TIMEOUT) {
                 auto start = GetTickCount64();
@@ -291,6 +327,7 @@ SCSAPI_RESULT scs_telemetry_init(scs_u32_t version, const scs_telemetry_init_par
     if (std::string_view(params->common.game_id) != SCS_GAME_ID_EUT2) return SCS_RESULT_unsupported;
 
     auto session = std::make_shared<Session>();
+    session->showDisplay = parkingMode;
     if (binding) session->exchange.binding(*binding);
     auto context = std::make_unique<std::shared_ptr<Session>>(session);
     session->gameSdk = params->common.game_version;
@@ -335,10 +372,11 @@ SCSAPI_RESULT scs_input_init(scs_u32_t version, const scs_input_init_params_t* b
     if (!params || !params->common.game_id || !params->common.log || !params->register_device)
         return SCS_RESULT_invalid_parameter;
     if (std::string_view(params->common.game_id) != SCS_GAME_ID_EUT2) return SCS_RESULT_unsupported;
-    wchar_t enable[2]{};
-    if (GetEnvironmentVariableW(L"DOCKPILOT_TEST_DRIVE", enable, 2) == 1 && enable[0] == '1') {
+    const bool exercise = enabled(L"DOCKPILOT_TEST_DRIVE");
+    const bool parking = enabled(L"DOCKPILOT_PARKING");
+    if (exercise || parking) {
         keyboard = {};
-        binding = keyboard.configure();
+        binding = !(exercise && parking) && keyboard.configure(parking);
         if (active) active->exchange.binding(*binding);
         if (!*binding) {
             params->common.log(SCS_LOG_TYPE_error, "DockPilot INVALID_BINDINGS");
@@ -350,12 +388,19 @@ SCSAPI_RESULT scs_input_init(scs_u32_t version, const scs_input_init_params_t* b
             {"brake", "Brake", SCS_VALUE_TYPE_float},
             {"up", "Shift Up", SCS_VALUE_TYPE_bool},
             {"down", "Shift Down", SCS_VALUE_TYPE_bool},
-            {"park", "Parking Brake", SCS_VALUE_TYPE_bool}
+            {"park", "Parking Brake", SCS_VALUE_TYPE_bool},
+            {"view1", "Camera 1", SCS_VALUE_TYPE_bool},
+            {"view2", "Camera 2", SCS_VALUE_TYPE_bool}
         };
         const scs_input_device_t device{"dockpilot", "DockPilot", SCS_INPUT_DEVICE_TYPE_generic,
-            std::size(inputs), inputs, nullptr, activation, inputEvent};
+            parking ? 8u : 6u, inputs, nullptr, activation, inputEvent};
+        parkingMode = parking;
         auto result = params->register_device(&device);
-        if (result != SCS_RESULT_ok) return result;
+        if (result != SCS_RESULT_ok) {
+            parkingMode = false;
+            return result;
+        }
+        if (active && parking) active->showDisplay = true;
     }
     initialized = true;
     return SCS_RESULT_ok;
@@ -364,5 +409,6 @@ SCSAPI_RESULT scs_input_init(scs_u32_t version, const scs_input_init_params_t* b
 SCSAPI_VOID scs_input_shutdown() {
     resetInput({.inactive = true});
     binding.reset();
+    parkingMode = false;
     initialized = false;
 }

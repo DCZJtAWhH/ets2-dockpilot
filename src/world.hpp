@@ -186,6 +186,7 @@ class WorldModel {
     }
 
 public:
+    unsigned calibratedView() const { return view; }
     WorldModel() = default;
     WorldModel(std::istream& input, Origin origin) {
         auto require = [&](bool valid) {

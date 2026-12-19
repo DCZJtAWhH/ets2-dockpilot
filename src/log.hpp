@@ -50,7 +50,13 @@ struct ControlData {
         const auto& t = sample;
         auto result = std::format(R"(,"authorization_id":{},"command_id":{},"captured_us":{})",
             value(authorization, authorization), value(command, command), value(t.captured, t.captured));
+        if (request.status.phase != Phase::idle)
+            result += std::format(R"(,"phase_id":{},"resume_seconds":{},"view":{},"requested_view":{})",
+                unsigned(request.status.phase), value(request.status.seconds, request.status.seconds),
+                value(request.status.view, request.status.view),
+                value(request.status.requestedView, request.status.requestedView));
         if (!detailed || !t.captured) return result;
+        result += std::format(R"(,"connected":{})", value(t.has(coupling), !!t.connected));
         result += std::format(
             R"(,"speed_mps":{},"gear":{})"
             R"(,"steering":{},"brake":{},"throttle":{},"parking_brake":{})"
@@ -75,6 +81,11 @@ struct Row {
 
     ObservationData observation{};
     bool control{};
+    bool accepted{}, parked{};
+    bool warning() const {
+        return !reason.empty() && reason != "COMPLETED" && reason != "ALIGNED" &&
+               reason != "RESUMING" && reason != "SUPERSEDED" && reason != "REVOKED";
+    }
     std::string encode(std::string_view run) const {
         auto optionalText = [](const std::string& text) {
             return text.empty() ? "null" : std::format("\"{}\"", text);
@@ -90,7 +101,7 @@ struct Row {
             run, process, instance, seq, optionalText(modVersion), protocol ? std::to_string(protocol) : "null",
             gameSdk ? std::to_string(gameSdk) : "null", optionalText(gameBuild),
             utc, mono, simulation ? std::to_string(*simulation) : "null", attempt ? std::to_string(attempt) : "null",
-            recording ? std::to_string(recording) : "null", reason.empty() ? "info" : "warning",
+            recording ? std::to_string(recording) : "null", warning() ? "warning" : "info",
             event, event == "maneuver" ? "M5" : control ? "M3" : m2 ? "M2" : "M1",
             reason, dropped, peak, failures, connection.fields(), fields);
     }
@@ -123,7 +134,7 @@ struct Source {
 class Log {
     struct Event {
         const char* name;
-        const char* reason;
+        std::string reason;
         Id seq, attempt;
         Connection connection;
         ObservationData observation;

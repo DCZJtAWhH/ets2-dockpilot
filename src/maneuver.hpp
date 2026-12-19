@@ -72,10 +72,16 @@ class Maneuver {
         return {cmd, reason};
     }
 
-    Decision wait(const Tick& tick) {
-        if (!blocked) blocked = tick.t.captured;
+    // A short-lived obstacle must cancel the countdown even if the next
+    // telemetry sample already has a clear view.
+    void obstructed(Id at) {
+        if (!blocked) blocked = at;
         resumeAt = 0;
         prepared = false;
+        obstruction.clear();
+    }
+    Decision wait(const Tick& tick) {
+        obstructed(tick.t.captured);
         obstruction = tick.scene.obstacles;
         return brake(tick, "BLOCKED");
     }
@@ -209,13 +215,36 @@ class Maneuver {
 
 public:
     explicit Maneuver(Response limits, Search precomputed = {}) : search(std::move(precomputed)), response(limits) {}
-    Decision next(Id instance, Id authorization, Id seq, const Telemetry& t, const Scene& scene, double age) {
+    // ParkingSession may ask for one longitudinal correction after waiting
+    // for a game prompt. Profile and follow it through the usual sweep checks.
+    bool refine(const Scene& scene, const Telemetry& t) {
+        const auto error = poseError(scene.rig.trailer, scene.target);
+        const double length = std::abs(error.x);
+        if (scene.reason != "clear" || !atTarget(scene.rig, scene.target) || length < .08 ||
+            std::abs(error.y) > .10 || std::abs(error.angle) > .03 ||
+            std::abs(t.speedMps) > .02 || std::abs(t.steer) > .02) return false;
+        auto end = advanceRig(scene.vehicle, scene.rig, -error.x, 0);
+        if (!atTarget(end, scene.target)) return false;
+        startSegment();
+        ++plan;
+        elapsed = segment = 0;
+        prepared = true;
+        route = {};
+        route.stats.length = length;
+        route.stats.minimum = INFINITY;
+        route.segments.push_back({error.x > 0 ? -1 : 1, {{scene.rig}, {end, length}}});
+        return true;
+    }
+
+    Decision next(Id instance, Id authorization, Id seq, const Telemetry& t, const Scene& scene, double age,
+                  Id lastObstruction = 0) {
         if (!authorization) return {};
         if (current != authorization) {
             *this = Maneuver(response, std::move(search));
             current = authorization;
             target = scene.targetId;
         }
+        if (lastObstruction) obstructed(lastObstruction);
         const auto now = t.captured;
         auto remaining = now < authorization || now - authorization >= timeLimit ? 0 : timeLimit - (now - authorization);
         Command hold{instance, authorization, seq, now, now + 160000, 0, 0, 0, 1};

@@ -103,7 +103,9 @@ inline Row decode(std::string_view line, std::string_view run) {
         "NO_RESPONSE", "OVERSPEED", "TEST_STOP", "UNCONFIRMED", "WRONG_DIRECTION", "SUPERSEDED", "REVOKED",
         "INPUT_TIMEOUT", "INACTIVE", "STEERING", "THROTTLE", "SHIFT", "PARK", "INVALID_BINDINGS",
         "NO_SAFE_PLAN", "PLAN_TIMEOUT", "FOLD_LIMIT", "BLOCKED", "NO_PROGRESS", "TARGET_CHANGED", "DEVIATION",
-        "RESUMING", "SATURATION", "ALIGNED", "PULL_REQUIRED", "OVERSHOOT"};
+        "RESUMING", "SATURATION", "ALIGNED", "PULL_REQUIRED", "OVERSHOOT",
+        "COMPLETED", "ALREADY_ACCEPTED", "DISPLAY_UNAVAILABLE", "UNSUPPORTED", "VIEW_LOST",
+        "REFINING", "NOT_RECOGNIZED", "CONTACT_RISK", "OLD_PROMPT"};
     auto json = JsonObject::Parse(winrt::to_hstring(line));
     auto text = [&](const wchar_t* key) { return winrt::to_string(json.GetNamedString(key)); };
     auto data = json.GetNamedObject(L"data");
@@ -160,14 +162,18 @@ inline Row decode(std::string_view line, std::string_view run) {
             {L"saturated", L"stop", L"parking_brake", L"connected"});
     } else if (row.control) {
         row.observation.fields = typedFields(data,
-            {L"authorization_id", L"command_id", L"captured_us", L"speed_mps", L"gear", L"steering",
+            {L"phase_id", L"resume_seconds", L"view", L"requested_view",
+             L"authorization_id", L"command_id", L"captured_us", L"speed_mps", L"gear", L"steering",
              L"brake", L"throttle", L"target_steering", L"target_throttle", L"target_brake",
              L"direction", L"issued_us", L"expires_us"},
-            {L"parking_brake", L"up", L"down", L"park", L"stop"});
+            {L"parking_brake", L"connected", L"up", L"down", L"park", L"stop"});
+        row.parked = row.event == "safety.parked" && data.GetNamedBoolean(L"connected", false) &&
+            data.GetNamedBoolean(L"parking_brake", false) && std::abs(data.GetNamedNumber(L"speed_mps", 1.)) <= .02;
     } else if (row.event == "observation") {
         if (json.GetNamedValue(L"recording_id").ValueType() != winrt::Windows::Data::Json::JsonValueType::Null)
             row.observation.recording = number(json, L"recording_id");
         row.observation.fields = observationFields(data);
+        row.accepted = data.GetNamedBoolean(L"accepted", false);
     }
     if (number(json, L"schema_version") != 1 || text(L"run_id") != run ||
         (row.process != "plugin" && row.process != "core") || !digits(row.instance) ||
