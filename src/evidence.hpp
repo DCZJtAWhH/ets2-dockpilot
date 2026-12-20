@@ -61,6 +61,7 @@ inline std::string evidence(Id id, const Observation& obs, const Frame& f, const
         R"(,"visual_reason":"{}","prompt":"{}","accepted":{})",
         value(f.captured, f.captured), value(f.captured, obs.frameAge), value(f.captured, f.image.cols), value(f.captured, f.image.rows),
         value(obs.view, obs.view), value(obs.inspected, obs.candidates), value(obs.candidates, obs.score), obs.reason, obs.prompt, obs.accepted);
+    if (obs.arcs) fields += parking_arcs::pixels(*obs.arcs, f.image.cols / 1920.0);
     if (obs.marker) fields += std::format(R"(,"marker_x_px":{},"marker_y_px":{},"marker_rad":{})",
         obs.marker->x, obs.marker->y, obs.marker->angle);
     fields += std::format(

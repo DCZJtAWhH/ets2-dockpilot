@@ -8,7 +8,7 @@
 
 [初标文件](../calibration/surveys/lyon-tradeaux.json)保存本机参考录制编号、观测编号和裁剪坐标。工具从原始 DPR 在内存中读取模板。保留该录制才能复现。模板依次使用观测编号、左上角 x 和 y、宽和高，均按 1920 × 1080 计算。DPR6 使用存储画面，无损 4K 帧先缩小。更换语言、界面缩放或游戏构建需要重新采样。
 
-按 README 构建后在仓库根目录执行，构建目录按本机实际路径替换。两条命令都输出 JSON Lines，最后一条检查这两份指定样本。回放其他同配置录制时只需替换第一条命令的录制编号并另存结果。
+按 README 构建后在仓库根目录执行，构建目录按本机实际路径替换。三次回放分别输出 JSON Lines，最后一条检查参考录制、短负样本和 #15 遮挡样本。仅有前两份时可省略第三次回放和脚本的第三个参数。原始录制和导出画面仅留在采样机。
 
 ```powershell
 $bin = '.\build\vs\Release\dockpilot-replay.exe'
@@ -17,12 +17,28 @@ $survey = '.\calibration\surveys\lyon-tradeaux.json'
 if ($LASTEXITCODE) { throw 'Survey failed' }
 & $bin survey 625160167945 $survey | Set-Content -Encoding UTF8 .\build\vs\short.jsonl
 if ($LASTEXITCODE) { throw 'Survey failed' }
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\lyon-survey.ps1 .\build\vs\survey.jsonl .\build\vs\short.jsonl
+& $bin survey 12258056496 $survey | Set-Content -Encoding UTF8 .\build\vs\occluded.jsonl
+if ($LASTEXITCODE) { throw 'Survey failed' }
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\lyon-survey.ps1 .\build\vs\survey.jsonl .\build\vs\short.jsonl .\build\vs\occluded.jsonl
 ```
 
 `survey` 只在有画面的行附加同名对象。配置不符时该对象为空值。此命令跳过已安装的在线模板与地图。原录制结果见 `original_*`，在线判据仍用 [普通回放](observation.md)复核。离线识别不会设置顶层 `accepted` 或 `target_id`。
 
-## 实机时间线
+## 遮挡样本复核（#15）
+
+录制 `12258056496` 含 1,116 张 DPR9 画面。下表的质心按 1920 × 1080 存储画面取整，回归允许各轴偏差 4 像素。
+
+| 观测 | 可见绿色弧角 (x, y) | 提示 |
+| --- | --- | --- |
+| #3638 | (685, 747) | 关闭发动机 |
+| #4079 | (1169, 769)、(1209, 561) | 正在熄火 |
+| #4099 | (1169, 769)、(1209, 561) | 卸货 |
+
+**停车框**　三张画面均为 `partial`，无中心或朝向。#3638 的驾驶室模板相关系数约为 0.79，低于 0.95。外部视角的两个弧角都在原白色搜索区下方。两个视角现在都检查地面近景的绿色弧角，保留原模板对侧视白角及外部完整框的区分。
+
+**停靠认可**　#4099 至 #4118 共匹配 7 张卸货提示。离线时序在 #4103 复核第二张后仅输出一次 `acceptance_onset_us=12488671350`（#4099）。在线未加载视角模板，无法据此推断在线认可或自动入库成功。
+
+## 参考录制时间线
 
 长录制包含 7,373 条观测、1,426 张画面。下表相对第一张画面的采集时刻，时间来自 `frame_us`。采样间隔有波动，首张可见画面只能给出事件出现时间的上界。
 
@@ -39,7 +55,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\lyon-survey.ps1 .\
 
 ### 识别范围
 
-- 在靠卷帘门的外部视角，按白色连通区域的形状和倾斜方向组成三排弧角。后端、中间、牵引车端各两个。用两端四点拉正后，中间一排约在全长的 74%。近端弧角缩短、缺角或多解时不输出唯一中心。仅 `outlines=1` 时提供六个亮区质心 `arcs_px`、外侧两排对角线交点 `center_px` 和画面朝向 `front_rad`，向右为零，逆时针为正。侧视镜头只记录 `side` 和可见弧角质心。
+- 在靠卷帘门的外部视角，按白色连通区域的形状和倾斜方向组成三排弧角。后端、中间、牵引车端各两个。用两端四点拉正后，中间一排约在全长的 74%。仅 `arc_status=complete` 时提供六个亮区质心 `arcs_px`、外侧两排对角线交点 `center_px` 和画面朝向 `front_rad`，向右为零，逆时针为正。#3714 的中心为 (1016.57, 107.69)，朝向为 −1.06528 rad。
+- `visible_arcs` 记录近景弧角和远景成对的白角。只有一个白角被遮挡时，若同排另一角与其余两排的边线、倾斜方向和间距相符，也记录该角。近景检查亮区尺寸、密度、倾斜方向和质心相对对角线的偏移。`side` 表示近景颜色，两个同色弧角沿同一边排列时仍可记录该色。近景位置或颜色冲突、近景绿角与远景完整白框并存、多解和搜索超限时，`side` 为 `ambiguous`，打断离线认可。搜索区外和遮挡严重的弧角仍可能漏检。字段及原始窗口换算见[在线观测](observation.md#里昂弧角诊断)。
 - 按固定位置的彩色归一化相关系数匹配文字区域。跳过泊车优先于关闭发动机、正在熄火及卸货。只出现 Enter 键、普通摘挂或变绿均不构成认可。未匹配的内容统一记作 `unknown`。普通摘挂缺少实机负样本。
 - 对该任务的熄火流程，要求挂车保持连接、车速绝对值低于 0.05 m/s、姿态稳定，在关闭发动机或正在熄火时看到绿色弧角，经过正在熄火提示后连续两帧匹配卸货。只在第二帧输出 `acceptance_onset_us`。任务、纪元、暂停、连接、位姿或时序异常会打断确认。帧龄及遥测年龄上限 200 ms。仅离线允许相邻存储画面间隔至 350 ms，最近绿色弧角最多保留 1.5 s，以覆盖约 5 Hz 的录制和切换视角。在线的 200 ms 连续性与同视角约束保持不变。
 

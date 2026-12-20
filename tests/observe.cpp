@@ -1,4 +1,5 @@
 #include "check.hpp"
+#include "arc_fixture.hpp"
 #include "recording.hpp"
 #include <sstream>
 #include <cmath>
@@ -127,6 +128,34 @@ void recognition() {
     CHECK(!next(profile.acceptance).accepted);
 }
 
+void calibratedArcs() {
+    auto p = calibration();
+    p.resolution = {3840, 2160};
+    Observer observer({}, p);
+    observer.push(sample(10000));
+    Frame f{20000, cv::Mat(p.resolution, CV_8UC3, cv::Scalar::all(80))};
+    paintGreenCorner(f.image);
+    auto see = [&](const Patch& view) {
+        f.captured += 10000;
+        view.image.copyTo(f.image(cv::Rect(view.at, view.image.size())));
+        auto o = observer.observe(f, f.captured);
+        CHECK(!o.accepted && !o.marker);
+        return evidence(1, o, f, {});
+    };
+    auto visible = see(p.views[0]);
+    CHECK(visible.find(R"("arc_status":"partial")") != visible.npos);
+    CHECK(visible.find(R"("color":"green")") != visible.npos);
+    checkWindowCorner(visible);
+    auto switched = see(p.views[1]);
+    CHECK(switched.find("view_changed") != switched.npos && switched.find("visible_arcs") == switched.npos);
+    CHECK(see(p.views[1]).find("visible_arcs") != visible.npos);
+    auto unknown = see({{0, 0}, cv::Mat::zeros(8, 8, CV_8UC3)});
+    CHECK(unknown.find("unknown_view") != unknown.npos && unknown.find("visible_arcs") == unknown.npos);
+    auto restored = see(p.views[0]);
+    CHECK(restored.find("view_changed") != restored.npos && restored.find("visible_arcs") == restored.npos);
+    CHECK(see(p.views[0]).find("visible_arcs") != visible.npos);
+}
+
 void replayImages() {
     auto root = fs::absolute("image-test-" + std::to_string(monoUs()));
     CHECK(SetEnvironmentVariableW(L"LOCALAPPDATA", root.c_str()));
@@ -189,6 +218,7 @@ void replayImages() {
 }
 
 int main() try {
+    calibratedArcs();
     replayImages();
     recognition();
     markers();

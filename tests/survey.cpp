@@ -3,6 +3,41 @@
 
 using namespace dp;
 
+void externalCorner() {
+    cv::Mat image(1080, 1920, CV_8UC3, cv::Scalar::all(80));
+    cv::ellipse(image, {1100, 710}, {80, 34}, 0, 0, 90, cv::Scalar(120, 225, 135), 11);
+    auto d = survey::detect(image, false);
+    CHECK(d.side == "green" && !d.count);
+    CHECK(d.corners.size() == 1);
+    auto p = d.corners.front().center;
+    CHECK(p.x > 1130 && p.x < 1160 && p.y > 725 && p.y < 742);
+    CHECK(survey::pixels(d).find("center_px") == std::string::npos);
+    cv::ellipse(image, {1150, 540}, {54, 18}, 0, 0, 90, cv::Scalar(115, 220, 125), 6);
+    auto pair = survey::detect(image, false);
+    auto fields = survey::pixels(pair);
+    CHECK(pair.side == "green" && !pair.count);
+    CHECK(fields.find(R"("arc_candidates":2)") != fields.npos);
+    CHECK(fields.find(R"("near_score_min":0.68)") != fields.npos);
+    CHECK(fields.find(R"("far_score_min":0.42)") != fields.npos);
+    CHECK(fields.find(R"("arc_score_max":0.96)") != fields.npos);
+    CHECK(fields.find(R"("arc_status":"partial")") != fields.npos);
+    CHECK(fields.find("front_rad") == fields.npos);
+    cv::ellipse(image, {640, 710}, {80, 34}, 0, 0, 90, cv::Scalar(120, 225, 135), 11);
+    auto competing = survey::detect(image, false);
+    CHECK(competing.verdict().status == "ambiguous" && competing.side == "ambiguous");
+    CHECK(survey::pixels(competing).find("center_px") == fields.npos);
+}
+
+void greenClutter() {
+    cv::Mat image(1080, 1920, CV_8UC3, cv::Scalar::all(80));
+    const cv::Scalar green(110, 225, 130);
+    cv::rectangle(image, {640, 570, 80, 40}, green, cv::FILLED);
+    cv::line(image, {900, 650}, {980, 610}, green, 13);
+    cv::ellipse(image, {1100, 710}, {80, 34}, 0, 0, 90, cv::Scalar(168, 181, 168), 11);
+    auto d = survey::detect(image, false);
+    CHECK(d.verdict().status == "none" && d.side == "none");
+}
+
 void markers() {
     cv::Mat image(1080, 1920, CV_8UC3, cv::Scalar::all(80));
     auto row = [&](int x, int y, int span, int width, int bend) {
@@ -20,18 +55,49 @@ void markers() {
     paint(800);
     auto one = survey::detect(image, false);
     CHECK(one.count == 1);
+    CHECK(one.verdict().status == "complete" && one.corners.size() == 6);
     auto marker = one.outline.marker();
     CHECK(std::abs(marker.x - 800) < 1 && std::abs(marker.y - 109) < 1);
     CHECK(std::abs(marker.angle + std::numbers::pi / 2) < 0.01);
+    auto mixed = image.clone();
+    cv::ellipse(mixed, {1100, 710}, {80, 34}, 0, 0, 90, cv::Scalar(120, 225, 135), 11);
+    auto conflict = survey::detect(mixed, false);
+    CHECK(conflict.verdict().reason == "conflicting_arcs");
+    CHECK(survey::pixels(conflict).find("front_rad") == std::string::npos);
+    auto occluded = image.clone();
+    occluded(cv::Rect(705, 170, 190, 30)).setTo(cv::Scalar::all(80));
+    auto rows = survey::detect(occluded, false);
+    CHECK(rows.verdict().status == "partial" && rows.corners.size() == 4);
+    CHECK(rows.corners.front().color == "white" && !rows.count);
+    for (auto missing : {cv::Point(845, 60), cv::Point(860, 140), cv::Point(868, 183)}) {
+        auto covered = image.clone();
+        covered(cv::Rect(missing.x - 20, missing.y - 10, 40, 20)).setTo(cv::Scalar::all(80));
+        auto five = survey::detect(covered, false);
+        CHECK(five.verdict().status == "partial" && five.corners.size() == 5);
+        CHECK(survey::pixels(five).find("center_px") == std::string::npos);
+    }
     paint(1150);
     auto two = survey::detect(image, false);
-    CHECK(two.count == 2 && survey::pixels(two).empty());
+    CHECK(two.verdict().status == "ambiguous" && two.count == 2);
+    CHECK(survey::pixels(two).find("center_px") == std::string::npos);
     image(cv::Rect(860, 170, 450, 30)).setTo(cv::Scalar::all(80));
     CHECK(!survey::detect(image, false).count);
     cv::ellipse(image, {645, 660}, {100, 65}, 0, 0, 90, cv::Scalar(90, 225, 90), 15);
     auto partial = survey::detect(image, true);
     CHECK(partial.side == "green" && !partial.count);
+    CHECK(survey::pixels(partial).find(R"("white_components":null)") != std::string::npos);
     CHECK(!survey::detect({}, true).count);
+}
+
+void crowdedScene() {
+    cv::Mat image(1080, 1920, CV_8UC3, cv::Scalar::all(80));
+    for (int y = 20; y <= 440; y += 40) {
+        for (int x = 320; x <= 1320; x += 100)
+            cv::line(image, {x, y}, {x + 16, y + 4}, cv::Scalar::all(230), 2);
+    }
+    auto d = survey::detect(image, false);
+    CHECK(d.verdict().status == "ambiguous" && d.verdict().reason == "candidate_limit");
+    CHECK(survey::pixels(d).find(R"("white_components":121)") != std::string::npos);
 }
 
 void prompts() {
@@ -87,6 +153,9 @@ void recognition() {
 }
 
 int main() try {
+    externalCorner();
+    greenClutter();
+    crowdedScene();
     markers();
     prompts();
     recognition();

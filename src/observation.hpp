@@ -1,6 +1,6 @@
 #pragma once
 #include "telemetry.hpp"
-#include <opencv2/imgproc.hpp>
+#include "parking_arcs.hpp"
 #include <deque>
 #include <optional>
 #include <string_view>
@@ -10,7 +10,6 @@
 namespace dp {
 struct Origin { double x, z; };
 struct Pose { double x, y, angle; };
-struct Marker { double x, y, angle; };
 struct Rig { Pose truck, trailer; double articulation; };
 inline double wrap(double radians) {
     constexpr double pi = std::numbers::pi;
@@ -35,6 +34,7 @@ struct Observation {
     std::array<cv::Point2f, 4> outline{}; // Front pair first. Not part of the recording layout.
     std::string_view prompt = "none";
     bool inspected{}, accepted{};
+    std::optional<parking_arcs::Detection> arcs{}; // Read-only, never used to arm acceptance or select a bay.
     cv::Mat mask{}; // Used by occupancy only for this observation.
 };
 struct Frame {
@@ -107,7 +107,7 @@ class Observer {
     std::deque<Telemetry> history;
     Profile profile;
     Id lastFrame{}, changed{};
-    unsigned view{};
+    std::optional<unsigned> previousView;
     cv::Mat previous;
 
     std::optional<Marker> armed;
@@ -139,19 +139,22 @@ class Observer {
         if (result.age > maxAgeUs) return "old_sample";
         if (result.sample.paused) return "paused";
         if (f.image.empty()) return "no_frame";
-        auto oldView = view;
-        result.view = view = identify(f.image);
-        if (!view) return "unknown_view";
+        auto oldView = previousView;
+        result.view = identify(f.image);
+        previousView = result.view;
+        if (!result.view) return "unknown_view";
         if (previous.size() != f.image.size() || cv::norm(previous, f.image, cv::NORM_INF) != 0) {
             changed = f.captured;
             previous = f.image.clone();
         }
-        if (oldView && oldView != view) return "view_changed";
+        if (oldView && *oldView != result.view) return "view_changed";
         if (f.captured - changed >= 500000) return "frozen";
         result.inspected = true;
         if (matches(f.image, profile.skip)) result.prompt = "skip";
         else if (matches(f.image, profile.detach)) result.prompt = "detach";
         else if (matches(f.image, profile.acceptance)) result.prompt = "acceptance";
+        auto image = parking_arcs::normalized(f.image);
+        if (!image.empty()) result.arcs = parking_arcs::detect(image, result.view == 2);
         return locate(f.image, result);
     }
 public:
@@ -165,7 +168,7 @@ public:
                 history.clear();
                 armed.reset();
                 previous.release();
-                view = 0;
+                previousView.reset();
             }
         }
         history.push_back(t);
