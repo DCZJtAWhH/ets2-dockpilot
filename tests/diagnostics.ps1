@@ -5,6 +5,19 @@ $env:LOCALAPPDATA = Join-Path $Bin ("diag-" + [guid]::NewGuid())
 $folder = Join-Path $env:LOCALAPPDATA 'DockPilot\logs\123'
 New-Item -ItemType Directory -Path $folder | Out-Null
 
+# Feed the actual slow-disk writer output through the sanitized per-attempt export.
+$backlog = Join-Path $folder 'plugin-456-0.jsonl'
+& .\log_test.exe backlog | Set-Content -LiteralPath $backlog -Encoding Ascii
+if ($LASTEXITCODE) { throw 'Slow disk exercise failed' }
+$saved = & .\dockpilot-diag.exe export 123 42 | ConvertFrom-Json
+if ($LASTEXITCODE -or $saved[-1].gaps -lt 1 -or $saved[-1].result -ne 'incomplete' -or
+    $saved[-1].first_anomaly -ne 'RECORDING_BACKLOG' -or $saved[-1].final_reason -ne 'CORE_LOST' -or
+    @($saved | Where-Object event -eq 'attempt.finished').Count -ne 1 -or
+    @($saved | Where-Object { $_.data.target_brake -eq 1 -and !$_.data.park }).Count -ne 1 -or
+    @($saved | Where-Object { $_.data.down }).Count -ne 1 -or !($saved.data.park -contains $true)) {
+    throw 'Lost fault, control transition or terminal evidence under pressure'
+}
+
 function New-Event([string]$Source, [int]$Sequence, [int]$Time, [string]$Event, [int]$Attempt) {
     @{
         schema_version=1; run_id='123'; process=$Source; instance_id='456'; seq=$Sequence

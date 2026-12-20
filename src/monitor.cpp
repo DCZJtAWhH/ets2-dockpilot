@@ -221,6 +221,14 @@ Monitor::Monitor(Log& log, DWORD game) : parking(log), worker([this, &log, game]
                 if (site && site->world)
                     data.fields += std::format(R"(,"depot_id":{},"rig_id":{})", site->depot, site->rig);
                 if (frame.captured) data.fields += std::format(R"(,"vision_us":{})", vision);
+                if (attempt) {
+                    using Change = ObservationData::Change;
+                    const bool same = lastAttempt == attempt;
+                    if (obs.accepted && obs.sample.has(parkingBrake) && obs.sample.parked) data.change = Change::parked;
+                    else if (obs.accepted) data.change = Change::acceptance;
+                    else if (same && previous.accepted) data.change = Change::lost;
+                    else if (scene.targetId && (!same || scene.targetId != lastTarget)) data.change = Change::target;
+                }
             }
             if (changed) {
                 lastAttempt = attempt;

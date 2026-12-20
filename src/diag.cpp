@@ -92,11 +92,20 @@ int timeline(std::string_view run, Id attempt) {
                 if (!firstAcceptance || row.captured < firstAcceptance) firstAcceptance = row.captured;
             }
             recognizedParked = row.accepted && row.parked ? row.captured : 0;
-            // A view switch can leave the bay unknown during startup only.
+            // A view switch may hide the bay, but cannot change a known job or profile.
             const auto& next = row.target;
-            if (!next.bay && !granted) return;
-            if (!next.job || !next.world || !next.bay || (target.job && target.job != next.job) ||
-                (target.bay && target != next)) conflict = true;
+            const bool switching = !next.bay && !granted;
+            if (!switching && target.bay && target != next) conflict = true;
+            auto match = [&](Id& known, Id observed) {
+                if (!known) known = observed;
+                else if (known != observed && (observed || !switching)) conflict = true;
+            };
+            match(target.job, next.job);
+            match(target.world, next.world);
+            match(target.depot, next.depot);
+            match(target.rig, next.rig);
+            if (switching) return;
+            if (!next.job || !next.world || !next.bay) conflict = true;
             target = next;
         }
     };
