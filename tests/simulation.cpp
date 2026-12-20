@@ -105,9 +105,9 @@ struct Attempt {
 
 #include "placements.hpp"
 
-void refinementFeedback() {
+void refinementFeedback(bool overshoot) {
     Attempt a;
-    a.place({.5, 0, 0}, 0);
+    a.place({.48, 0, 0}, 0);
     auto next = [&] {
         a.t.captured += 20000;
         return a.drive.next(42, a.guard.authorization(), ++a.seq, a.t, a.scene, a.age, {}, 0, a.t.captured);
@@ -116,13 +116,20 @@ void refinementFeedback() {
     a.t.engineGear = -1;
     auto move = next();
     CHECK(move.tracking && move.command.direction == -1);
-    a.place({.1, 0, 0}, 0);
+    a.place({overshoot ? -.2 : .1, 0, 0}, 0);
+    if (overshoot) {
+        auto hold = next();
+        CHECK(std::string_view(hold.reason) == "OVERSHOOT" && hold.retries == 1);
+        CHECK(!hold.command.direction && hold.command.brake && !hold.command.stop);
+    }
     auto aligned = next();
-    CHECK(std::string_view(aligned.reason) == "ALIGNED" && aligned.tracking && aligned.tracking->progress > .3);
+    CHECK(std::string_view(aligned.reason) == "ALIGNED");
+    if (!overshoot) CHECK(aligned.tracking && aligned.tracking->progress > .3);
     CHECK(a.drive.refine(a.scene, a.t, a.t.captured, aligned));
     CHECK(aligned.plan == plan.plan + 1 && aligned.planStart.observation == a.t.captured);
     CHECK(!aligned.tracking && !aligned.saturationUs);
     auto correction = next();
+    CHECK(correction.command.direction == (overshoot ? 1 : -1) && correction.retries == aligned.retries);
     CHECK(correction.plan == aligned.plan && correction.tracking && correction.tracking->progress == 0);
 }
 
@@ -134,7 +141,8 @@ int main(int argc, char** argv) try {
         Files sink(source);
         std::atomic<bool> observed{};
         Log log([&](std::string_view line) {
-            if (line.find(R"("event":"observation")") != line.npos) observed = true;
+            if (line.find(R"("event":"plan")") != line.npos ||
+                line.find(R"("event":"recovery")") != line.npos) observed = true;
             return sink(line);
         }, source);
         ParkingSession session(log);
@@ -155,8 +163,8 @@ int main(int argc, char** argv) try {
         auto observe = [&](Id id) {
             auto now = obs.sample.captured = monoUs();
             obs.rig = a.scene.rig;
-            session.observe(request.attempt, id, obs, now, a.scene, response, 1,
-                            {evidence(id, obs, Frame{now}, a.scene), 0}, {}, "INVALID_PROFILE");
+            ObservationData data{evidence(id, obs, Frame{now}, a.scene), 0};
+            session.observe(request.attempt, id, obs, now, a.scene, response, 1, data, {}, "INVALID_PROFILE");
         };
         CHECK(poll().status.phase == Phase::checking);
         observe(1);
@@ -223,7 +231,8 @@ int main(int argc, char** argv) try {
             t.captured = monoUs();
             scene.reason = blocked ? "blocked" : "clear";
             scene.available = blocked ? .2 : 2;
-            session.observe(request.attempt, id, obs, t.captured, scene, response, 1, {}, {}, "INVALID_PROFILE");
+            ObservationData data{};
+            session.observe(request.attempt, id, obs, t.captured, scene, response, 1, data, {}, "INVALID_PROFILE");
         };
         CHECK(input({}, true) == (Output{.brake = 1}));
         request.attempt = guard.attempt();
@@ -497,7 +506,8 @@ int main(int argc, char** argv) try {
         CHECK(moving.t.parked && std::abs(moving.scene.rig.trailer.x) < .3);
         return 0;
     }
-    refinementFeedback();
+    refinementFeedback(false);
+    refinementFeedback(true);
     Attempt a;
     a.scene.obstacles = {{{0, 2.6, 0}, 5, .5}, {{0, -2.6, 0}, 5, .5}};
     a.scene.fixedCount = a.scene.obstacles.size();

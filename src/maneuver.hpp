@@ -272,6 +272,7 @@ public:
         route.stats.length = length;
         route.stats.minimum = INFINITY;
         route.segments.push_back({error.x > 0 ? -1 : 1, {{scene.rig}, {end, length}}});
+        recovery = nullptr;
         describePlan(result);
         result.tracking.reset();
         result.saturationUs = 0;

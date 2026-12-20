@@ -252,9 +252,9 @@ Monitor::Monitor(Log& log, DWORD game, Id run) : parking(log), worker([this, &lo
                 previous = obs;
             }
             if (attempt) parking.observe(attempt, seq, obs, frame.captured, std::move(scene),
-                                         response, world.calibratedView(), changed ? ObservationData{} : std::move(data),
-                                         site ? site->folder : fs::path{}, failure);
-            if (changed) log.record("observation", "", attempt, {}, std::move(data));
+                                         response, world.calibratedView(), data,
+                                         site ? site->folder : fs::path{}, failure, changed);
+            if (changed && !data.fields.empty()) log.record("observation", "", attempt, {}, std::move(data));
         }
     } catch (...) {
         log.record("observation.failed", "OBSERVER_ERROR");

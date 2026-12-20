@@ -239,8 +239,8 @@ public:
 
     // Vision owner. Only a new image and its aligned telemetry may release a hold.
     void observe(Id id, Id seq, const Observation& obs, Id frame, Scene scene,
-                 const std::optional<Response>& response, unsigned view, ObservationData evidence,
-                 const fs::path& folder, const char* failure) {
+                 const std::optional<Response>& response, unsigned view, ObservationData& evidence,
+                 const fs::path& folder, const char* failure, bool logNow = false) {
         std::lock_guard lock(mutex);
         if (!id || id != active.id || failed()) return;
         if (active.target && active.world != scene.version) return stop("TARGET_CHANGED");
@@ -298,6 +298,11 @@ public:
         }
         if (status.phase == Phase::accepted || obs.prompt != "none") return stop("UNCONFIRMED");
         if (scene.reason == "blocked") {
+            // A clear frame can replace this wait before either the worker or the pipe sees it.
+            if (!active.waitUntil && !evidence.fields.empty()) {
+                evidence.change = ObservationData::Change::blocked;
+                log.record("observation", "BLOCKED", id, {}, std::exchange(evidence, {}));
+            }
             active.blocked(t.captured);
             if (!active.obstruction) active.obstruction = t.captured;
             active.pending.reset();
@@ -308,7 +313,7 @@ public:
         if (!active.released || active.controlled >= t.captured) return;
         active.controlled = t.captured;
         active.pending.emplace(Work{active.instance, id, seq, captured, t, std::move(scene),
-                                    *response, std::move(evidence), folder});
+                                    *response, logNow ? ObservationData{} : std::move(evidence), folder});
         changed.notify_one();
     }
 };
