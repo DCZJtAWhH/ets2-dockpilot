@@ -1,5 +1,7 @@
 # ETS2 DockPilot
 
+**首期交付目标**为里昂 Tradeaux 的真实任务全自动入库，使用沃尔沃 FH 2024 4×2 和录制中的末轴可转向三轴厢式半挂车。车组配置、模型与验收条件见 [ADR 0012](docs/adr/0012-lyon-tradeaux-steerable-trailer.md)。当前预览包尚不能驾驶这套车组。
+
 M7 提供[多货场档案与兼容清单](docs/catalog.md)、[离线开发预览包](docs/install.md)和[诊断、性能与独立任务汇总工具](docs/report.md)。预览包仅用于本地验证。默认手动驾驶，真实货场支持清单为空，Steam 实机运行和五场百次验收均待验证。
 
 M6 将[一次入库尝试](docs/parking.md)接入 SDK、识别、[车组与货场标定](docs/world.md)、[规划与控制](docs/maneuver.md)、提示与诊断。当前**没有经过实机验证的支持组合**，正式入库会拒启。仅测试宿主可用合成画面与模拟车组跑闭环。插件和后台需一起更新到协议 v8。回放工具保留旧录制已有的车组几何，缺失的[挂车轮轴属性](docs/observation.md#诊断挂车轮轴遥测)保持未知。
