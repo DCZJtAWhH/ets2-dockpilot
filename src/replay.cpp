@@ -31,8 +31,37 @@ static void precompute(const dp::fs::path& folder, const dp::Scene& scene) {
     }
 }
 
+static std::vector<dp::Id> attemptRecordings(dp::RecordingAttempt owner) {
+    std::vector<dp::Id> ids;
+    for (const auto& file : dp::fs::directory_iterator(dp::recordingsRoot())) {
+        if (file.path().extension() != ".dpr" || file.is_symlink() || !file.is_regular_file()) continue;
+        auto name = file.path().stem().string();
+        if (!dp::digits(name) || name.size() > 19 || name.front() == '0') continue;
+        std::ifstream input(dp::recordingPath(name), std::ios::binary);
+        auto header = dp::readRecord<dp::Header>(input);
+        if (!input || header.version != dp::Header::attemptVersion || header.stride != sizeof(dp::Telemetry)) continue;
+        auto key = dp::readRecord<dp::RecordingAttempt>(input);
+        if (input && key == owner) ids.push_back(std::stoull(name));
+    }
+    std::ranges::sort(ids);
+    return ids;
+}
+
 int main(int argc, char** argv) try {
     std::string_view action = argc > 1 ? argv[1] : "";
+    if (argc == 4 && (action == "replay-attempt" || action == "clear-attempt") &&
+        dp::digits(argv[2]) && dp::digits(argv[3])) {
+        dp::RecordingAttempt owner{std::stoull(argv[2]), std::stoull(argv[3])};
+        if (!owner.run || !owner.attempt) return 2;
+        auto ids = attemptRecordings(owner);
+        if (ids.empty()) throw std::invalid_argument("no attempt recordings");
+        for (auto id : ids) {
+            auto recording = std::to_string(id);
+            if (action == "replay-attempt") dp::replay(recording, std::cout);
+            else if (!DeleteFileW(dp::recordingPath(recording).c_str())) return 1;
+        }
+        return std::cout ? 0 : 1;
+    }
     if (argc == 4 && (action == "frame" || action == "precompute") && dp::digits(argv[2]) && dp::digits(argv[3])) {
         auto observation = std::stoull(argv[3]);
         if (!observation) return 2;
@@ -46,8 +75,9 @@ int main(int argc, char** argv) try {
             return std::cout ? 0 : 1;
         }
     }
-    std::cerr << "Usage: dockpilot-replay replay ATTEMPT | frame ATTEMPT OBSERVATION | "
-                 "precompute ATTEMPT OBSERVATION | clear ATTEMPT\n";
+    std::cerr << "Usage: dockpilot-replay replay RECORDING | frame RECORDING OBSERVATION | "
+                 "precompute RECORDING OBSERVATION | clear RECORDING | "
+                 "replay-attempt RUN ATTEMPT | clear-attempt RUN ATTEMPT\n";
     return 2;
 } catch (const std::exception& error) {
     if (argc > 1 && std::string_view(argv[1]) == "precompute")

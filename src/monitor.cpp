@@ -23,6 +23,7 @@ public:
     };
 private:
     Log& log;
+    Id run;
     std::mutex mutex;
     std::condition_variable_any changed;
     std::deque<Sample> pending;
@@ -53,7 +54,8 @@ private:
             try {
                 if (sample.recording != current) {
                     current = sample.recording;
-                    output.emplace(current, sample.origin, sample.world, sample.seq - 1);
+                    output.emplace(current, sample.origin, sample.world, sample.seq - 1,
+                                   RecordingAttempt{run, sample.attempt});
                 }
                 output->append(sample.batch, sample.now, sample.frame, sample.observation,
                                sample.attempt ? Command::lifetimeUs : 0);
@@ -68,7 +70,8 @@ private:
         }
     }
 public:
-    explicit Recorder(Log& journal) : log(journal), writer([this](std::stop_token stop) { drain(stop); }) {}
+    Recorder(Log& journal, Id gameRun)
+        : log(journal), run(gameRun), writer([this](std::stop_token stop) { drain(stop); }) {}
 
     void finish() {
         std::lock_guard lock(mutex);
@@ -117,7 +120,7 @@ Command Monitor::update(const Message& request) {
     return parking.update(request);
 }
 
-Monitor::Monitor(Log& log, DWORD game) : parking(log), worker([this, &log, game](std::stop_token stop) {
+Monitor::Monitor(Log& log, DWORD game, Id run) : parking(log), worker([this, &log, game, run](std::stop_token stop) {
     try {
         JsonApartment apartment;
         GameCapture capture(game);
@@ -129,9 +132,9 @@ Monitor::Monitor(Log& log, DWORD game) : parking(log), worker([this, &log, game]
         Survey survey;
         std::optional<Recorder> recorder;
         bool record = enabled(L"DOCKPILOT_RECORD");
-        if (record) recorder.emplace(log);
+        if (record) recorder.emplace(log, run);
         const bool observe = enabled(L"DOCKPILOT_OBSERVE");
-        Id suspended{};
+        Id suspended{}, recordingSince{};
         Id seq{}, lastLog{}, lastAttempt{};
         Observation previous{};
         std::string_view lastReason;
@@ -162,6 +165,10 @@ Monitor::Monitor(Log& log, DWORD game) : parking(log), worker([this, &log, game]
                 batch.swap(pending);
             }
             auto attempt = parking.attempt();
+            if (record && attempt != lastAttempt) {
+                recorder->finish();
+                recordingSince = attempt ? attempt : (batch.empty() ? started : batch.back().captured);
+            }
             if (record && attempt && attempt != suspended && lowRate(attempt, latest.captured, batch)) {
                 suspended = attempt;
                 recorder->finish();
@@ -202,8 +209,12 @@ Monitor::Monitor(Log& log, DWORD game) : parking(log), worker([this, &log, game]
             ++seq;
             Id recordingId{};
             if (recordingEnabled && latest.captured) {
+                // A queued image can predate this attempt or arrive after takeover.
+                // Keep the sequence slot but omit that image and its recognition.
+                while (!batch.empty() && batch.front().captured < recordingSince) batch.pop_front();
+                bool stale = frame.captured && (frame.captured < recordingSince || parking.attempt() != attempt);
                 recordingId = recorder->submit({attempt, seq, now, origin, selected ? selected->world : 0,
-                                                std::move(batch), frame, obs});
+                                                std::move(batch), stale ? Frame{} : frame, stale ? Observation{} : obs});
                 if (!recordingId) record = false;
             }
             bool changed = seq == 1 || attempt != lastAttempt ||

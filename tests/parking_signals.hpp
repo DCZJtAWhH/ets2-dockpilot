@@ -33,4 +33,5 @@ struct ParkingSignals {
     ImageSignal paced{game, L"paced"};
     ImageSignal brief{game, L"brief"};
     ImageSignal slowFrame{game, L"slow-frame"};
+    ImageSignal delayed{game, L"delayed"};
 };

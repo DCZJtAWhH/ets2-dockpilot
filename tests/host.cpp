@@ -653,7 +653,7 @@ int main(int argc, char** argv) try {
     wchar_t record[2]{};
     bool slowFrame = scenario == "parking_slow_frame" || scenario == "parking_slow_start";
     bool recording = scenario == "record" || scenario == "parking_record" || slowFrame ||
-        scenario == "parking_slow_disk" || scenario == "parking_record_failure" ||
+        scenario == "parking_slow_disk" || scenario == "parking_record_failure" || scenario == "parking_attempts" ||
         scenario == "parking_low_rate" || (scenario == "exercise" &&
         GetEnvironmentVariableW(L"DOCKPILOT_TEST_RECORD", record, 2) == 1 && record[0] == '1');
     CHECK(SetEnvironmentVariableW(L"DOCKPILOT_RECORD", recording ? L"1" : L"0"));
@@ -780,6 +780,26 @@ int main(int argc, char** argv) try {
                 });
                 CHECK(sample("X", out) == dp::Output{});
                 CHECK(messages.find("takeover.player EXIT") != std::string::npos);
+            } else if (scenario == "parking_attempts") {
+                exitOnIntrusion(signals, startReverse());
+                trailerX = -10;
+                for (int i = 0; i < 6; ++i) {
+                    Sleep(20);
+                    CHECK(sample("") == dp::Output{});
+                }
+                // The capture queue still contains images from manual driving.
+                signals.delayed.set();
+                auto out = sample("Z", {}, -1);
+                for (int i = 0; i < 3; ++i) {
+                    Sleep(20);
+                    out = sample("Z", out, -1);
+                }
+                signals.delayed.set(false);
+                eventually([&] {
+                    out = sample("Z", out, -1);
+                    return out.throttle > 0;
+                });
+                CHECK(sample("X", out, -1) == dp::Output{});
             } else if (scenario == "parking_record_failure") {
                 exitOnIntrusion(signals, startReverse());
             } else if (scenario == "parking_slow_disk") {

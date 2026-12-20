@@ -29,6 +29,7 @@ public:
         // A fresh image taken before the next physics step.
         bool flash = !flashed && signals.brief.visible();
         if (signals.paced.visible()) f.captured -= 30000;
+        if (signals.delayed.visible()) f.captured -= 120000;
         if (flash) {
             f.captured = last + 1;
             flashed = true;
