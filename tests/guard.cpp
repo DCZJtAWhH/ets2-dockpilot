@@ -163,6 +163,59 @@ int main() try {
     auto recognized = authorized;
     recognized.t.speedMps = .1;
     CHECK(recognized.tick().throttle == .2f);
+
+    // A faster callback can be the only one between two vision updates.
+    auto surge = recognized;
+    surge.now -= 10000;
+    surge.t.speedMps = .2;
+    auto trimmed = surge.tick();
+    CHECK(trimmed.throttle > 0 && trimmed.throttle < driveCommand.throttle);
+    CHECK(trimmed == (Output{driveCommand.steer, trimmed.throttle, 0}));
+    CHECK(surge.applied == driveCommand.seq);
+    CHECK(surge.tick() == trimmed);
+    surge.t.speedMps = .35;
+    auto slowed = surge.tick();
+    CHECK(slowed.brake > 0 && slowed == (Output{driveCommand.steer, 0, slowed.brake}));
+    surge.t.speedMps = .18;
+    CHECK(surge.tick() == slowed);
+    surge.t.speedMps = 0;
+    CHECK(surge.tick() == slowed);
+    surge.now = driveCommand.expires;
+    CHECK(surge.tick() == (Output{.brake = 1}));
+    CHECK(!surge.guard.authorization());
+
+    auto reverse = recognized;
+    reverse.t.engineGear = -1;
+    reverse.t.speedMps = -.2;
+    auto backing = reverse.request(-1);
+    backing.status.phase = Phase::reversing;
+    backing.throttle = 0;
+    backing.brake = .1f;
+    auto original = reverse.tick(backing);
+    CHECK(original == (Output{backing.steer, 0, backing.brake}));
+    reverse.t.speedMps = -.3;
+    CHECK(reverse.tick({}, false) == original); // Repeated sample.
+    --reverse.t.captured;
+    CHECK(reverse.tick({}, false) == original); // Late sample.
+    auto firmer = reverse.tick();
+    CHECK(firmer.brake > original.brake && firmer == (Output{backing.steer, 0, firmer.brake}));
+    reverse.t.speedMps = -.5;
+    reverse.now -= 10000;
+    CHECK(reverse.tick() == firmer); // Only 10 ms since the last correction.
+    reverse.now -= 10000;
+    CHECK(reverse.tick().brake > firmer.brake);
+    auto paused = reverse;
+    paused.t.paused = 1;
+    CHECK(paused.tick() == Output{} && !paused.guard.authorization());
+    auto neutral = reverse;
+    neutral.t.engineGear = 0;
+    CHECK(neutral.tick() == (Output{.brake = 1}));
+    neutral.t.engineGear = -1;
+    CHECK(neutral.tick() == (Output{backing.steer, 0, 1}));
+    auto fresh = reverse.request(-1);
+    fresh.status.phase = Phase::reversing;
+    CHECK(reverse.tick(fresh) == (Output{fresh.steer, fresh.throttle, 0}));
+
     // A later reply cannot turn an old aligned sample into new evidence.
     for (Id sample : {Id{}, recognized.t.captured - 1, recognized.t.captured, recognized.now + 1}) {
         auto delayed = recognized;

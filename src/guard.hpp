@@ -50,6 +50,32 @@ class Guard {
     Id shifting{}, unparking{};
     int shiftedFrom{};
     bool pulsed{};
+    struct SpeedLimit {
+        Id seq{}, captured{}, next{};
+        double baseline{};
+    } limit;
+    Output moving(Id now, const Telemetry& t) {
+        const double along = current.direction * t.speedMps;
+        if (limit.seq != current.seq) {
+            if (along > .02) limit = {current.seq, t.captured, 0, along};
+            return {current.steer, current.throttle, current.brake};
+        }
+        Output out{current.steer, last.throttle, last.brake};
+        if (current.seq != applied || t.captured <= limit.captured) return out;
+        limit.captured = t.captured;
+        if (now < limit.next) return out;
+        // Use the first new sample immediately, then skip missed cycles.
+        constexpr Id period = 20000;
+        limit.next = now >= limit.next + period ? now + period : limit.next + period;
+        // Freeze the calibrated feedforward and integral until the next image.
+        // Never relax an earlier correction or integrate the same rise twice.
+        if (along > limit.baseline) {
+            const double demand = current.throttle - current.brake - speedGain * (along - limit.baseline);
+            out.throttle = std::min(out.throttle, float(std::max(demand, 0.)));
+            out.brake = std::max(out.brake, float(std::clamp(-demand, 0., 1.)));
+        }
+        return out;
+    }
     Output drive(Id now, const Telemetry& t) {
         if (parkingMode && current.direction && current.brake == 1 &&
             (current.status.phase == Phase::waiting || current.status.phase == Phase::planning))
@@ -70,7 +96,8 @@ class Guard {
         if (current.direction * double(t.engineGear) > 0) {
             shifting = stationary = 0;
             pulsed = false;
-            return {current.steer, current.throttle, current.brake};
+            if (!parkingMode || current.brake == 1) return {current.steer, current.throttle, current.brake};
+            return moving(now, t);
         }
         Output out{.brake = 1};
         if (!stopped(t)) stationary = 0;
