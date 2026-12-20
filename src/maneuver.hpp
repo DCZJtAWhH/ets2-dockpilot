@@ -247,7 +247,7 @@ public:
         if (lastObstruction) obstructed(lastObstruction);
         const auto now = t.captured;
         auto remaining = now < authorization || now - authorization >= timeLimit ? 0 : timeLimit - (now - authorization);
-        Command hold{instance, authorization, seq, now, now + 160000, 0, 0, 0, 1};
+        Command hold{instance, authorization, seq, now, now + Command::lifetimeUs, 0, 0, 0, 1};
         feedback.reset();
         auto result = decide({hold, t, scene, age, std::min(.16, double(now - last) / 1e6)}, remaining);
         last = now;

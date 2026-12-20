@@ -17,6 +17,13 @@ struct Vehicle {
     double wheelbase{}, hitch{}, drawbar{}, maxSteer{}, steerRate{}, lag{}, creep{}, recoverable{}, hard{}, margin{};
     std::vector<Body> bodies;
     double stopMetres{}, stopSeconds{};
+    double commandWindowSeconds{};
+
+    // Motion expires relative to capture, so processing time is already
+    // inside the command window. Offline observations have no pending input.
+    double reactionDelay(double ageSeconds) const {
+        return lag + std::max(ageSeconds, commandWindowSeconds);
+    }
 };
 struct Scene {
     Rig rig{};
@@ -70,10 +77,10 @@ inline double clearance(const Scene& scene, const Rig& rig) {
 
 // Worst measured stop in the applicable load bucket, including low-speed creep.
 inline double stoppingDistance(const Vehicle& v, double speed, double ageSeconds) {
-    return v.margin + std::max(v.creep, std::abs(speed)) * (v.lag + ageSeconds) + v.stopMetres;
+    return v.margin + std::max(v.creep, std::abs(speed)) * v.reactionDelay(ageSeconds) + v.stopMetres;
 }
 
-inline bool matchesCode(const auto& code, const std::string& expected) {
+inline bool matchesCode(const auto& code, std::string_view expected) {
     return expected.size() < code.size() && !code[expected.size()] &&
         std::equal(expected.begin(), expected.end(), code.begin());
 }
@@ -150,7 +157,7 @@ class WorldModel {
         if (yard.halfLength > surveyed.halfLength || yard.halfWidth > surveyed.halfWidth ||
             yard.center.x != surveyed.center.x || yard.center.y != surveyed.center.y) ++scene.unknown;
         scene.yard = surveyed;
-        const auto span = intrusion * (vehicle.lag + age + scene.vehicle.stopSeconds);
+        const auto span = intrusion * (scene.vehicle.reactionDelay(age) + scene.vehicle.stopSeconds);
         scene.yard.halfLength = std::max(0., scene.yard.halfLength - span);
         scene.yard.halfWidth = std::max(0., scene.yard.halfWidth - span);
         std::vector<Box> current;
@@ -275,7 +282,7 @@ public:
         for (int c = 0; c < 3; ++c) require(ground[c] > threshold + 8 && ground[c] + threshold < 195);
     }
 
-    Scene observe(const Observation& obs, const Frame& frame) {
+    Scene observe(const Observation& obs, const Frame& frame, double commandWindowSeconds = 0) {
         Scene result;
         const auto& t = obs.sample;
         auto reject = [&](std::string_view reason) {
@@ -297,6 +304,7 @@ public:
         result.rig = *obs.rig;
         result.rig.trailer = offset(result.rig.trailer, -t.geometry.axleZ - correction);
         result.vehicle = vehicle;
+        result.vehicle.commandWindowSeconds = commandWindowSeconds;
         result.vehicle.drawbar += correction;
         const auto& rear = result.rig.truck;
         const auto& axle = result.rig.trailer;

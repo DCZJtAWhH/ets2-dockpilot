@@ -40,7 +40,8 @@ function Write-Attempt([int]$Id, $Result, $Reason, $Depot, $Debug = $false, $Gap
             New-Event maneuver 2900 @{plan_id=4;planning_us=320;retries=2} core
         }
         if ($Result -eq 'completed') {
-            New-Event observation 3100 @{job_id=$Job;target_id=1;accepted=$true;depot_id=$Depot;rig_id=77;world_version=5} core
+            New-Event observation 3100 @{job_id=$Job;target_id=1;accepted=$true;prompt='acceptance';depot_id=$Depot
+                rig_id=77;world_version=5;parking_brake=$true;connected=$true;speed_mps=0} core
             if ($Lost) { New-Event observation 3150 @{job_id=$Job;target_id=2;accepted=$false;depot_id=101;world_version=6} core }
             New-Event safety.parked 3200 @{parking_brake=$true;speed_mps=0;connected=$true}
         }
@@ -127,6 +128,21 @@ $trial = Get-Trial
 if ($trial.threshold_met -ne $true -or $trial.successes -ne 95 -or $trial.by_depot.'1' -ne 19) {
     throw 'boundary of 95/100 with five rejections scored incorrectly'
 }
+# A surviving COMPLETED summary cannot replace target evidence on either side of the grant.
+foreach ($n in 2..4) {
+    $path = "$exports/$n.jsonl"
+    $rows = Get-Content -LiteralPath $path | ConvertFrom-Json
+    foreach ($obs in ($rows | Where-Object event -eq 'observation')) {
+        if ($n -eq 2 -or ($n -eq 3 -and !$obs.data.accepted)) { $obs.data.target_id = $null }
+        if ($n -eq 4 -and $obs.data.accepted) { $obs.data.target_id = 2 }
+    }
+    $rows | ForEach-Object { $_ | ConvertTo-Json -Compress } | Set-Content -LiteralPath $path -Encoding Ascii
+}
+$trial = Get-Trial
+if ($trial.threshold_met -or $trial.successes -ne 92 -or $trial.blockers -notcontains 'missing_evidence') {
+    throw 'missing or inconsistent parking targets counted as verified successes'
+}
+foreach ($n in 2..4) { Write-Attempt $n completed COMPLETED 1 }
 $supported = Get-Content $plan -Raw
 $supported.Replace('1.62.4.2', '1.63.0.0') | Set-Content $plan -Encoding Ascii
 if ((Get-Trial).blockers -notcontains 'unsupported_build') { throw 'Unsupported game build in trial plan' }

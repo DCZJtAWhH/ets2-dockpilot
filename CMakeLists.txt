@@ -93,7 +93,8 @@ if(BUILD_TESTING)
                      bindings takeover interruption exercise duplicate parking_reject parking_unverified parking_complete
                      parking_camera parking_exit parking_lost parking_unrecognized parking_blind parking_blocked
                      parking_contact parking_post_contact parking_lost_prompt parking_old parking_catalog parking_preload
-                     parking_low_rate parking_changed parking_build)
+                     parking_low_rate parking_changed parking_build parking_unwritable parking_early_prompt
+                     parking_intrusion)
         add_test(NAME ${scenario} COMMAND host ${scenario})
         set_tests_properties(${scenario} PROPERTIES TIMEOUT 20 WORKING_DIRECTORY "$<TARGET_FILE_DIR:host>")
     endforeach()

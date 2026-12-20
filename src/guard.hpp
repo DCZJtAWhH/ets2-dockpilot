@@ -99,7 +99,7 @@ class Guard {
         if (!focused) return "FOCUS_LOST";
         if (!ready(now, t)) return "STALE_TELEMETRY";
         if (instance != peer) return "CORE_LOST";
-        if (current.seq ? now >= current.expires : now - attemptId >= 160000) return "EXPIRED";
+        if (current.seq ? now >= current.expires : now - attemptId >= Command::lifetimeUs) return "EXPIRED";
         if (t.job != job) return "JOB_CHANGED";
         if (parkingMode && !attached(t)) return "UNCONFIRMED";
         if (parkingMode && grant && folding(t)) return "FOLD_LIMIT";
@@ -129,7 +129,7 @@ class Guard {
             if (!parking) report("safety.stopped");
             auto observed = current.status.parkedSample;
             bool confirmed = observed >= stationary && observed >= parking && observed <= t.captured &&
-                             now - observed < 160000;
+                             now - observed < Command::lifetimeUs;
             if (t.parked && (abortReason || confirmed)) {
                 report("safety.parked");
                 if (!abortReason) {
@@ -164,7 +164,7 @@ class Guard {
         return phase == Phase::adjusting || phase == Phase::reversing;
     }
     const char* invalid(Id now, const Command& c) const {
-        if (c.issued > now || c.expires <= now || c.expires - c.issued > 160000) return "EXPIRED";
+        if (c.issued > now || c.expires <= now || c.expires - c.issued > Command::lifetimeUs) return "EXPIRED";
         if (c.instance != peer || c.authorization != grant || c.seq <= current.seq ||
             c.issued < current.issued || c.issued < attemptId ||
             !(c.steer >= -1 && c.steer <= 1 && c.brake >= 0 && c.brake <= 1 &&

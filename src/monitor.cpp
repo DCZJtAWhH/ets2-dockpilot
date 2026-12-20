@@ -79,7 +79,7 @@ Monitor::Monitor(Log& log, DWORD game) : parking(log), worker([this, &log, game]
             if (recordingEnabled && !recording && latest.captured) {
                 try {
                     auto id = monoUs();
-                    recording.emplace(id, survey.origin, selected ? selected->world : 0);
+                    recording.emplace(id, survey.origin, selected ? selected->world : 0, seq);
                     recordingId = id;
                 } catch (...) {
                     record = false;
@@ -93,7 +93,7 @@ Monitor::Monitor(Log& log, DWORD game) : parking(log), worker([this, &log, game]
             for (const auto& t : batch) observer.push(t);
             auto now = monoUs();
             auto obs = observer.observe(frame, now);
-            auto scene = world.observe(obs, frame);
+            auto scene = world.observe(obs, frame, attempt ? Command::lifetimeSeconds : 0.);
             obs.mask.release();
             auto vision = monoUs() - now;
             ++seq;

@@ -169,16 +169,22 @@ inline Row decode(std::string_view line, std::string_view run) {
              L"brake", L"throttle", L"target_steering", L"target_throttle", L"target_brake",
              L"direction", L"issued_us", L"expires_us"},
             {L"parking_brake", L"connected", L"up", L"down", L"park", L"stop"});
-        row.parked = row.event == "safety.parked" && data.GetNamedBoolean(L"connected", false) &&
-            data.GetNamedBoolean(L"parking_brake", false) && std::abs(data.GetNamedNumber(L"speed_mps", 1.)) <= .02;
     } else if (row.event == "observation") {
         if (json.GetNamedValue(L"recording_id").ValueType() != winrt::Windows::Data::Json::JsonValueType::Null)
             row.observation.recording = number(json, L"recording_id");
         row.observation.fields = observationFields(data);
         row.accepted = data.GetNamedBoolean(L"accepted", false);
+        row.promptConflict = row.accepted != (data.GetNamedString(L"prompt") == L"acceptance");
+        auto id = [&](const wchar_t* key) { return present(key) ? number(data, key) : Id{}; };
+        row.target = {id(L"job_id"), id(L"world_version"), id(L"target_id"), id(L"depot_id"), id(L"rig_id")};
     }
-    if (row.event == "attempt.requested")
+    if ((row.control && row.event == "safety.parked") || row.accepted)
+        row.parked = data.GetNamedBoolean(L"connected", false) && data.GetNamedBoolean(L"parking_brake", false) &&
+            std::abs(data.GetNamedNumber(L"speed_mps", 1.)) <= .02;
+    if (row.event == "attempt.requested") {
+        if (present(L"job_id")) row.target.job = number(data, L"job_id");
         row.observation.fields += typedFields(data, {L"job_id"}, {L"debug_recording"});
+    }
     if (number(json, L"schema_version") != 1 || text(L"run_id") != run ||
         (row.process != "plugin" && row.process != "core") || !digits(row.instance) ||
         !events.contains(row.event) || !reasons.contains(row.reason) || !timestamp(row.utc) || !row.seq)

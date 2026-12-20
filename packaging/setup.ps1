@@ -33,6 +33,11 @@ if ($Action -eq 'Install') {
     if ((Get-Content -LiteralPath "$PSScriptRoot\calibration\catalog.txt" -Raw).Trim() -cne 'DP1') {
         throw 'Unapproved calibration in development preview'
     }
+    if (!$installed) {
+        foreach ($file in $files) {
+            if (Test-Path -LiteralPath "$plugins\$file") { throw "Unmanaged plugin file: $file" }
+        }
+    }
     New-Item -Path "$plugins\calibration" -ItemType Directory -Force | Out-Null
 } elseif (!$installed) { return }
 
@@ -55,12 +60,13 @@ try {
         Confirm-Payload $plugins
     }
 } catch {
-    foreach ($file in $copied) { Remove-Item -LiteralPath "$plugins\$file" }
+    # Copy preserves read-only attributes. Only undo copies completed by this install.
+    foreach ($file in $copied) { Remove-Item -LiteralPath "$plugins\$file" -Force }
     foreach ($file in $stored) {
         Move-Item -LiteralPath "$backup\$(Split-Path $file -Leaf)" -Destination "$plugins\$file"
     }
     throw
 }
-foreach ($file in $stored) { Remove-Item -LiteralPath "$backup\$(Split-Path $file -Leaf)" }
+foreach ($file in $stored) { Remove-Item -LiteralPath "$backup\$(Split-Path $file -Leaf)" -Force }
 if ($installed) { [IO.Directory]::Delete($backup) }
 Write-Host "DockPilot development preview - $Action complete"

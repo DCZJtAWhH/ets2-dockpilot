@@ -25,6 +25,7 @@ inline fs::path recordingPath(std::string_view attempt) {
 // Local x64 debug format. Version and record size must match before decoding.
 struct Header {
     static constexpr uint32_t catalogVersion = 0x32525044;
+    static constexpr uint32_t continuedVersion = 0x33525044;
     uint32_t version = 0x31525044, stride = sizeof(Telemetry);
     Origin origin;
 };
@@ -40,16 +41,19 @@ struct Original {
 class Recording {
     std::ofstream output;
 public:
-    Recording(Id attempt, Origin origin, Id world = 0) {
+    Recording(Id attempt, Origin origin, Id world = 0, Id previousObservation = 0) {
         auto path = recordingPath(std::to_string(attempt));
         fs::create_directories(path.parent_path());
         if (fs::exists(path)) throw std::runtime_error("attempt already exists");
         output.exceptions(std::ios::failbit | std::ios::badbit);
         output.open(path, std::ios::binary, _SH_DENYWR);
         Header header{.origin = origin};
-        if (world) header.version = Header::catalogVersion;
+        if (previousObservation) header.version = Header::continuedVersion;
+        else if (world) header.version = Header::catalogVersion;
         output.write(reinterpret_cast<const char*>(&header), sizeof(header));
-        if (world) output.write(reinterpret_cast<const char*>(&world), sizeof(world));
+        if (world || previousObservation) output.write(reinterpret_cast<const char*>(&world), sizeof(world));
+        if (previousObservation)
+            output.write(reinterpret_cast<const char*>(&previousObservation), sizeof(previousObservation));
     }
     void append(const std::deque<Telemetry>& samples, Id now, const Frame& frame, const Observation& obs) {
         Id count = samples.size();
@@ -101,17 +105,20 @@ inline void replay(std::string_view attempt, std::ostream& out, Id extract = 0) 
     // M2 records end before rig geometry. Leave any appended fields unknown.
     constexpr uint32_t m2Stride = 296;
     static_assert(sizeof(Telemetry) >= m2Stride);
-    Id recordedWorld{};
-    if (header.version == Header::catalogVersion) {
+    Id recordedWorld{}, previousObservation{};
+    if (header.version == Header::catalogVersion || header.version == Header::continuedVersion) {
         recordedWorld = readRecord<Id>(input);
-        if (!recordedWorld || header.stride != sizeof(Telemetry)) throw std::invalid_argument("bad catalog header");
+        if (header.version == Header::continuedVersion) previousObservation = readRecord<Id>(input);
+        if ((!recordedWorld && !previousObservation) || header.stride != sizeof(Telemetry))
+            throw std::invalid_argument("bad recording header");
     } else if (header.version != Header{}.version || (header.stride != sizeof(Telemetry) && header.stride != m2Stride))
         throw std::invalid_argument("wrong recording version");
     auto folder = recordedWorld ? calibrationRoot() / std::to_string(recordedWorld) : dataRoot() / "profile";
     Observer observer(header.origin, extract ? Profile{} : loadCalibration(folder).profile);
     auto world = extract ? WorldModel{} : loadWorld(header.origin, folder);
-    Id id{};
+    Id id = previousObservation;
     while (input.peek() != EOF) {
+        if (id >= 9007199254740991ULL) throw std::invalid_argument("invalid observation id");
         ++id;
         Id now = readRecord<Id>(input);
         auto count = readRecord<Id>(input);
@@ -162,6 +169,6 @@ inline void replay(std::string_view attempt, std::ostream& out, Id extract = 0) 
             header.origin.x, header.origin.z, t.rearKnown ? std::format("{}", t.rearZ) : "null",
             raw(truckPose, t.truck), raw(trailerPose, t.trailer), evidence(id, obs, frame, scene));
     }
-    if (!id || extract) throw std::invalid_argument("empty recording");
+    if (id == previousObservation || extract) throw std::invalid_argument("empty recording");
 }
 }

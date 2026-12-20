@@ -27,6 +27,11 @@ if (!($recognized.data.parking_brake -contains $true) -or !$parked.data.connecte
 $moved = $trace | Where-Object { $_.event -eq 'control.request' -and
     $_.mono_us -gt $recognized[0].mono_us -and ($_.data.direction -or $_.data.target_throttle) }
 if ($moved) { throw 'Motion after acceptance' }
+# 0.10 m margin + 0.35 m braking + 0.15 m/s creep during 120 ms lag and 160 ms command window.
+if ($trace | Where-Object { $_.event -in 'maneuver','observation' -and $_.data.target_id -and
+        ($_.data.required_m -lt .49199 -or $_.data.safe_half_length_m -gt 16.44001) }) {
+    throw 'Clearance must cover the full command window'
+}
 $observations = ($trace | Where-Object event -eq 'observation').data.observation_id
 foreach ($decision in ($trace | Where-Object event -eq 'maneuver')) {
     if ($observations -notcontains $decision.data.observation_id) { throw 'Missing decision observation' }
@@ -40,3 +45,71 @@ $unknown = & .\dockpilot-diag.exe export $run.Name $id | ConvertFrom-Json
 if ($unknown[-1].result -ne 'unknown' -or $unknown[-1].unknown_attempts -ne 1) {
     throw 'Formal attempt with no plugin terminal must be unknown'
 }
+
+# Keep the real plugin terminal but damage the observation evidence.
+$env:LOCALAPPDATA = Join-Path $Bin "$folder\conflict"
+$copy = New-Item -ItemType Directory -Path (Join-Path $env:LOCALAPPDATA ("DockPilot\logs\" + $run.Name)) -Force
+Get-ChildItem $run.FullName -Filter 'plugin-*.jsonl' | Copy-Item -Destination $copy.FullName
+$core = Get-ChildItem $run.FullName -Filter 'core-*.jsonl' | Select-Object -First 1
+$lines = Get-Content $core.FullName
+$exports = New-Item -ItemType Directory -Path (Join-Path $env:LOCALAPPDATA 'exports')
+$tool = Join-Path $PSScriptRoot '../tools/report.ps1'
+$raw | Set-Content -LiteralPath "$exports\attempt.jsonl" -Encoding Ascii
+if ((& $tool -Exports $exports | ConvertFrom-Json).groups[0].completed -ne 1) {
+    throw 'Real completion missing from report'
+}
+$grant = $trace | Where-Object event -eq 'authorization.granted'
+$failures = @()
+foreach ($change in 'lost', 'other', 'missing', 'job', 'world', 'old', 'skip', 'deleted') {
+    $modified = 0
+    $lines | ForEach-Object {
+        $row = $_ | ConvertFrom-Json
+        if ($row.event -eq 'observation' -and $row.attempt_id -eq $id) {
+            if ($change -eq 'old' -and $row.mono_us -lt $grant.mono_us) {
+                $row.data.accepted = $true
+                $row.data.prompt = 'acceptance'
+            }
+            elseif ($change -eq 'skip' -and $row.data.accepted -and !$row.data.parking_brake) {
+                $row.data.prompt = 'skip'
+            }
+            elseif ($change -notin 'old','skip' -and $row.data.accepted -and $row.data.parking_brake) {
+                if ($change -eq 'deleted') { ++$modified; return }
+                switch ($change) {
+                    'lost' { $row.data.accepted = $false; $row.data.prompt = 'none' }
+                    'other' { $row.data.target_id = 2 }
+                    'missing' { $row.data.target_id = $null }
+                    'job' { $row.data.job_id = 2 }
+                    'world' { $row.data.world_version = 1 }
+                }
+            } else { $_; return }
+            ++$modified
+            $row | ConvertTo-Json -Depth 4 -Compress
+        } else { $_ }
+    } | Set-Content -LiteralPath (Join-Path $copy.FullName $core.Name) -Encoding Ascii
+    if (!$modified) { throw "No matching observation for $change" }
+    $changed = & .\dockpilot-diag.exe export $run.Name $id
+    $bad = $changed | ConvertFrom-Json
+    if ($LASTEXITCODE -or $bad[-1].result -ne 'unknown' -or $bad[-1].unknown_attempts -ne 1) {
+        $failures += "diag-$change"
+    }
+    # A surviving success summary must not override conflicting exported rows.
+    $changed[-1] = $raw[-1]
+    $changed | Set-Content -LiteralPath "$exports\attempt.jsonl" -Encoding Ascii
+    if ((& $tool -Exports $exports | ConvertFrom-Json).groups[0].unknown -ne 1) {
+        $failures += "report-$change"
+    }
+}
+if ($failures.Count) { throw "Inconsistent completion evidence accepted ($failures)" }
+
+# A parked event without its control evidence cannot stand in for plugin confirmation.
+$lines | Set-Content -LiteralPath (Join-Path $copy.FullName $core.Name) -Encoding Ascii
+$plugin = Get-ChildItem $run.FullName -Filter 'plugin-*.jsonl' | Select-Object -First 1
+Get-Content $plugin.FullName | ForEach-Object {
+    $row = $_ | ConvertFrom-Json
+    if ($row.event -eq 'safety.parked') {
+        $row.data.PSObject.Properties.Remove('authorization_id')
+        $row | ConvertTo-Json -Depth 4 -Compress
+    } else { $_ }
+} | Set-Content -LiteralPath (Join-Path $copy.FullName $plugin.Name) -Encoding Ascii
+$bad = & .\dockpilot-diag.exe export $run.Name $id | ConvertFrom-Json
+if ($bad[-1].result -ne 'unknown') { throw 'Unattributed parking confirmation counted as success' }

@@ -81,7 +81,11 @@ struct Row {
 
     ObservationData observation{};
     bool control{};
-    bool accepted{}, parked{};
+    bool accepted{}, parked{}, promptConflict{};
+    struct Target {
+        Id job{}, world{}, bay{}, depot{}, rig{};
+        bool operator==(const Target&) const = default;
+    } target;
     bool warning() const {
         return !reason.empty() && reason != "COMPLETED" && reason != "ALIGNED" &&
                reason != "RESUMING" && reason != "SUPERSEDED" && reason != "REVOKED";

@@ -32,6 +32,22 @@ int timeline(std::string_view run, Id attempt) {
     struct Attempt {
         bool requested{}, finished{}, rejected{}, observed{}, test{}, granted{}, takeover{}, accepted{}, parked{};
         std::string first, finalReason;
+        Row::Target target{};
+        bool conflict{}, recognizedParked{};
+
+        void observe(const Row& row) {
+            observed = !row.attempt && row.observation.recording;
+            if (!requested || finished) return;
+            if (row.promptConflict || (!granted && row.accepted) || (accepted && !row.accepted)) conflict = true;
+            accepted = granted && row.accepted;
+            recognizedParked = accepted && row.parked;
+            // A view switch can leave the bay unknown during startup only.
+            const auto& next = row.target;
+            if (!next.bay && !granted) return;
+            if (!next.job || !next.world || !next.bay || (target.job && target.job != next.job) ||
+                (target.bay && target != next)) conflict = true;
+            target = next;
+        }
     };
     std::map<Id, Attempt> attempts;
     std::set<std::string> openPlugins;
@@ -50,14 +66,18 @@ int timeline(std::string_view run, Id attempt) {
         auto& status = attempts[key];
         if (row.warning() && status.first.empty()) status.first = row.reason;
         if (row.control) status.test = true;
-        if (row.event == "authorization.granted") status.granted = true;
-        if (row.event == "takeover.player") status.takeover = true;
-        if (row.process == "core" && row.event == "observation") {
-            status.observed = !row.attempt && row.observation.recording;
-            if (status.granted && row.accepted) status.accepted = true;
+        if (row.process == "plugin" && row.event == "authorization.granted") {
+            if (!status.target.bay) status.conflict = true;
+            status.granted = true;
         }
-        if (row.process == "plugin" && status.accepted && row.parked) status.parked = true;
-        if (row.process == "plugin" && row.event == "attempt.requested") status.requested = true;
+        if (row.event == "takeover.player") status.takeover = true;
+        if (row.process == "core" && row.event == "observation") status.observe(row);
+        if (row.process == "plugin" && !status.finished && status.recognizedParked && row.parked)
+            status.parked = true;
+        if (row.process == "plugin" && row.event == "attempt.requested") {
+            status.requested = true;
+            status.target.job = row.target.job;
+        }
         if (row.process == "plugin" && row.event == "attempt.finished") {
             status.finished = true;
             status.finalReason = row.reason;
@@ -68,7 +88,8 @@ int timeline(std::string_view run, Id attempt) {
     size_t unknown = 0;
     for (auto& [id, status] : attempts) {
         if (status.observed && !status.requested) continue;
-        if (status.finalReason == "COMPLETED" && !(status.parked && status.requested && !status.takeover))
+        if (status.finalReason == "COMPLETED" &&
+            (!status.parked || !status.requested || status.takeover || status.conflict))
             status.finished = false;
         if (!status.finished) ++unknown;
         if (!status.finished || !status.requested || (!status.test && !status.rejected)) ++gaps;

@@ -17,6 +17,8 @@ struct Status {
 };
 
 struct Command {
+    static constexpr Id lifetimeUs = 160000;
+    static constexpr double lifetimeSeconds = double(lifetimeUs) / 1e6;
     Id instance{}, authorization{}, seq{}, issued{}, expires{};
     int direction{}; // +1 drive, -1 reverse
     float steer{}, throttle{}, brake{};

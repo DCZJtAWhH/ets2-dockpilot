@@ -1,6 +1,6 @@
 #pragma once
 
-void exitParking(const fs::path& root, bool kill) {
+void exitParking(const fs::path& root, ParkingSignals& signals, bool kill) {
     CHECK(sample("S") == dp::Output{});
     auto out = sample("ZS", {.brake = 1});
     eventually([&] {
@@ -39,7 +39,7 @@ void exitParking(const fs::path& root, bool kill) {
         messages.clear();
         trailerX = -10; // The player has repositioned the rig and stopped.
         CHECK(sample("") == dp::Output{});
-        park(root);
+        park(signals);
         CHECK(attempt() > first);
         CHECK(messages.find("authorization.granted") == messages.rfind("authorization.granted"));
         return;

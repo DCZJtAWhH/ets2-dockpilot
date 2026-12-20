@@ -1,7 +1,7 @@
 #pragma once
 #include "hint.hpp"
 
-void camera(const fs::path& root) {
+void camera(ParkingSignals& signals) {
     auto out = sample("Z");
     CHECK(out.brake == 1 && !viewPulse);
     bool announced{};
@@ -17,7 +17,7 @@ void camera(const fs::path& root) {
         return viewPulse != 0;
     });
     CHECK(announced && viewPulse == 1);
-    std::ofstream(root / "DockPilot" / "switched");
+    signals.alternateView.set(false);
     eventually([&] {
         out = sample("Z", out);
         CHECK(!viewPulse && !out.throttle);

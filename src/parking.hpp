@@ -15,9 +15,7 @@ inline bool supported(const Telemetry& t, Id world, Id profile) {
     constexpr std::array<Combination, 0> verified{};
 #endif
     return std::ranges::any_of(verified, [&](auto c) {
-        return c.world == world && c.profile == profile && c.build.size() < t.geometry.build.size() &&
-               !t.geometry.build[c.build.size()] &&
-               std::equal(c.build.begin(), c.build.end(), t.geometry.build.begin());
+        return c.world == world && c.profile == profile && matchesCode(t.geometry.build, c.build);
     });
 }
 
@@ -176,8 +174,8 @@ public:
         if (request.authorization != active.grant) return {};
         active.released = request.released;
         if (now - id >= 180000000) stop("EXPIRED");
-        if (active.captured && now - active.captured >= 160000) stop("VIEW_LOST");
-        Command command{request.instance, active.grant, request.seq, now, now + 160000, 0, 0, 0, 1};
+        if (active.captured && now - active.captured >= Command::lifetimeUs) stop("VIEW_LOST");
+        Command command{request.instance, active.grant, request.seq, now, now + Command::lifetimeUs, 0, 0, 0, 1};
         command.stop = active.grant && stopping();
         command.status = status;
         if (active.result) {
@@ -187,7 +185,7 @@ public:
             command.steer = d.command.steer;
             command.throttle = d.command.throttle;
             command.brake = d.command.brake;
-            if (command.direction) command.expires = active.captured + 160000;
+            if (command.direction) command.expires = active.captured + Command::lifetimeUs;
             if (active.phase != status.phase || d.plan != active.plan || active.lastReason != d.reason ||
                 d.segment != active.segment || now - active.logged >= 500000) {
                 active.logged = now;
@@ -223,7 +221,7 @@ public:
         if (active.target && !frame) return stop("VIEW_LOST");
         if (frame < id || t.captured < id) return;
         auto captured = std::min(frame, t.captured);
-        if (monoUs() - captured >= 160000) return stop("VIEW_LOST");
+        if (monoUs() - captured >= Command::lifetimeUs) return stop("VIEW_LOST");
         auto& status = active.status;
         status.view = obs.view;
         if (!active.grant && !active.target && obs.view && view && obs.view != view &&
@@ -249,7 +247,7 @@ public:
                 return stop("NOT_READY");
             const auto& v = scene.vehicle;
             const double curvature = std::tan(v.maxSteer) / v.wheelbase;
-            constexpr double inputDelay = .16, telemetryDelay = .15, speedLimit = 5. / 3.6;
+            constexpr double inputDelay = Command::lifetimeSeconds, telemetryDelay = .15, speedLimit = 5. / 3.6;
             status.reserve = (curvature + (1 + std::abs(v.hitch) * curvature) / v.drawbar) *
                              (v.stopMetres + (inputDelay + telemetryDelay + v.lag) * speedLimit);
             status.hard = v.hard;
@@ -259,8 +257,10 @@ public:
             return;
         }
         if (obs.accepted && scene.reason == "clear") {
+            const bool parked = t.has(parkingBrake) && t.parked && std::abs(t.speedMps) <= .02;
+            if (parked && !atTarget(scene.rig, scene.target)) return stop("UNCONFIRMED");
             status.phase = Phase::accepted;
-            status.parkedSample = t.has(parkingBrake) && t.parked && std::abs(t.speedMps) <= .02 ? t.captured : 0;
+            status.parkedSample = parked ? t.captured : 0;
             status.reason = {};
             active.pending.reset();
             return;

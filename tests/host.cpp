@@ -1,4 +1,5 @@
 #include "check.hpp"
+#include "parking_signals.hpp"
 #include "control.hpp"
 #include <scssdk_telemetry.h>
 #include <scssdk_input.h>
@@ -399,8 +400,9 @@ void preload(const fs::path& root) {
     CHECK(log.find("profile.loaded") == log.rfind("profile.loaded"));
 }
 
-void park(const fs::path& root, std::string_view scenario = "parking_complete") {
+void park(ParkingSignals& signals, std::string_view scenario = "parking_complete") {
     bool recognize = scenario != "parking_unrecognized";
+    bool early = scenario == "parking_early_prompt";
     bool lateFailure = scenario == "parking_post_contact" || scenario == "parking_lost_prompt";
     if (lateFailure) trailerX = -10.73;
     if (!recognize) trailerX = -10.8; // Inside the geometric tolerance.
@@ -419,25 +421,29 @@ void park(const fs::path& root, std::string_view scenario = "parking_complete") 
         if (out.park) {
             CHECK((accepted || !recognize) && !speed && !parked);
             if (lateFailure) {
-                if (scenario == "parking_lost_prompt") CHECK(fs::remove(root / "DockPilot" / "allowed"));
-                else std::ofstream(root / "DockPilot" / "contact");
+                if (scenario == "parking_lost_prompt") signals.allowed.set(false);
+                else signals.contact.set();
             }
             parked = true;
         }
         speed = -std::max(0.f, -speed + .02f * (2 * out.throttle + .35f * speed - 3 * out.brake));
         trailerX += .02 * speed;
-        if (recognize && trailerX <= -10.82 && !accepted) {
+        if (recognize && trailerX <= (early ? -10.30 : -10.82) && !accepted) {
             accepted = true;
-            std::ofstream(root / "DockPilot" / "allowed");
+            signals.allowed.set();
         }
+        if (early && messages.find("safety.brake_requested") != std::string::npos)
+            CHECK(!out.throttle && !out.up && !out.down && out.brake == 1);
         out = sample("Z", out, gear, speed, parked);
     }
     CHECK(parked && !speed && out == dp::Output{});
-    if (lateFailure) {
-        CHECK(messages.find(scenario == "parking_lost_prompt" ? "attempt.finished UNCONFIRMED" :
-                            "attempt.finished CONTACT_RISK") != std::string::npos);
+    if (lateFailure || early) {
+        if (early) CHECK(trailerX > -10.5); // Still over half a metre short of the target axle.
+        CHECK(messages.find(scenario == "parking_post_contact" ? "attempt.finished CONTACT_RISK" :
+                            "attempt.finished UNCONFIRMED") != std::string::npos);
         CHECK(messages.find("COMPLETED") == std::string::npos);
-        if (scenario == "parking_lost_prompt") {
+        if (scenario == "parking_lost_prompt" || early) {
+            if (early) signals.allowed.set(false);
             messages.clear();
             trailerX = -10.2;
             CHECK(sample("") == dp::Output{});
@@ -464,9 +470,8 @@ void park(const fs::path& root, std::string_view scenario = "parking_complete") 
 #include "parking_camera.hpp"
 #include "parking_exit.hpp"
 
-void stalePrompt(const fs::path& root) {
-    auto prompt = root / "DockPilot" / "allowed";
-    std::ofstream(prompt).close();
+void stalePrompt(ParkingSignals& signals) {
+    signals.allowed.set();
     auto out = sample("Z");
     eventually([&] {
         out = sample("Z", out);
@@ -475,7 +480,7 @@ void stalePrompt(const fs::path& root) {
     });
     CHECK(messages.find("attempt.finished OLD_PROMPT") != std::string::npos);
     CHECK(messages.find("authorization.granted") == std::string::npos);
-    CHECK(fs::remove(prompt));
+    signals.allowed.set(false);
     CHECK(sample("") == dp::Output{});
     eventually([&] {
         out = sample("Z", out);
@@ -484,11 +489,21 @@ void stalePrompt(const fs::path& root) {
     CHECK(sample("X", out) == dp::Output{});
 }
 
-void interruptedView(const fs::path& root, std::string_view scene) {
+void interruptedView(ParkingSignals& signals, std::string_view scene) {
     auto out = startReverse();
+    if (scene == "parking_intrusion") {
+        signals.intrusion.set();
+        eventually([&] {
+            out = sample("Z", out, -1);
+            return out.brake == 1 && hint().find(L"遇阻等待") != std::wstring::npos;
+        });
+        CHECK(!out.throttle && sample("X", out, -1) == dp::Output{});
+        return;
+    }
     bool blocked = scene == "parking_blocked";
-    auto signal = root / "DockPilot" / scene.substr(8);
-    std::ofstream(signal).close();
+    if (blocked) signals.blocked.set();
+    else if (scene == "parking_blind") signals.blind.set();
+    else signals.contact.set();
     float speed = -.08f;
     eventually([&] {
         speed = std::min(0.f, speed + .06f * out.brake);
@@ -505,17 +520,17 @@ void interruptedView(const fs::path& root, std::string_view scene) {
                 return hint().find(text) != std::wstring::npos;
             });
         };
-        CHECK(fs::remove(signal));
+        signals.blocked.set(false);
         wait(L"3 秒后继续");
-        std::ofstream(root / "DockPilot" / "paced");
+        signals.paced.set();
         wait(L"2 秒后继续");
-        std::ofstream(root / "DockPilot" / "brief");
+        signals.brief.set();
         wait(L"3 秒后继续");
-        CHECK(fs::remove(root / "DockPilot" / "paced"));
-        std::ofstream(signal).close();
+        signals.paced.set(false);
+        signals.blocked.set();
         wait(L"遇阻等待");
         auto clear = GetTickCount64();
-        CHECK(fs::remove(signal));
+        signals.blocked.set(false);
         wait(L"3 秒后继续");
         eventually([&] {
             out = sample("Z", out, -1);
@@ -543,7 +558,8 @@ int main(int argc, char** argv) try {
         CHECK(SetEnvironmentVariableW(L"LOCALAPPDATA", history.data()));
     } else CHECK(SetEnvironmentVariableW(L"LOCALAPPDATA", root.c_str()));
     CHECK(SetEnvironmentVariableW(L"DOCKPILOT_PROBE", scenario == "probe" ? L"1" : L"0"));
-    if (scenario == "unwritable" || scenario == "no_frames") std::ofstream(root / "DockPilot") << "blocked";
+    if (scenario == "unwritable" || scenario == "no_frames" || scenario == "parking_unwritable")
+        std::ofstream(root / "DockPilot") << "blocked";
     wchar_t record[2]{};
     bool recording = scenario == "record" || scenario == "parking_record" ||
         scenario == "parking_low_rate" || (scenario == "exercise" &&
@@ -552,10 +568,9 @@ int main(int argc, char** argv) try {
     auto plugin = root / "dockpilot.dll";
     parking = scenario.starts_with("parking_");
     bool simulatedView = parking && scenario != "parking_reject";
-    if (scenario == "parking_catalog" || scenario == "parking_preload" ||
+    if (scenario == "parking_catalog" || scenario == "parking_preload" || scenario == "parking_unwritable" ||
         scenario == "parking_record" || scenario == "parking_changed" || scenario == "parking_build") catalog(root, scenario);
     else if (simulatedView) calibrated(root / "DockPilot" / "profile");
-    if (scenario == "parking_camera") std::ofstream(root / "DockPilot" / "camera");
     if (scenario == "parking_unverified") simulatedView = false;
     bool simulation = parking || scenario == "takeover" || scenario == "exercise" ||
                       scenario == "duplicate" || scenario == "interruption";
@@ -652,6 +667,8 @@ int main(int argc, char** argv) try {
         if (scenario == "parking_preload") trailerX = 900;
         CHECK(sample("") == dp::Output{});
         if (simulatedView && scenario != "parking_build") {
+            ParkingSignals signals{GetCurrentProcessId()};
+            if (scenario == "parking_camera") signals.alternateView.set();
             if (scenario == "parking_record" || scenario == "parking_low_rate" || scenario == "parking_changed") {
                 auto out = startReverse();
                 if (scenario == "parking_changed") {
@@ -664,7 +681,7 @@ int main(int argc, char** argv) try {
                     CHECK(!out.throttle && sample("X", out, -1) == dp::Output{});
                 } else if (scenario == "parking_low_rate") {
                     // Low frame rate with input callbacks still inside the 160 ms deadline.
-                    std::ofstream(root / "DockPilot" / "blocked").close();
+                    signals.blocked.set();
                     Sleep(100);
                     out = sample("Z", out, -1, -.1f);
                     CHECK(out.brake == 1 && !out.throttle);
@@ -672,15 +689,25 @@ int main(int argc, char** argv) try {
                     CHECK(sample("X", out, -1, -.1f) == dp::Output{});
                     CHECK(messages.find("takeover.player EXIT") != std::string::npos);
                     CHECK(readLogs(root, "core-").find("recording.suspended") != std::string::npos);
-                } else CHECK(sample("X", out, -1) == dp::Output{});
+                } else {
+                    CHECK(sample("X", out, -1) == dp::Output{});
+                    trailerX += 400;
+                    eventually([&] {
+                        CHECK(sample("") == dp::Output{});
+                        return readLogs(root, "core-").find("\"world_version\":1,") != std::string::npos;
+                    });
+                }
             } else if (scenario == "parking_preload") preload(root);
-            else if (scenario == "parking_camera") camera(root);
-            else if (scenario == "parking_old") stalePrompt(root);
-            else if (scenario == "parking_blind" || scenario == "parking_blocked" || scenario == "parking_contact")
-                interruptedView(root, scenario);
+            else if (scenario == "parking_camera") camera(signals);
+            else if (scenario == "parking_old") stalePrompt(signals);
+            else if (scenario == "parking_blind" || scenario == "parking_blocked" ||
+                     scenario == "parking_contact" || scenario == "parking_intrusion")
+                interruptedView(signals, scenario);
             else if (scenario == "parking_exit" || scenario == "parking_lost")
-                exitParking(root, scenario == "parking_lost");
-            else park(root, scenario);
+                exitParking(root, signals, scenario == "parking_lost");
+            else park(signals, scenario);
+            if (scenario == "parking_unwritable")
+                CHECK(messages.find("DIAGNOSTICS_LIMITED") != std::string::npos);
             inputShutdown();
             shutdown();
             FreeLibrary(dll);

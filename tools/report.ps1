@@ -28,7 +28,7 @@ function Read-Attempt($File) {
     $plugin = $events | Where-Object process -eq 'plugin'
     $request = $plugin | Where-Object event -eq 'attempt.requested'
     $finish = $plugin | Where-Object event -eq 'attempt.finished'
-    $observations = $events | Where-Object event -eq 'observation'
+    $observations = $events | Where-Object { $_.event -eq 'observation' -and $_.process -eq 'core' }
     # Preserve unknown outcomes, even if a summary survives a damaged export.
     $complete = $summary.result -eq 'completed'
     $valid = $null -ne $request -and $null -ne $finish -and $finish.mono_us -ge $request.mono_us -and
@@ -36,7 +36,7 @@ function Read-Attempt($File) {
     if ($valid -and $complete) {
         $grant = $plugin | Where-Object event -eq 'authorization.granted'
         $accepted = $observations | Where-Object {
-            $_.process -eq 'core' -and $_.data.accepted -eq $true -and $_.mono_us -ge $grant.mono_us
+            $_.data.accepted -eq $true -and $_.mono_us -ge $grant.mono_us
         } | Select-Object -First 1
         $parked = $plugin | Where-Object {
             $_.event -eq 'safety.parked' -and $_.data.connected -eq $true -and $_.data.parking_brake -eq $true -and
@@ -45,13 +45,30 @@ function Read-Attempt($File) {
         }
         $valid = $grant -and $accepted -and $parked -and $summary.final_reason -eq 'COMPLETED' -and
             $plugin.event -notcontains 'takeover.player'
+        $targetBeforeGrant = $false
+        $recognizedParked = $false
         foreach ($obs in $observations) {
             if (!$valid -or $obs.mono_us -gt $finish.mono_us) { continue }
+            if (($obs.data.accepted -eq $true) -ne ($obs.data.prompt -eq 'acceptance') -or
+                ($obs.data.accepted -and $obs.mono_us -lt $grant.mono_us)) { $valid = $false }
             if ($obs.mono_us -ge $accepted.mono_us -and !$obs.data.accepted) { $valid = $false }
+            if ($obs.mono_us -le $parked.mono_us) {
+                $recognizedParked = $obs.data.accepted -eq $true -and $obs.data.parking_brake -eq $true -and
+                    $obs.data.connected -eq $true -and $null -ne $obs.data.speed_mps -and
+                    [math]::Abs($obs.data.speed_mps) -le .02
+            }
+            # A view switch can precede target acquisition. From the grant onward every frame must agree.
+            if ($obs.data.target_id -or $obs.mono_us -ge $grant.mono_us) {
+                foreach ($key in 'job_id','target_id','world_version') {
+                    if ($obs.data.$key -notmatch '^[1-9]\d*$') { $valid = $false }
+                }
+                if ($obs.mono_us -lt $grant.mono_us) { $targetBeforeGrant = $true }
+            }
             foreach ($key in 'job_id','target_id','world_version','depot_id','rig_id') {
                 if ($obs.data.$key -and $obs.data.$key -ne $accepted.data.$key) { $valid = $false }
             }
         }
+        $valid = $valid -and $targetBeforeGrant -and $recognizedParked
     }
     $profile = $observations | Where-Object { $_.data.world_version -or $_.data.depot_id } | Select-Object -First 1
     $job = $request.data.job_id

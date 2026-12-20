@@ -13,6 +13,20 @@ $frames = foreach ($file in $recordings) {
 if (!($frames | Where-Object { $_.world_version -eq 5 -and $_.world_reason -eq 'clear' })) {
     throw 'replay did not load the recorded depot'
 }
+$run = Get-ChildItem "$env:LOCALAPPDATA\DockPilot\logs" -Directory | Select-Object -First 1
+$trace = & .\dockpilot-diag.exe export $run.Name | ConvertFrom-Json
+$next = $trace | Where-Object { $_.event -eq 'observation' -and $_.data.world_version -eq 1 -and
+    $_.data.frame_us } | Select-Object -First 1
+if (!$next -or $next.data.observation_id -le 1 -or $recordings.Count -lt 2) {
+    throw 'missing second depot recording'
+}
+$match = $frames | Where-Object { $_.recording_id -eq $next.recording_id -and
+    $_.observation_id -eq $next.data.observation_id }
+if (!$match -or $match.frame_us -ne $next.data.frame_us) { throw 'wrong frame after recording split' }
+& "$site\dockpilot-replay.exe" frame $next.recording_id $next.data.observation_id
+if ($LASTEXITCODE -or !(Test-Path "$($next.recording_id)-$($next.data.observation_id).png")) {
+    throw 'cannot extract logged observation from second depot'
+}
 $root = & .\host.exe record
 if ($LASTEXITCODE) { throw 'record host failed' }
 $env:LOCALAPPDATA = Join-Path $Bin $root

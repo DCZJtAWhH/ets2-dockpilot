@@ -1,37 +1,41 @@
 #pragma once
 #include "observation.hpp"
-#include "files.hpp"
+#include "parking_signals.hpp"
 
 namespace dp {
 // Only linked into parking-core, never the installed background process.
 class GameCapture {
+    ParkingSignals signals;
     unsigned char counter{};
     Id last{};
     bool flashed{};
 public:
-    explicit GameCapture(DWORD) {}
+    explicit GameCapture(DWORD game) : signals{game} {}
     Frame poll(bool enabled) {
         if (!enabled) return {};
-        if (fs::exists(dataRoot() / "blind")) return {};
+        if (signals.blind.visible()) return {};
         Frame f{monoUs(), cv::Mat(300, 400, CV_8UC3, cv::Scalar::all(80))};
         cv::rectangle(f.image, {70, 135}, {170, 165}, cv::Scalar::all(255), 3);
         cv::rectangle(f.image, {154, 138}, {169, 162}, cv::Scalar::all(255), cv::FILLED);
         f.image.at<cv::Vec3b>(0, 200)[0] = ++counter;
-        if (fs::exists(dataRoot() / "camera") && !fs::exists(dataRoot() / "switched"))
+        if (signals.alternateView.visible())
             f.image(cv::Rect(0, 0, 8, 8)).setTo(cv::Scalar::all(140));
-        if (fs::exists(dataRoot() / "allowed"))
+        if (signals.allowed.visible())
             f.image(cv::Rect(20, 0, 8, 8)).setTo(cv::Scalar::all(140));
         // A fresh image taken before the next physics step.
-        bool flash = !flashed && fs::exists(dataRoot() / "brief");
-        if (fs::exists(dataRoot() / "paced")) f.captured -= 30000;
+        bool flash = !flashed && signals.brief.visible();
+        if (signals.paced.visible()) f.captured -= 30000;
         if (flash) {
             f.captured = last + 1;
             flashed = true;
         }
         last = f.captured;
-        if (flash || fs::exists(dataRoot() / "blocked"))
+        if (flash || signals.blocked.visible())
             f.image(cv::Rect(95, 110, 10, 12)).setTo(cv::Scalar::all(150));
-        if (fs::exists(dataRoot() / "contact"))
+        // 2 m from the trailer side. At 2 m/s this leaves 0.44 m at full stop.
+        if (signals.intrusion.visible())
+            f.image(cv::Rect(95, 108, 10, 12)).setTo(cv::Scalar::all(150));
+        if (signals.contact.visible())
             f.image(cv::Rect(95, 145, 8, 8)).setTo(cv::Scalar::all(150));
         return f;
     }

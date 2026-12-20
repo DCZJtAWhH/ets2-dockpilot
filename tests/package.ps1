@@ -68,13 +68,24 @@ function Confirm-Refusal([string]$Reason) {
     throw "Unsafe installation accepted: $Reason"
 }
 
+$catalog = "$package\calibration\catalog.txt"
+$source = Get-Item -LiteralPath $catalog
+$attributes = $source.Attributes
+$source.Attributes = $attributes -bor [IO.FileAttributes]::ReadOnly
 Set-Content -LiteralPath "$plugins\dockpilot.dll" -Value 'not ours'
 Confirm-Refusal 'unmanaged file'
 if ((Get-Content -LiteralPath "$plugins\dockpilot.dll") -ne 'not ours' -or
-    (Test-Path -LiteralPath "$plugins\dockpilot-core.exe")) { throw 'File conflict left a partial install' }
+    (Test-Path -LiteralPath "$plugins\calibration\catalog.txt") -or
+    (Test-Path -LiteralPath "$plugins\opencv_world4120.dll") -or
+    (Test-Path -LiteralPath "$plugins\dockpilot-core.exe") -or
+    (Test-Path -LiteralPath $receipt)) { throw 'File conflict left a partial install' }
 Remove-Item -LiteralPath "$plugins\dockpilot.dll"
+& $setup -Game $game -Action Install
+& $setup -Game $game -Action Uninstall
+if ((Get-ChildItem -LiteralPath $bin -Filter 'dockpilot-backup-*') -or
+    (Test-Path -LiteralPath "$plugins\calibration\catalog.txt")) { throw 'Uninstall left a read-only payload' }
+$source.Attributes = $attributes
 
-$catalog = "$package\calibration\catalog.txt"
 $manifest = "$package\dockpilot-preview.json"
 $original = Get-Content -Raw -LiteralPath $manifest
 Set-Content -LiteralPath $catalog -Encoding Ascii -Value "DP1 99"
