@@ -1,5 +1,7 @@
 # M4 车组与货场标定
 
+**首期里昂 Tradeaux** 使用 [ADR 0012](adr/0012-lyon-tradeaux-steerable-trailer.md) 指定的末轴可转向半挂车，采样顺序见[实机补采清单](lyon-m4.md#按依赖补采)。下文描述现有固定轴实现。`world.txt` 尚不能表达首期车组的转向布局、动态响应和预测误差，禁止用全轮平均 Z 或固定轴修正量代替这些参数。
+
 仅开发人员建立档案。观测、录制和回放仍只读，`world_reason=clear` 表示本帧的静态车组净空通过，不能据此发出驾驶指令或判定已停靠。安装包不提供已验证档案。合成样本和不同起点的可执行示例见 [tests/world.cpp](../tests/world.cpp)。执行 `ctest --test-dir build/vs -C Release -R "world|telemetry|replay|export" --output-on-failure`。
 
 ## 采样流程
