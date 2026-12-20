@@ -2,6 +2,31 @@
 
 手动观测保持只读，采样前请关闭[空场演练](control.md)的 `DOCKPILOT_TEST_DRIVE` 开关。[里昂 Tradeaux 离线初标](lyon-survey.md)记录了实机停车框样式与卸货提示。下文的在线识别器仍以合成画面测试，视角、捕获延迟、帧率及识别效果需独立验证。代码不切换视角，不触发摘挂或卸货。停靠认可只是一条观测，不能据此推断自动入库成功。
 
+## 诊断挂车轮轴遥测
+
+挂车已连接但回放中的轮数和轴心为空时，可用 [AxleProbe](../tools/axle-probe.cpp) 检查 SDK 静态配置。`available=511` 只表示九个动态通道都有值。诊断插件单独监听配置事件，只向游戏日志写入几何数据和字段状态，不注册驾驶输入。它仅在 `BUILD_TESTING=ON` 时构建，预览包不含该 DLL。
+
+按 [README](../README.md#构建和自动验证) 配置构建目录后，运行模拟测试。每行将探针读到的配置与正式采样器对同一事件的处理结果并列输出。
+
+```powershell
+cmake --build build-vs --config Release --target axle_probe_test
+ctest --test-dir build-vs -C Release -R '^axle_probe$' -V
+```
+
+1. 退出 ETS2，仅将 `build-vs\Release\axle-probe.dll` 复制到游戏的 `bin\win_x64\plugins`，保留原有 `dockpilot.dll`。
+2. 启动游戏，允许 SDK，载入已连接挂车的存档。无需驾驶或开启录制。在文档目录的 `Euro Truck Simulator 2\game.log.txt` 搜索 `AxleProbe`。按序号分别查看 `trailer` 和 `trailer.0`，载入完成前可能先出现 `empty`。
+3. 退出游戏后移除 `axle-probe.dll`。重新启动前保存需要复核的日志行。
+
+ETS2 1.62.4.2s 实机样例，见 [#12](https://github.com/DCZJtAWhH/ets2-dockpilot/issues/12)。
+
+```text
+AxleProbe #4 trailer.0 result=steerable count=6 hookZ=-5.06578 expected=0x3F positions=0x3F steerKnown=0x3F steerTrue=0x30 badType=0 badIndex=0 meanZ=3.00731 span=8.07309
+```
+
+位掩码从低位起对应从零编号的车轮。`positions` 和 `steerKnown` 均与 `expected` 相同，说明六个轮位和转向标志齐全。`steerTrue=0x30` 表示索引 4、5 可转向，触发了当前采样器的固定轴限制。若出现 `missing_steer`，应检查缺少哪些转向标志，不能把未知视为固定轴。`badType` 和 `badIndex` 统计类型不符及超出探针容量的轮索引。
+
+`?` 表示未知。`meanZ` 是各轮局部 Z 坐标均值，`span` 是该均值减去连接点 `hookZ`，单位均为米。这些数值仅供诊断，不可直接用作可转向挂车的等效轴心或控制参数。即使 `result=ok` 也不代表取得入库授权。
+
 ## 录制一次尝试
 
 1. 按 [README](../README.md) 安装。完全退出 Steam，从 PowerShell 设置 `$env:DOCKPILOT_RECORD='1'` 后从同一终端启动 Steam，再正常启动 ETS2。仅需内存观测时改设 `$env:DOCKPILOT_OBSERVE='1'` 并取消录制变量。两个开关都只接受精确的 `1`。默认关闭录制，日志仍会低频记录车组状态和识别结果，不含原始文本或图像。

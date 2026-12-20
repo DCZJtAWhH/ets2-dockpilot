@@ -33,6 +33,11 @@ install(TARGETS dockpilot dockpilot-core dockpilot-diag dockpilot-replay RUNTIME
 
 include(CTest)
 if(BUILD_TESTING)
+    # Standalone read-only SDK probe, deliberately kept out of the preview package.
+    add_library(axle-probe SHARED tools/axle-probe.cpp tools/axle-probe.def)
+    add_executable(axle_probe_test tests/axle-probe.cpp)
+    add_dependencies(axle_probe_test axle-probe)
+    add_test(NAME axle_probe COMMAND axle_probe_test "$<TARGET_FILE:axle-probe>")
     add_test(NAME package COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
         -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/package.ps1" "${CMAKE_CURRENT_BINARY_DIR}" CONFIGURATIONS Release)
     add_test(NAME report COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
