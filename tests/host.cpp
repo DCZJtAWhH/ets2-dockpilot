@@ -907,6 +907,7 @@ int main(int argc, char** argv) try {
         shutdown();
         FreeLibrary(dll);
         eventually([] { return children().empty(); });
+        eventually([&] { return readLogs(root, "plugin-").find("plugin.stopped") != std::string::npos; });
         std::cout << root.filename().string() << "\n";
         return 0;
     }
