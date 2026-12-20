@@ -255,6 +255,12 @@ void interruption(const fs::path& root, bool duplicate) {
     auto out = pullAway();
     auto pid = children().at(0);
     if (!duplicate) {
+        // Build up feedback between normal diagnostic samples before the fault.
+        for (int n = 0; n < 12; ++n) {
+            Sleep(20);
+            out = sample("Z", out, 1, .5f);
+            CHECK(out.throttle > 0);
+        }
         HANDLE process = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
         CHECK(process && TerminateProcess(process, 42));
         CloseHandle(process);
