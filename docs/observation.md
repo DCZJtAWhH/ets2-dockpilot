@@ -16,7 +16,9 @@ Get-ChildItem "$env:LOCALAPPDATA\DockPilot\recordings" -Filter *.dpr
 .\dockpilot-replay.exe clear 546356990547
 ```
 
-`replay` 逐条输出 JSON Lines。按 `observation_id` 找到有 `frame_us` 的行，`frame` 将该画面另存到当前目录的 `尝试编号-观测编号.png`，已存在则失败。只打开自己采集的本地 x64 调试文件。损坏、截断、版本不兼容或写入中可能无法回放，检查退出码。日志导出中的 `observed` 表示有观测记录。出现 `recording.failed` 时检查磁盘空间和写权限。回放的车辆轨迹不会响应新指令。
+`replay` 逐条输出 JSON Lines。按 `observation_id` 找到有 `frame_us` 的行，`frame` 将该画面另存到当前目录的 `录制编号-观测编号.png`，已存在则失败。只打开自己采集的本地 x64 调试文件。损坏、截断、版本不兼容或写入中可能无法回放，检查退出码。日志导出中的 `observed` 表示有观测记录。回放的车辆轨迹不会响应新指令。
+
+录制开启后，独立线程按顺序压缩和写盘，视觉线程最多排队 4 份待写观测。队列已满时保留已排队的连续片段，不再追加后续画面。此时记录 `recording.failed / RECORDING_BACKLOG`。若打开或写入失败则记录 `recording.failed / WRITE_FAILED`，请检查磁盘空间和写权限。两种故障都会停止本次后台进程的录制，驾驶保护与接管继续运行。可从导出的故障事件查看 `recording_id`、首个未能记录的 `data.observation_id` 和当时的 `attempt_id`（如有）。日志中的录制编号不保证已写盘，强制退出也可能丢失末尾片段。
 
 工具仍可回放早期 M2 的 296 字节遥测记录。旧录制缺失的车组几何数据保持未知，不能据此判定当前车组与标定档案匹配。除旧格式和当前格式外，其他遥测记录长度会使回放失败。
 

@@ -8,6 +8,92 @@
 #include "decode.hpp"
 
 namespace dp {
+// Only the writer opens, encodes, flushes and closes recordings. End a segment
+// on the first dropped frame: replay infers observation IDs from file order.
+class Recorder {
+public:
+    struct Sample {
+        Id attempt, seq, now;
+        Origin origin;
+        Id world;
+        std::deque<Telemetry> batch;
+        Frame frame;
+        Observation observation;
+        Id recording{};
+    };
+private:
+    Log& log;
+    std::mutex mutex;
+    std::condition_variable_any changed;
+    std::deque<Sample> pending;
+    Id active{};
+    bool failed{};
+    std::jthread writer;
+
+    void report(const Sample& sample, const char* reason) {
+        log.record("recording.failed", reason, sample.attempt, {},
+                   {std::format(R"(,"observation_id":{})", sample.seq), {}, sample.recording});
+    }
+
+    void drain(std::stop_token stop) {
+        std::optional<Recording> output;
+        Id current{};
+        for (;;) {
+            std::unique_lock lock(mutex);
+            if (!changed.wait(lock, stop, [&] { return !pending.empty() || (current && !active); })) return;
+            if (pending.empty()) {
+                lock.unlock();
+                output.reset();
+                current = 0;
+                continue;
+            }
+            auto sample = std::move(pending.front());
+            pending.pop_front();
+            lock.unlock();
+            try {
+                if (sample.recording != current) {
+                    current = sample.recording;
+                    output.emplace(current, sample.origin, sample.world, sample.seq - 1);
+                }
+                output->append(sample.batch, sample.now, sample.frame, sample.observation,
+                               sample.attempt ? Command::lifetimeUs : 0);
+            } catch (...) {
+                lock.lock();
+                failed = true;
+                pending.clear();
+                lock.unlock();
+                report(sample, "WRITE_FAILED");
+                return;
+            }
+        }
+    }
+public:
+    explicit Recorder(Log& journal) : log(journal), writer([this](std::stop_token stop) { drain(stop); }) {}
+
+    void finish() {
+        std::lock_guard lock(mutex);
+        active = 0;
+        changed.notify_one();
+    }
+
+    Id submit(Sample sample) {
+        std::unique_lock lock(mutex);
+        if (failed) return 0;
+        if (!active) active = monoUs();
+        sample.recording = active;
+        if (pending.size() >= 4) {
+            active = 0;
+            failed = true;
+            lock.unlock();
+            report(sample, "RECORDING_BACKLOG");
+            return 0;
+        }
+        pending.push_back(std::move(sample));
+        changed.notify_one();
+        return active;
+    }
+};
+
 // A slow frame can queue several physics steps together. Check every gap
 // within the current attempt, including the time since the newest sample.
 static bool lowRate(Id attempt, Id previous, const std::deque<Telemetry>& batch) {
@@ -41,9 +127,9 @@ Monitor::Monitor(Log& log, DWORD game) : parking(log), worker([this, &log, game]
         const Site* selected{};
         const Site* released{};
         Survey survey;
-        std::optional<Recording> recording;
-        Id recordingId{};
+        std::optional<Recorder> recorder;
         bool record = enabled(L"DOCKPILOT_RECORD");
+        if (record) recorder.emplace(log);
         const bool observe = enabled(L"DOCKPILOT_OBSERVE");
         Id suspended{};
         Id seq{}, lastLog{}, lastAttempt{};
@@ -62,8 +148,7 @@ Monitor::Monitor(Log& log, DWORD game) : parking(log), worker([this, &log, game]
             auto attempt = parking.attempt();
             if (record && attempt && attempt != suspended && lowRate(attempt, latest.captured, batch)) {
                 suspended = attempt;
-                recording.reset();
-                recordingId = 0;
+                recorder->finish();
                 log.record("recording.suspended", "LOW_RATE", attempt);
             }
             if (!batch.empty()) latest = batch.back();
@@ -78,24 +163,13 @@ Monitor::Monitor(Log& log, DWORD game) : parking(log), worker([this, &log, game]
                 survey = {};
                 if (selected && selected->world) log.record("profile.released", "", lastAttempt);
                 selected = site;
-                recording.reset();
-                recordingId = 0;
+                if (record) recorder->finish();
                 if (site) {
                     try {
                         survey = Survey(*site, latest);
                         if (site->world) log.record("profile.loaded", "", attempt);
                     }
                     catch (...) { log.record("profile.invalid", "INVALID_PROFILE", attempt); }
-                }
-            }
-            if (recordingEnabled && !recording && latest.captured) {
-                try {
-                    auto id = monoUs();
-                    recording.emplace(id, survey.origin, selected ? selected->world : 0, seq);
-                    recordingId = id;
-                } catch (...) {
-                    record = false;
-                    log.record("recording.failed", "WRITE_FAILED");
                 }
             }
             auto& [origin, observer, world, response] = survey;
@@ -110,6 +184,12 @@ Monitor::Monitor(Log& log, DWORD game) : parking(log), worker([this, &log, game]
             obs.mask.release();
             auto vision = monoUs() - now;
             ++seq;
+            Id recordingId{};
+            if (recordingEnabled && latest.captured) {
+                recordingId = recorder->submit({attempt, seq, now, origin, selected ? selected->world : 0,
+                                                std::move(batch), frame, obs});
+                if (!recordingId) record = false;
+            }
             bool changed = seq == 1 || attempt != lastAttempt ||
                 obs.reason != previous.reason || obs.accepted != previous.accepted ||
                 (attempt && obs.sample.parked != previous.sample.parked) ||
@@ -140,14 +220,6 @@ Monitor::Monitor(Log& log, DWORD game) : parking(log), worker([this, &log, game]
                                          response, world.calibratedView(), changed ? ObservationData{} : std::move(data),
                                          site ? site->folder : fs::path{}, failure);
             if (changed) log.record("observation", "", attempt, {}, std::move(data));
-            if (recording) {
-                try { recording->append(batch, now, frame, obs, commandWindowUs); }
-                catch (...) {
-                    recording.reset();
-                    record = false;
-                    log.record("recording.failed", "WRITE_FAILED");
-                }
-            }
         }
     } catch (...) {
         log.record("observation.failed", "OBSERVER_ERROR");

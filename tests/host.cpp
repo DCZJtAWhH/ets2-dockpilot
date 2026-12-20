@@ -569,6 +569,7 @@ int main(int argc, char** argv) try {
     wchar_t record[2]{};
     bool slowFrame = scenario == "parking_slow_frame" || scenario == "parking_slow_start";
     bool recording = scenario == "record" || scenario == "parking_record" || slowFrame ||
+        scenario == "parking_slow_disk" || scenario == "parking_record_failure" ||
         scenario == "parking_low_rate" || (scenario == "exercise" &&
         GetEnvironmentVariableW(L"DOCKPILOT_TEST_RECORD", record, 2) == 1 && record[0] == '1');
     CHECK(SetEnvironmentVariableW(L"DOCKPILOT_RECORD", recording ? L"1" : L"0"));
@@ -578,6 +579,7 @@ int main(int argc, char** argv) try {
     if (scenario == "parking_catalog" || scenario == "parking_preload" || scenario == "parking_unwritable" ||
         scenario == "parking_record" || scenario == "parking_changed" || scenario == "parking_build") catalog(root, scenario);
     else if (simulatedView) calibrated(root / "DockPilot" / "profile");
+    if (scenario == "parking_record_failure") std::ofstream(root / "DockPilot" / "recordings") << "blocked";
     if (scenario == "parking_unverified") simulatedView = false;
     bool simulation = parking || scenario == "takeover" || scenario == "exercise" ||
                       scenario == "duplicate" || scenario == "interruption";
@@ -694,6 +696,19 @@ int main(int argc, char** argv) try {
                 });
                 CHECK(sample("X", out) == dp::Output{});
                 CHECK(messages.find("takeover.player EXIT") != std::string::npos);
+            } else if (scenario == "parking_record_failure") {
+                exitOnIntrusion(signals, startReverse());
+            } else if (scenario == "parking_slow_disk") {
+                auto out = startReverse();
+                ImageSignal slowDisk{children().at(0), L"slow-disk"};
+                slowDisk.set();
+                eventually([&] {
+                    out = sample("Z", out, -1);
+                    CHECK(out.throttle && !out.brake);
+                    return readLogs(root, "core-").find("RECORDING_BACKLOG") != std::string::npos;
+                });
+                exitOnIntrusion(signals, out);
+                slowDisk.set(false);
             } else if (scenario == "parking_record" || scenario == "parking_low_rate" || scenario == "parking_changed") {
                 auto out = startReverse();
                 if (scenario == "parking_changed") {

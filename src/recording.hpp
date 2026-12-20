@@ -3,6 +3,9 @@
 #include "evidence.hpp"
 #include <fstream>
 #include <opencv2/imgcodecs.hpp>
+#ifdef DOCKPILOT_FAKE_CAPTURE
+#include "parking_signals.hpp"
+#endif
 
 namespace dp {
 inline WorldModel loadWorld(Origin origin, const fs::path& folder) {
@@ -72,6 +75,10 @@ public:
         output.write(reinterpret_cast<const char*>(&frame.captured), sizeof(frame.captured));
         output.write(reinterpret_cast<const char*>(&bytes), sizeof(bytes));
         if (bytes) output.write(reinterpret_cast<const char*>(png.data()), bytes);
+#ifdef DOCKPILOT_FAKE_CAPTURE
+        ImageSignal slowDisk{GetCurrentProcessId(), L"slow-disk"};
+        eventually([&] { return !slowDisk.visible(); });
+#endif
         output.flush();
     }
 };

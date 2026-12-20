@@ -231,7 +231,8 @@ public:
         std::string_view event = name;
         const size_t stream = event == "control.request" ? 0 : event == "input.applied" ? 1 :
                               event == "input.feedback" ? 2 : nextDetail.size();
-        const bool sample = event == "heartbeat" || !observation.fields.empty() || stream < nextDetail.size();
+        const bool sample = event == "heartbeat" || event == "observation" || event == "maneuver" ||
+                            stream < nextDetail.size();
         if (queue.size() >= (sample ? 112u : 128u)) {
             ++dropped;
             return;
