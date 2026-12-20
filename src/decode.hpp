@@ -195,6 +195,9 @@ inline Row decode(std::string_view line, std::string_view run) {
              L"margin_m", L"recoverable_rad", L"hard_rad", L"reference_articulation_rad", L"reference_steer_rad",
              L"reference_truck_x_m", L"reference_truck_y_m", L"reference_truck_rad",
              L"reference_trailer_x_m", L"reference_trailer_y_m", L"reference_trailer_rad",
+             L"plan_observation_id", L"plan_captured_us", L"plan_articulation_rad",
+             L"plan_truck_x_m", L"plan_truck_y_m", L"plan_truck_rad",
+             L"plan_trailer_x_m", L"plan_trailer_y_m", L"plan_trailer_rad",
              L"speed_mps", L"gear", L"steering", L"brake", L"throttle", L"issued_us", L"expires_us",
              L"target_steering", L"target_throttle", L"target_brake", L"direction"},
             {L"saturated", L"stop", L"parking_brake", L"connected"});

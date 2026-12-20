@@ -106,12 +106,12 @@ class ParkingSession {
                 drive.emplace(work.response, std::move(search));
             }
             auto decision = drive->next(work.instance, attempt, 0, work.sample, work.scene,
-                                        double(monoUs() - work.captured) / 1e6, countdown, obstruction);
+                                        double(monoUs() - work.captured) / 1e6, countdown, obstruction, work.observation);
             if (std::string_view(decision.reason) == "ALIGNED") {
                 if (!aligned) aligned = work.captured;
                 decision.command.stop = false;
                 if (work.captured - aligned >= 750000) {
-                    if (!adjusted && drive->refine(work.scene, work.sample)) {
+                    if (!adjusted && drive->refine(work.scene, work.sample, work.observation, decision)) {
                         decision.reason = "REFINING";
                         adjusted = true;
                     } else {
@@ -122,6 +122,9 @@ class ParkingSession {
             } else aligned = 0;
             lock.lock();
             if (active.grant != attempt || active.instance != work.instance || stopping()) continue;
+            // A newer frame can supersede this hold before the pipe polls the result.
+            if (decision.planStart.observation == work.observation && !work.evidence.fields.empty())
+                log.record("observation", "", attempt, {}, std::exchange(work.evidence, {}));
             if (decision.blockedSince) active.blocked(decision.blockedSince);
             if (decision.command.stop) {
                 stop(decision.reason);

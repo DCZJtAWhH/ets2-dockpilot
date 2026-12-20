@@ -4,6 +4,7 @@
 #include "files.hpp"
 #include "maneuver_log.hpp"
 #include "parking.hpp"
+#include "evidence.hpp"
 #include <limits>
 
 using namespace dp;
@@ -88,7 +89,7 @@ struct Attempt {
         rig.articulation = wrap(rig.truck.angle - rig.trailer.angle);
         if (std::abs(t.speedMps) > .02) CHECK(std::abs(rig.articulation) < v.hard);
         CHECK(clearance(scene, scene.rig) > stoppingDistance(scene.vehicle, t.speedMps, age));
-        auto decision = drive.next(42, guard.authorization(), ++seq, t, scene, age, display);
+        auto decision = drive.next(42, guard.authorization(), ++seq, t, scene, age, display, 0, t.captured);
         auto round = decision.command.status.resumeRound;
         if (round != display.round) display = {round, t.captured};
         if (decision.tracking) overshoot = std::max(overshoot, decision.tracking->overshoot);
@@ -103,6 +104,54 @@ struct Attempt {
 
 #include "placements.hpp"
 int main(int argc, char** argv) try {
+    if (argc > 1 && std::string_view(argv[1]) == "superseded") {
+        Source source{18, 42, "core"};
+        Files sink(source);
+        std::atomic<bool> observed{};
+        Log log([&](std::string_view line) {
+            if (line.find(R"("event":"observation")") != line.npos) observed = true;
+            return sink(line);
+        }, source);
+        ParkingSession session(log);
+        Attempt a;
+        Observation obs{a.t, 0};
+        obs.sample.geometry.build = {"1.62.0.65535"};
+        obs.view = 1;
+        obs.inspected = true;
+        obs.reason = "marker";
+        obs.profileVersion = 7;
+        a.scene.available = 2;
+        Response response{1, {-.6, -.3, 0., .3, .6}, .175};
+        Message request{.instance = 42, .attempt = monoUs()};
+        auto poll = [&] {
+            ++request.seq;
+            return session.update(request);
+        };
+        auto observe = [&](Id id) {
+            auto now = obs.sample.captured = monoUs();
+            obs.rig = a.scene.rig;
+            session.observe(request.attempt, id, obs, now, a.scene, response, 1,
+                            {evidence(id, obs, Frame{now}, a.scene), 0}, {}, "INVALID_PROFILE");
+        };
+        CHECK(poll().status.phase == Phase::checking);
+        observe(1);
+        CHECK(poll().status.phase == Phase::ready);
+        request.authorization = request.attempt;
+        request.released = true;
+        CHECK(poll().status.phase == Phase::planning);
+        observe(2);
+        // Withhold the next poll until a fresher pose supersedes the planning hold.
+        eventually([&] { return observed.load(); });
+        a.place({7.95, 0, 0}, 0);
+        observe(3);
+        eventually([&] {
+            auto c = poll();
+            CHECK(!c.stop);
+            return c.direction == -1;
+        });
+        std::cout << request.seq;
+        return 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "handover") {
         Log log([](std::string_view) { return true; }, {17, 42, "core"});
         ParkingSession session(log);
@@ -191,6 +240,7 @@ int main(int argc, char** argv) try {
         auto exhausted = late.drive.next(42, start, 1, late.t, late.scene, .062507, {});
         CHECK(exhausted.command.stop && std::string_view(exhausted.reason) == "EXPIRED");
         CHECK(!exhausted.remainingUs && !exhausted.plan);
+        CHECK(!exhausted.planStart.observation && !exhausted.planStart.captured);
         for (double age : {-1., .21, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
             Attempt invalid;
             auto rejected = invalid.drive.next(42, start, 1, invalid.t, invalid.scene, age, {});
@@ -349,6 +399,8 @@ int main(int argc, char** argv) try {
                                         timely.t, timely.scene, .019, timely.display);
         CHECK(resume.command.direction == -1 && !resume.command.stop);
         CHECK(resume.command.expires == firstBlock + 15000000);
+        CHECK(resume.planStart.captured > firstBlock && resume.planStart.captured < late.display.shown);
+        CHECK(resume.planStart.observation == resume.planStart.captured);
         // The full notice elapsed on this frame, but its 20 ms age uses up the 15 s wait.
         late.step();
         CHECK(!late.guard.authorization() && late.output.brake == 1);
