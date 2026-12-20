@@ -40,7 +40,7 @@ function Write-Attempt([int]$Id, $Result, $Reason, $Depot, $Debug = $false, $Gap
         if ($Result -ne 'rejected') {
             New-Event authorization.granted 1200 @{authorization_id=$Id}
             New-Event observation 1240 @{observation_id=7;captured_us=1220;frame_us=1230;job_id=$Job
-                target_id=1;world_version=5} core
+                target_id=1;world_version=5;depot_id=$Depot;rig_id=77} core
             New-Event maneuver 1270 @{command_id=6;authorization_id=$Id;observation_id=7;captured_us=1220
                 issued_us=1260;plan_id=4;planning_us=320;retries=2;overshoot_m=0} core
             New-Event control.request 1300 @{command_id=6;authorization_id=$Id;captured_us=1250} core
@@ -91,6 +91,29 @@ if ($group.observation_to_apply_us.count -ne 2 -or $group.observation_to_apply_u
 if ($group.max_overshoot_m.count -ne 2 -or $group.max_overshoot_m.p50 -ne 0 -or $group.max_overshoot_m.max -ne .12) {
     throw 'Expected the largest measured segment overshoot per attempt, including zero'
 }
+$path = "$exports/3.jsonl"
+$original = Get-Content $path
+foreach ($change in 'depot_id','rig_id','legacy','viewChange') {
+    $expected = if ($change -in 'legacy','viewChange') { 'completed' } else { 'unknown' }
+    $original | ConvertFrom-Json | ForEach-Object {
+        if ($_.event -eq 'observation') {
+            if ($change -eq 'legacy') {
+                $_.data.PSObject.Properties.Remove('depot_id')
+                $_.data.PSObject.Properties.Remove('rig_id')
+            } elseif ($change -eq 'viewChange' -and $_.mono_us -eq 1100) {
+                $_ | ConvertTo-Json -Compress
+                $_.mono_us = $_.seq = 1150
+                $_.data = @{visual_reason='view_changed'}
+            } elseif ($change -in 'depot_id','rig_id' -and $_.data.observation_id -eq 7) {
+                $_.data.PSObject.Properties.Remove($change)
+            }
+        }
+        $_ | ConvertTo-Json -Compress
+    } | Set-Content $path -Encoding Ascii
+    $group = (& $tool -Exports $exports | ConvertFrom-Json).groups | Where-Object debug_recording -eq $true
+    if ($group.$expected -ne 1) { throw "Expected $expected for target profile change ($change)" }
+}
+$original | Set-Content $path -Encoding Ascii
 Write-Attempt 5 incomplete CORE_LOST 30
 $protection = (& $tool -Exports $exports | ConvertFrom-Json).groups | Where-Object depot_id -eq 30
 if ($null -ne $protection.request_to_apply_us -or $null -ne $protection.observation_to_apply_us) {
