@@ -104,11 +104,17 @@ $sequence = 0
         $row.reason_code = if ($sequence -gt 2) { 'BRAKE' } else { '' }
         $row | Add-Member -NotePropertyName sim_time -NotePropertyValue $sequence
         $row.data | Add-Member -NotePropertyName authorization_id -NotePropertyValue 55
-        $row | ConvertTo-Json -Compress
+        if ($sequence -eq 3) {
+            $row.data | Add-Member -NotePropertyName context -NotePropertyValue @(
+                @{ seq=2; mono_us=2; speed_mps=.25; path='PRIVATE'; screenshot='PRIVATE' }
+            )
+        }
+        $row | ConvertTo-Json -Compress -Depth 5
     } | Set-Content -LiteralPath (Join-Path $folder 'plugin-456-0.jsonl') -Encoding Ascii
 $raw = & .\dockpilot-diag.exe export 123 55
 $trace = $raw | ConvertFrom-Json
-if ($trace[-1].result -ne 'takeover' -or $trace[-1].gaps -ne 0 -or $raw -match 'PRIVATE') {
+if ($trace[-1].result -ne 'takeover' -or $trace[-1].gaps -ne 0 -or
+    $trace[2].data.context[0].speed_mps -ne .25 -or $raw -match 'PRIVATE') {
     throw 'wrong takeover outcome or leaked private data'
 }
 
@@ -140,6 +146,11 @@ foreach ($request in ($attempt | Where-Object event -eq 'control.request')) {
 }
 $feedback = $attempt | Where-Object { $_.event -eq 'input.feedback' -and $_.data.command_id }
 if (!$feedback -or !($attempt.event -contains 'safety.parked')) { throw 'missing subsequent telemetry' }
+$end = $attempt | Where-Object event -eq 'authorization.revoked'
+if (($attempt | Where-Object { $_.data.context }) -or
+    ($feedback | Where-Object { $_.mono_us -gt $end.mono_us -and $null -eq $_.data.speed_mps })) {
+    throw 'Routine test stop should keep protection detail without fault history'
+}
 foreach ($name in 'control.request','input.applied','input.feedback') {
     $events = @($attempt | Where-Object event -eq $name)
     $withDetails = @($events | Where-Object { $null -ne $_.data.speed_mps })
@@ -151,12 +162,50 @@ foreach ($name in 'control.request','input.applied','input.feedback') {
 $run = Get-ControlRun 'interruption'
 $fault = & .\dockpilot-diag.exe export $run.Name | ConvertFrom-Json
 $last = $fault | Where-Object event -eq 'safety.last_input'
+$details = & .\dockpilot-diag.exe export $run.Name $last.attempt_id | ConvertFrom-Json
+$revoke = $details | Where-Object event -eq 'authorization.revoked'
+$before = $revoke.data.context
+foreach ($name in 'input.applied','input.feedback') {
+    $missing = @($details | Where-Object { $_.event -eq $name -and $_.data.captured_us -and
+        $null -eq $_.data.speed_mps -and $_.mono_us -lt $revoke.mono_us })
+    if (!$missing.Count) { throw "Expected sparse $name before disconnect" }
+    $saved = $before | Where-Object { $_.seq -eq $missing[-1].seq }
+    if ($saved.speed_mps -ne .5 -or $saved.target_throttle -le 0 -or
+        $saved.captured_us -ne $missing[-1].data.captured_us -or $saved.command_id -ne $missing[-1].data.command_id) {
+        throw "Missing pre-disconnect $name evidence"
+    }
+}
 $later = $fault | Where-Object { $_.event -eq 'input.feedback' -and $_.mono_us -gt $last.mono_us }
 if (!$last.data.command_id -or $last.data.target_throttle -le 0 -or !($later.data.brake -contains 1)) {
     throw 'missing pre-disconnect input or protection feedback'
 }
 if (!($fault.event -contains 'bindings.checked') -or !($fault.reason_code -contains 'INVALID_BINDINGS')) {
     throw 'missing binding check evidence'
+}
+
+$run = Get-ControlRun 'parking_lost_prompt'
+$lost = & .\dockpilot-diag.exe export $run.Name | ConvertFrom-Json
+$failure = $lost | Where-Object { $_.event -eq 'control.request' -and $_.reason_code -eq 'UNCONFIRMED' } |
+    Select-Object -First 1
+$trace = & .\dockpilot-diag.exe export $run.Name $failure.attempt_id | ConvertFrom-Json
+$context = @($trace | Where-Object process -eq 'core' | ForEach-Object { if ($_.data.context) { $_.data.context } })
+if (!$context.Count -or $context.Count -gt 24 -or !($context | Where-Object target_throttle -gt 0)) {
+    throw 'Missing or excessive request history after loss of the parking prompt'
+}
+foreach ($sample in $context) {
+    $command = @($trace | Where-Object { $_.event -eq 'control.request' -and $_.seq -eq $sample.seq })
+    if ($command.Count -ne 1 -or $command[0].data.command_id -ne $sample.command_id -or
+        $command[0].mono_us -ne $sample.mono_us -or $null -ne $command[0].data.speed_mps -or
+        $sample.mono_us -gt $failure.mono_us -or $failure.mono_us - $sample.mono_us -gt 1000000) {
+        throw 'Fault history must refer to a recent sparse request on the same attempt'
+    }
+}
+foreach ($trigger in ($lost | Where-Object { $_.data.context })) {
+    $local = $lost | Where-Object { $_.instance_id -eq $trigger.instance_id -and
+        $_.attempt_id -eq $trigger.attempt_id -and $_.seq -lt $trigger.seq }
+    foreach ($sample in $trigger.data.context) {
+        if ($local.seq -notcontains $sample.seq) { throw 'Fault history leaked into another attempt' }
+    }
 }
 
 $env:DOCKPILOT_TEST_RECORD = '1'

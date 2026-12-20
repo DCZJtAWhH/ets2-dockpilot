@@ -40,6 +40,7 @@ struct ObservationData {
 };
 
 struct ControlData {
+    static constexpr size_t contextLimit = 24;
     Id authorization{}, command{};
     Output output{};
     Telemetry sample{};
@@ -91,10 +92,11 @@ struct Row {
         Id job{}, world{}, bay{}, depot{}, rig{};
         bool operator==(const Target&) const = default;
     } target;
-    bool warning() const {
-        return !reason.empty() && reason != "COMPLETED" && reason != "ALIGNED" &&
-               reason != "RESUMING" && reason != "SUPERSEDED" && reason != "REVOKED";
+    static bool isWarning(std::string_view code) {
+        return !code.empty() && code != "COMPLETED" && code != "ALIGNED" &&
+               code != "RESUMING" && code != "SUPERSEDED" && code != "REVOKED";
     }
+    bool warning() const { return isWarning(reason); }
     std::string encode(std::string_view run) const {
         auto optionalText = [](const std::string& text) {
             return text.empty() ? "null" : std::format("\"{}\"", text);
@@ -141,6 +143,10 @@ struct Source {
 };
 
 class Log {
+    struct Sample {
+        Id seq{}, mono{};
+        ControlData evidence{};
+    };
     struct Event {
         const char* name;
         std::string reason;
@@ -161,9 +167,57 @@ class Log {
     Id failures{};
     std::atomic<bool> limited{};
     const bool recording = enabled(L"DOCKPILOT_RECORD");
+    // Writer-owned. Only fill in details omitted from the original events.
+    std::array<Sample, ControlData::contextLimit> recent{};
+    size_t cursor{};
+    Id sampledAttempt{};
     std::array<Id, 3> nextDetail{};
     Id protectionUntil{};
     std::thread writer;
+
+    static size_t streamIndex(std::string_view event) {
+        return event == "control.request" ? 0 : event == "input.applied" ? 1 :
+               event == "input.feedback" ? 2 : 3;
+    }
+
+    void attachContext(Event& item) {
+        std::string fields;
+        for (size_t i = cursor > recent.size() ? cursor - recent.size() : 0; i < cursor; ++i) {
+            const auto& prior = recent[i % recent.size()];
+            if (item.mono - prior.mono > 1000000) continue;
+            fields += fields.empty() ? R"(,"context":[)" : ",";
+            fields += std::format(R"({{"seq":{},"mono_us":{}{}}})", prior.seq, prior.mono, prior.evidence.fields());
+        }
+        if (!fields.empty()) item.observation.fields += fields + ']';
+        cursor = 0;
+    }
+
+    void sample(Event& item) {
+        if (recording || !item.attempt) return;
+        if (sampledAttempt != item.attempt) {
+            sampledAttempt = item.attempt;
+            protectionUntil = cursor = 0;
+            nextDetail = {};
+        }
+        std::string_view event = item.name;
+        if (event == "authorization.granted") nextDetail = {};
+        const bool revoked = event == "authorization.revoked";
+        const bool fault = (revoked || event == "control.request" || event == "maneuver") &&
+                           Row::isWarning(item.reason) && item.reason != "TEST_STOP";
+        if (revoked || fault) protectionUntil = item.mono + 2000000;
+        if (fault) attachContext(item);
+        const auto stream = streamIndex(event);
+        if (!item.control || stream == nextDetail.size()) return;
+        auto& evidence = *item.control;
+        const auto& out = evidence.output;
+        if (item.mono >= nextDetail[stream] || item.mono < protectionUntil ||
+            out.up || out.down || out.park || evidence.request.stop || !item.reason.empty()) {
+            nextDetail[stream] = item.mono + 200000;
+        } else {
+            if (evidence.sample.captured) recent[cursor++ % recent.size()] = {item.seq, item.mono, evidence};
+            evidence.detailed = false;
+        }
+    }
 
     std::string encode(const Event& e, Id lost, Id high) const {
         const auto& t = e.utc;
@@ -175,7 +229,7 @@ class Log {
         row.observation = e.observation;
         if (e.control) {
             row.control = true;
-            row.observation.fields = e.control->fields();
+            row.observation.fields += e.control->fields();
             if (e.control->sample.captured) row.observation.simulation = e.control->sample.sim;
         }
         if (row.event == "attempt.requested") {
@@ -194,10 +248,15 @@ class Log {
             auto item = std::move(queue.front());
             queue.pop_front();
             auto lost = dropped, high = peak;
+            bool prepared = false;
             for (;;) {
                 bool lastTry = stopping;
                 lock.unlock();
                 try {
+                    if (!prepared) {
+                        sample(item);
+                        prepared = true;
+                    }
                     limited = !write(encode(item, lost, high));
                 } catch (...) {
                     limited = true;
@@ -229,28 +288,13 @@ public:
         std::lock_guard lock(mutex);
         ++seq;
         std::string_view event = name;
-        const size_t stream = event == "control.request" ? 0 : event == "input.applied" ? 1 :
-                              event == "input.feedback" ? 2 : nextDetail.size();
         const bool sample = event == "heartbeat" || event == "observation" || event == "maneuver" ||
-                            stream < nextDetail.size();
+                            streamIndex(event) < nextDetail.size();
         if (queue.size() >= (sample ? 112u : 128u)) {
             ++dropped;
             return;
         }
         queue.push_back({name, reason, seq, attempt, connection, std::move(observation), control});
-        auto& item = queue.back();
-        if (event == "authorization.granted") {
-            protectionUntil = 0;
-            nextDetail = {};
-        }
-        if (event == "authorization.revoked") protectionUntil = item.mono + 2000000;
-        if (!recording && item.control && stream < nextDetail.size()) {
-            auto& evidence = *item.control;
-            const auto& out = evidence.output;
-            evidence.detailed = item.mono >= nextDetail[stream] || item.mono < protectionUntil ||
-                                out.up || out.down || out.park || evidence.request.stop || *reason;
-            if (evidence.detailed) nextDetail[stream] = item.mono + 200000;
-        }
         GetSystemTime(&queue.back().utc);
         peak = std::max<Id>(peak, queue.size());
         changed.notify_one();

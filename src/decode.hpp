@@ -54,6 +54,15 @@ inline std::string typedFields(const JsonObject& data, std::initializer_list<con
     return fields;
 }
 
+inline std::string controlFields(const JsonObject& data) {
+    return typedFields(data,
+        {L"phase_id", L"resume_seconds", L"view", L"requested_view",
+         L"authorization_id", L"command_id", L"captured_us", L"speed_mps", L"gear", L"steering",
+         L"brake", L"throttle", L"target_steering", L"target_throttle", L"target_brake",
+         L"direction", L"issued_us", L"expires_us"},
+        {L"parking_brake", L"connected", L"up", L"down", L"park", L"stop"});
+}
+
 inline std::string observationFields(const JsonObject& data) {
     auto fields = R"(,"source":"scs")" + typedFields(data,
         {L"available", L"subscribed", L"marker_threshold", L"profile_version", L"patch_threshold",
@@ -172,12 +181,7 @@ inline Row decode(std::string_view line, std::string_view run) {
              L"target_steering", L"target_throttle", L"target_brake", L"direction"},
             {L"saturated", L"stop", L"parking_brake", L"connected"});
     } else if (row.control) {
-        row.observation.fields = typedFields(data,
-            {L"phase_id", L"resume_seconds", L"view", L"requested_view",
-             L"authorization_id", L"command_id", L"captured_us", L"speed_mps", L"gear", L"steering",
-             L"brake", L"throttle", L"target_steering", L"target_throttle", L"target_brake",
-             L"direction", L"issued_us", L"expires_us"},
-            {L"parking_brake", L"connected", L"up", L"down", L"park", L"stop"});
+        row.observation.fields = controlFields(data);
     } else if (row.event == "observation") {
         row.observation.fields = observationFields(data);
         row.accepted = data.GetNamedBoolean(L"accepted", false);
@@ -190,6 +194,19 @@ inline Row decode(std::string_view line, std::string_view run) {
             row.clear = data.GetNamedString(L"world_reason", L"") == L"clear" && required > 0 &&
                 data.GetNamedNumber(L"available_m") > required;
         }
+    }
+    if (data.HasKey(L"context")) {
+        auto samples = data.GetNamedArray(L"context");
+        if (samples.Size() > ControlData::contextLimit) throw std::invalid_argument("oversized context");
+        auto& fields = row.observation.fields;
+        fields += R"(,"context":[)";
+        for (uint32_t i = 0; i < samples.Size(); ++i) {
+            auto sample = samples.GetObjectAt(i);
+            if (i) fields += ',';
+            fields += std::format(R"({{"seq":{},"mono_us":{}{}}})",
+                number(sample, L"seq"), number(sample, L"mono_us"), controlFields(sample));
+        }
+        fields += ']';
     }
     if (present(L"captured_us")) row.captured = number(data, L"captured_us");
     if (row.event == "control.request" && present(L"first_acceptance_us")) {
