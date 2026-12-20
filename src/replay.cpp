@@ -37,8 +37,6 @@ struct LoggedDecision {
         if (event.seq) throw std::invalid_argument("duplicate decision evidence");
         event = std::move(row);
         if (event.event == "observation" || data.GetNamedBoolean(L"stop", true)) return;
-        original.target.bay = loggedId(data, L"target_id").value_or(0);
-        original.target.world = loggedId(data, L"world_version").value_or(0);
         if (event.reason.empty()) {
             if (!initialPlan(data)) return;
             length = data.GetNamedNumber(L"path_m");

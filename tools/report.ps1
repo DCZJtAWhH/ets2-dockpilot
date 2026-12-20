@@ -181,6 +181,16 @@ function Read-Attempt($File) {
             }
         }
         foreach ($control in $events) {
+            if ($control.event -eq 'maneuver') {
+                if ($control.data.invalid_maneuver_identity) { $valid = $false }
+                foreach ($key in 'authorization_id','target_id','world_version') {
+                    $value = $control.data.$key
+                    $expected = if ($key -eq 'authorization_id') { $id } else { $accepted.data.$key }
+                    if ($null -ne $value -and ($value -is [bool] -or $value -is [string] -or $value -ne $expected)) {
+                        $valid = $false
+                    }
+                }
+            }
             if ($control.event -ne 'control.request') { continue }
             $reported = $control.data.first_acceptance_us
             if ($control.data.invalid_first_acceptance -or ($null -ne $reported -and

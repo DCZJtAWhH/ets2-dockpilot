@@ -155,7 +155,7 @@ inline Row decode(std::string_view line, std::string_view run) {
     if (json.GetNamedValue(L"attempt_id").ValueType() != winrt::Windows::Data::Json::JsonValueType::Null)
         row.attempt = number(json, L"attempt_id");
     row.control = data.HasKey(L"authorization_id");
-    if (present(L"authorization_id")) row.authorization = number(data, L"authorization_id");
+    if (row.event != "maneuver" && present(L"authorization_id")) row.authorization = number(data, L"authorization_id");
     if (row.event == "observation" || row.control) {
         if (json.GetNamedValue(L"sim_time").ValueType() != winrt::Windows::Data::Json::JsonValueType::Null)
             row.observation.simulation = number(json, L"sim_time");
@@ -166,15 +166,32 @@ inline Row decode(std::string_view line, std::string_view run) {
     if (row.event == "recording.failed") {
         row.observation.fields = typedFields(data, {L"observation_id"}, {});
     } else if (row.event == "maneuver") {
-        row.observation.fields = typedFields(data,
-            {L"authorization_id", L"command_id", L"captured_us", L"observation_id", L"plan_id",
+        // Do not drop a contradictory decision when a supplied ID is malformed.
+        auto identity = [&](const wchar_t* key, Id& id) {
+            if (!data.HasKey(key)) return;
+            using Type = winrt::Windows::Data::Json::JsonValueType;
+            auto value = data.GetNamedValue(key);
+            if (value.ValueType() != Type::Null) {
+                const auto n = value.ValueType() == Type::Number ? value.GetNumber() : 0.;
+                if (counter(n) && n > 0) id = static_cast<Id>(n);
+                else row.invalidManeuverIdentity = true;
+            }
+            row.observation.fields += std::format(R"(,"{}":{})", winrt::to_string(key),
+                id ? std::to_string(id) : "null");
+        };
+        identity(L"authorization_id", row.authorization);
+        identity(L"target_id", row.target.bay);
+        identity(L"world_version", row.target.world);
+        if (row.invalidManeuverIdentity) row.observation.fields += R"(,"invalid_maneuver_identity":true)";
+        row.observation.fields += typedFields(data,
+            {L"command_id", L"captured_us", L"observation_id", L"plan_id",
              L"search_stage", L"planning_us", L"nodes", L"collision_rejects", L"fold_rejects", L"pruned",
              L"path_m", L"changes", L"segment", L"minimum_m", L"retries", L"progress_m",
              L"target_longitudinal_m", L"target_lateral_m", L"target_heading_rad", L"articulation_rad",
              L"lateral_m", L"heading_rad", L"articulation_error_rad", L"overshoot_m", L"reference_mps",
-             L"age_us", L"world_version", L"remaining_us", L"resume_us", L"saturation_us",
+             L"age_us", L"remaining_us", L"resume_us", L"saturation_us",
              L"truck_x_m", L"truck_y_m", L"truck_rad", L"trailer_x_m", L"trailer_y_m", L"trailer_rad",
-             L"target_id", L"target_x_m", L"target_y_m", L"target_rad", L"available_m", L"required_m",
+             L"target_x_m", L"target_y_m", L"target_rad", L"available_m", L"required_m",
              L"margin_m", L"recoverable_rad", L"hard_rad", L"reference_articulation_rad", L"reference_steer_rad",
              L"reference_truck_x_m", L"reference_truck_y_m", L"reference_truck_rad",
              L"reference_trailer_x_m", L"reference_trailer_y_m", L"reference_trailer_rad",

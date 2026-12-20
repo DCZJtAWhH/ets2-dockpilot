@@ -142,6 +142,9 @@ int timeline(std::string_view run, Id attempt) {
             status.motion = row.captured;
         }
         if (row.process == "core" && row.event == "observation") status.observe(row);
+        if (row.event == "maneuver" &&
+            (row.invalidManeuverIdentity || (row.target.bay && row.target.bay != status.target.bay) ||
+             (row.target.world && row.target.world != status.target.world))) status.conflict = true;
         if (row.invalidAcceptance) status.conflict = true;
         if (row.reportedAcceptance) {
             if (status.reportedAcceptance && status.reportedAcceptance != row.reportedAcceptance)
