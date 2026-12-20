@@ -1,5 +1,5 @@
 #include "monitor.hpp"
-#include "recording.hpp"
+#include "catalog.hpp"
 #ifdef DOCKPILOT_FAKE_CAPTURE
 #include "parking_capture.hpp"
 #else
@@ -22,50 +22,83 @@ Monitor::Monitor(Log& log, DWORD game) : parking(log), worker([this, &log, game]
     try {
         JsonApartment apartment;
         GameCapture capture(game);
-        Calibration calibration;
-        try { calibration = loadCalibration(); }
+        std::optional<Catalog> catalog;
+        try { catalog.emplace(); }
         catch (...) { log.record("profile.invalid", "INVALID_PROFILE"); }
-        Observer observer(calibration.origin, std::move(calibration.profile));
-        WorldModel world;
-        try { world = loadWorld(calibration.origin); }
-        catch (...) { log.record("profile.invalid", "INVALID_PROFILE"); }
-        std::optional<Response> response;
-        try { response = parkingProfile(); }
-        catch (...) { log.record("profile.invalid", "INVALID_PROFILE"); }
+        const Site* selected{};
+        const Site* released{};
+        Survey survey;
         std::optional<Recording> recording;
         Id recordingId{};
-        if (enabled(L"DOCKPILOT_RECORD")) {
-            try {
-                Id id = monoUs();
-                recording.emplace(id, calibration.origin);
-                recordingId = id;
-            } catch (...) { log.record("recording.failed", "WRITE_FAILED"); }
-        }
-        const bool observeWindow = recording.has_value() || enabled(L"DOCKPILOT_OBSERVE");
-        Id seq{}, lastLog{};
+        bool record = enabled(L"DOCKPILOT_RECORD");
+        const bool observe = enabled(L"DOCKPILOT_OBSERVE");
+        Id suspended{};
+        Id seq{}, lastLog{}, lastAttempt{};
         Observation previous{};
         std::string_view lastReason;
         Id lastTarget{};
         size_t lastMoving{}, lastUnknown{}, lastCount{};
         Telemetry latest;
         while (!stop.stop_requested()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(34));
+            std::this_thread::sleep_for(std::chrono::milliseconds(lastAttempt || observe || record ? 34 : 100));
             std::deque<Telemetry> batch;
             {
                 std::lock_guard lock(mutex);
                 batch.swap(pending);
             }
-            if (!batch.empty()) latest = batch.back();
             auto attempt = parking.attempt();
+            if (record && attempt && attempt != suspended && latest.captured >= attempt &&
+                monoUs() - latest.captured > 66667 && (batch.empty() || batch.front().captured - latest.captured > 66667)) {
+                suspended = attempt;
+                recording.reset();
+                recordingId = 0;
+                log.record("recording.suspended", "LOW_RATE", attempt);
+            }
+            if (!batch.empty()) latest = batch.back();
+            const bool recordingEnabled = record && (!attempt || attempt != suspended);
+            const bool observeWindow = observe || recordingEnabled;
+            auto [site, failure] = catalog && latest.captured ? catalog->match(latest) : Catalog::Selection{};
+            if (site && !site->world && !attempt && !observeWindow) site = nullptr;
+            if (attempt || site != released) released = nullptr;
+            if (!attempt && lastAttempt && !observeWindow) released = selected;
+            if (site == released) site = nullptr;
+            if (site != selected) {
+                survey = {};
+                if (selected && selected->world) log.record("profile.released", "", lastAttempt);
+                selected = site;
+                recording.reset();
+                recordingId = 0;
+                if (site) {
+                    try {
+                        survey = Survey(*site, latest);
+                        if (site->world) log.record("profile.loaded", "", attempt);
+                    }
+                    catch (...) { log.record("profile.invalid", "INVALID_PROFILE", attempt); }
+                }
+            }
+            if (recordingEnabled && !recording && latest.captured) {
+                try {
+                    auto id = monoUs();
+                    recording.emplace(id, survey.origin, selected ? selected->world : 0);
+                    recordingId = id;
+                } catch (...) {
+                    record = false;
+                    log.record("recording.failed", "WRITE_FAILED");
+                }
+            }
+            auto& [origin, observer, world, response] = survey;
             auto frame = capture.poll((observeWindow || (attempt && response)) && latest.job &&
                                       !latest.paused && monoUs() - latest.captured < 200000);
-            if (batch.empty() && !frame.captured) continue;
+            if (batch.empty() && !frame.captured && attempt == lastAttempt) continue;
             for (const auto& t : batch) observer.push(t);
             auto now = monoUs();
             auto obs = observer.observe(frame, now);
             auto scene = world.observe(obs, frame);
+            obs.mask.release();
+            auto vision = monoUs() - now;
             ++seq;
-            bool changed = seq == 1 || obs.reason != previous.reason || obs.accepted != previous.accepted ||
+            bool changed = seq == 1 || attempt != lastAttempt ||
+                obs.reason != previous.reason || obs.accepted != previous.accepted ||
                 (attempt && obs.sample.parked != previous.sample.parked) ||
                 scene.reason != lastReason || scene.targetId != lastTarget ||
                 scene.moving != lastMoving || scene.unknown != lastUnknown || scene.obstacles.size() != lastCount ||
@@ -76,8 +109,12 @@ Monitor::Monitor(Log& log, DWORD game) : parking(log), worker([this, &log, game]
             if (attempt || changed) {
                 auto sim = obs.sample.captured ? std::optional(obs.sample.sim) : std::nullopt;
                 data = {evidence(seq, obs, frame, scene), sim, recordingId};
+                if (site && site->world)
+                    data.fields += std::format(R"(,"depot_id":{},"rig_id":{})", site->depot, site->rig);
+                if (frame.captured) data.fields += std::format(R"(,"vision_us":{})", vision);
             }
             if (changed) {
+                lastAttempt = attempt;
                 lastReason = scene.reason;
                 lastTarget = scene.targetId;
                 lastMoving = scene.moving;
@@ -87,12 +124,14 @@ Monitor::Monitor(Log& log, DWORD game) : parking(log), worker([this, &log, game]
                 previous = obs;
             }
             if (attempt) parking.observe(attempt, seq, obs, frame.captured, std::move(scene),
-                                         response, world.calibratedView(), changed ? ObservationData{} : std::move(data));
+                                         response, world.calibratedView(), changed ? ObservationData{} : std::move(data),
+                                         site ? site->folder : fs::path{}, failure);
             if (changed) log.record("observation", "", attempt, {}, std::move(data));
             if (recording) {
                 try { recording->append(batch, now, frame, obs); }
                 catch (...) {
                     recording.reset();
+                    record = false;
                     log.record("recording.failed", "WRITE_FAILED");
                 }
             }

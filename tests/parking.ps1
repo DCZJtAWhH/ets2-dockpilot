@@ -1,7 +1,7 @@
 param([string]$Bin)
 $ErrorActionPreference = 'Stop'
 Set-Location $Bin
-$folder = & .\host.exe parking_complete
+$folder = & .\host.exe parking_catalog
 if ($LASTEXITCODE -ne 0) { throw 'Closed loop attempt failed' }
 $env:LOCALAPPDATA = Join-Path $Bin $folder
 $run = Get-ChildItem "$env:LOCALAPPDATA\DockPilot\logs" -Directory | Select-Object -First 1
@@ -9,6 +9,12 @@ $events = & .\dockpilot-diag.exe export $run.Name | ConvertFrom-Json
 $id = ($events | Where-Object event -eq 'attempt.requested' | Select-Object -First 1).attempt_id
 $raw = & .\dockpilot-diag.exe export $run.Name $id
 $trace = $raw | ConvertFrom-Json
+$request = $trace | Where-Object event -eq 'attempt.requested' | Select-Object -First 1
+$site = $trace | Where-Object { $_.event -eq 'observation' -and $_.attempt_id -eq $id -and
+    $_.data.depot_id -eq 105 -and $_.data.rig_id -eq 21 -and $_.data.world_version -eq 5 -and $_.data.vision_us -gt 0 }
+if (!$site -or $false -ne $request.data.debug_recording -or $request.data.job_id -ne 1) {
+    throw 'Missing attempt and performance dimensions'
+}
 if ($LASTEXITCODE -ne 0 -or !$id -or $trace[-1].result -ne 'completed' -or $trace[-1].gaps -ne 0 -or
     $trace[-1].first_anomaly -or $trace[-1].final_reason -ne 'COMPLETED') { throw 'Wrong completion summary' }
 $finished = @($trace | Where-Object event -eq 'attempt.finished')

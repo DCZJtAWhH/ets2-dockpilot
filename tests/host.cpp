@@ -328,15 +328,14 @@ void midFrameInterruption(bool delay) {
     CHECK(sample("X") == dp::Output{});
 }
 
-void calibrated(const fs::path& root) {
-    auto profile = root / "DockPilot" / "profile";
+void calibrated(const fs::path& profile, unsigned world = 1, int origin = 0) {
     fs::create_directories(profile);
-    std::ofstream(profile / "profile.txt") << "0 0 400 300 0 0 0 0 20 0 30 0 40 0 7";
+    std::ofstream(profile / "profile.txt") << origin << " 0 400 300 0 0 0 0 20 0 30 0 40 0 7";
     for (auto name : {"view1.png", "view2.png", "acceptance.png", "detach.png", "skip.png"}) {
         cv::Mat patch(8, 8, CV_8UC3, cv::Scalar::all(std::string_view(name) == "view1.png" ? 80 : 140));
         CHECK(cv::imwrite((profile / name).string(), patch));
     }
-    std::ofstream(profile / "world.txt") << R"(1 7 1.62.0.65535 city company truck trailer 0 0
+    std::ofstream(profile / "world.txt") << world << " 7 1.62.0.65535 city company truck trailer " << origin << R"( 0
 3.5 0.5 8 4 0
 0.6 0.8 0.12 0.15 0.85 1.15 0.1
 1 20000 0.35 0.5
@@ -351,7 +350,53 @@ void calibrated(const fs::path& root) {
 20 280 -18 -13
 80 80 80 8 2
 )";
-    std::ofstream(profile / "parking.txt") << "1 -0.6 -0.3 0 0.3 0.6 0.175";
+    std::ofstream(profile / "parking.txt") << world << " -0.6 -0.3 0 0.3 0.6 0.175";
+}
+
+void catalog(const fs::path& root, std::string_view scenario) {
+    auto folder = root / "calibration";
+    fs::create_directories(folder);
+    std::ofstream list(folder / "catalog.txt");
+    list << "DP1\n";
+    for (unsigned i = 1; i <= 5; ++i) {
+        int x = 500 - int(i) * 100;
+        calibrated(folder / std::to_string(i), i, x);
+        const char* build = scenario == "parking_build" ? "1.61.0.65535" : "1.62.0.65535";
+        list << i << " 7 " << i + 100 << " 21 " << build << " city company truck trailer keyboard 400 300 1 "
+             << x << " 0 20\n";
+    }
+}
+
+dp::Output startReverse() {
+    auto out = sample("Z", {}, -1);
+    eventually([&] {
+        out = sample("Z", out, -1);
+        return out.throttle > 0;
+    });
+    return out;
+}
+
+void preload(const fs::path& root) {
+    eventually([&] {
+        CHECK(sample("") == dp::Output{});
+        return readLogs(root, "core-").find("\"observation\"") != std::string::npos;
+    });
+    CHECK(readLogs(root, "core-").find("profile.loaded") == std::string::npos);
+    trailerX = -10.2;
+    eventually([&] {
+        CHECK(sample("") == dp::Output{});
+        return readLogs(root, "core-").find("profile.loaded") != std::string::npos;
+    });
+    CHECK(messages.find("authorization.granted") == std::string::npos);
+    CHECK(readLogs(root, "core-").find("\"view\":1") == std::string::npos);
+    auto out = startReverse();
+    CHECK(sample("X", out, -1) == dp::Output{});
+    eventually([&] {
+        CHECK(sample("") == dp::Output{});
+        return readLogs(root, "core-").find("profile.released") != std::string::npos;
+    });
+    auto log = readLogs(root, "core-");
+    CHECK(log.find("profile.loaded") == log.rfind("profile.loaded"));
 }
 
 void park(const fs::path& root, std::string_view scenario = "parking_complete") {
@@ -440,11 +485,7 @@ void stalePrompt(const fs::path& root) {
 }
 
 void interruptedView(const fs::path& root, std::string_view scene) {
-    auto out = sample("Z", {}, -1);
-    eventually([&] {
-        out = sample("Z", out, -1);
-        return out.throttle > 0;
-    });
+    auto out = startReverse();
     bool blocked = scene == "parking_blocked";
     auto signal = root / "DockPilot" / scene.substr(8);
     std::ofstream(signal).close();
@@ -504,13 +545,16 @@ int main(int argc, char** argv) try {
     CHECK(SetEnvironmentVariableW(L"DOCKPILOT_PROBE", scenario == "probe" ? L"1" : L"0"));
     if (scenario == "unwritable" || scenario == "no_frames") std::ofstream(root / "DockPilot") << "blocked";
     wchar_t record[2]{};
-    bool recording = scenario == "record" || (scenario == "exercise" &&
+    bool recording = scenario == "record" || scenario == "parking_record" ||
+        scenario == "parking_low_rate" || (scenario == "exercise" &&
         GetEnvironmentVariableW(L"DOCKPILOT_TEST_RECORD", record, 2) == 1 && record[0] == '1');
     CHECK(SetEnvironmentVariableW(L"DOCKPILOT_RECORD", recording ? L"1" : L"0"));
     auto plugin = root / "dockpilot.dll";
     parking = scenario.starts_with("parking_");
     bool simulatedView = parking && scenario != "parking_reject";
-    if (simulatedView) calibrated(root);
+    if (scenario == "parking_catalog" || scenario == "parking_preload" ||
+        scenario == "parking_record" || scenario == "parking_changed" || scenario == "parking_build") catalog(root, scenario);
+    else if (simulatedView) calibrated(root / "DockPilot" / "profile");
     if (scenario == "parking_camera") std::ofstream(root / "DockPilot" / "camera");
     if (scenario == "parking_unverified") simulatedView = false;
     bool simulation = parking || scenario == "takeover" || scenario == "exercise" ||
@@ -605,9 +649,32 @@ int main(int argc, char** argv) try {
         CHECK(inputInit(SCS_INPUT_VERSION_CURRENT, &input) == SCS_RESULT_ok);
         CHECK(device.input_count == 8);
         drive();
+        if (scenario == "parking_preload") trailerX = 900;
         CHECK(sample("") == dp::Output{});
-        if (simulatedView) {
-            if (scenario == "parking_camera") camera(root);
+        if (simulatedView && scenario != "parking_build") {
+            if (scenario == "parking_record" || scenario == "parking_low_rate" || scenario == "parking_changed") {
+                auto out = startReverse();
+                if (scenario == "parking_changed") {
+                    // Same job and bay number but a different depot with identical local coordinates.
+                    trailerX += 400;
+                    eventually([&] {
+                        out = sample("Z", out, -1);
+                        return out.brake == 1 && messages.find("authorization.revoked TARGET_CHANGED") != std::string::npos;
+                    });
+                    CHECK(!out.throttle && sample("X", out, -1) == dp::Output{});
+                } else if (scenario == "parking_low_rate") {
+                    // Low frame rate with input callbacks still inside the 160 ms deadline.
+                    std::ofstream(root / "DockPilot" / "blocked").close();
+                    Sleep(100);
+                    out = sample("Z", out, -1, -.1f);
+                    CHECK(out.brake == 1 && !out.throttle);
+                    Sleep(100);
+                    CHECK(sample("X", out, -1, -.1f) == dp::Output{});
+                    CHECK(messages.find("takeover.player EXIT") != std::string::npos);
+                    CHECK(readLogs(root, "core-").find("recording.suspended") != std::string::npos);
+                } else CHECK(sample("X", out, -1) == dp::Output{});
+            } else if (scenario == "parking_preload") preload(root);
+            else if (scenario == "parking_camera") camera(root);
             else if (scenario == "parking_old") stalePrompt(root);
             else if (scenario == "parking_blind" || scenario == "parking_blocked" || scenario == "parking_contact")
                 interruptedView(root, scenario);
@@ -622,11 +689,12 @@ int main(int argc, char** argv) try {
             return 0;
         }
         auto out = sample("Z");
+        const std::string reason = scenario == "parking_reject" ? "INVALID_PROFILE" :
+            scenario == "parking_build" ? "UNSUPPORTED_BUILD" : "UNSUPPORTED";
         eventually([&] {
             out = sample("Z", out);
             CHECK(!out.throttle && !out.steer && !out.park && !out.up && !out.down);
-            return messages.find(scenario == "parking_reject" ?
-                "attempt.finished INVALID_PROFILE" : "attempt.finished UNSUPPORTED") != std::string::npos;
+            return messages.find("attempt.finished " + reason) != std::string::npos;
         });
         CHECK(out == dp::Output{});
         CHECK(messages.find("authorization.granted") == std::string::npos);
@@ -635,8 +703,7 @@ int main(int argc, char** argv) try {
         shutdown();
         FreeLibrary(dll);
         eventually([] { return children().empty(); });
-        CHECK(readLogs(root, "core-").find(scenario == "parking_reject" ?
-              "INVALID_PROFILE" : "UNSUPPORTED") != std::string::npos);
+        CHECK(readLogs(root, "core-").find(reason) != std::string::npos);
         return 0;
     }
     if (simulation) {

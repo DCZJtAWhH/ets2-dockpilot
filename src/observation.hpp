@@ -35,6 +35,7 @@ struct Observation {
     std::array<cv::Point2f, 4> outline{}; // Front pair first. Not part of the recording layout.
     std::string_view prompt = "none";
     bool inspected{}, accepted{};
+    cv::Mat mask{}; // Used by occupancy only for this observation.
 };
 struct Frame {
     Id captured{};
@@ -57,7 +58,8 @@ inline cv::Mat markerMask(const cv::Mat& image) {
 
 // Rectify each outline. Only an asymmetric end marking resolves the 180 degree ambiguity.
 inline std::string_view locate(const cv::Mat& image, Observation& result) {
-    auto mask = markerMask(image);
+    result.mask = markerMask(image);
+    const auto& mask = result.mask;
     std::vector<std::vector<cv::Point>> contours;
     cv::findContours(mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
     for (auto& contour : contours) {

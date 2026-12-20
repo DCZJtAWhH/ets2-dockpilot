@@ -85,6 +85,7 @@ class Display {
     }
     static std::wstring_view explain(std::string_view reason) {
         if (reason == "INVALID_PROFILE") return L"缺少匹配的标定";
+        if (reason == "UNSUPPORTED_BUILD") return L"当前游戏版本尚未适配";
         if (reason == "UNSUPPORTED") return L"当前游戏与标定组合未经验证";
         if (reason == "NOT_RECOGNIZED") return L"游戏尚未认可停靠";
         if (reason == "CONTACT_RISK") return L"无法排除碰撞";
@@ -169,7 +170,7 @@ class Display {
                 }
             } else if (IsWindowVisible(window)) ShowWindow(window, SW_HIDE);
             rendered = valid ? now : 0;
-            MsgWaitForMultipleObjectsEx(0, nullptr, 50, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE);
+            MsgWaitForMultipleObjectsEx(0, nullptr, 100, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE);
         }
     }
 

@@ -1,6 +1,18 @@
 param([string]$Bin)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $Bin
+$site = & .\host.exe parking_record
+if ($LASTEXITCODE) { throw 'multi-depot recording failed' }
+$env:LOCALAPPDATA = Join-Path $Bin $site
+Copy-Item -LiteralPath '.\dockpilot-replay.exe' -Destination $site
+$recordings = Get-ChildItem -LiteralPath "$env:LOCALAPPDATA\DockPilot\recordings" -Filter '*.dpr'
+$frames = foreach ($file in $recordings) {
+    & "$site\dockpilot-replay.exe" replay $file.BaseName | ConvertFrom-Json
+    if ($LASTEXITCODE) { throw 'catalog replay failed' }
+}
+if (!($frames | Where-Object { $_.world_version -eq 5 -and $_.world_reason -eq 'clear' })) {
+    throw 'replay did not load the recorded depot'
+}
 $root = & .\host.exe record
 if ($LASTEXITCODE) { throw 'record host failed' }
 $env:LOCALAPPDATA = Join-Path $Bin $root

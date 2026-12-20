@@ -10,7 +10,7 @@ namespace dp {
 inline bool supported(const Telemetry& t, Id world, Id profile) {
     struct Combination { std::string_view build; Id world, profile; };
 #ifdef DOCKPILOT_FAKE_CAPTURE
-    constexpr std::array<Combination, 1> verified{{{"1.62.0.65535", 1, 7}}};
+    constexpr std::array<Combination, 2> verified{{{"1.62.0.65535", 1, 7}, {"1.62.0.65535", 5, 7}}};
 #else
     constexpr std::array<Combination, 0> verified{};
 #endif
@@ -21,8 +21,8 @@ inline bool supported(const Telemetry& t, Id world, Id profile) {
     });
 }
 
-inline std::optional<Response> parkingProfile() {
-    std::ifstream file(dataRoot() / "profile" / "parking.txt");
+inline std::optional<Response> parkingProfile(const fs::path& folder) {
+    std::ifstream file(folder / "parking.txt");
     Id world{};
     std::array<double, 5> wheel{};
     double gain{};
@@ -38,9 +38,10 @@ class ParkingSession {
         Scene scene;
         Response response;
         ObservationData evidence;
+        fs::path folder;
     };
     struct Attempt {
-        Id id{}, instance{}, grant{}, target{}, observation{}, captured{}, controlled{};
+        Id id{}, instance{}, grant{}, target{}, world{}, observation{}, captured{}, controlled{};
         Id logged{}, plan{}, segment{};
         Id obstruction{};
         Phase phase{};
@@ -77,7 +78,15 @@ class ParkingSession {
         bool adjusted{};
         while (!stopToken.stop_requested()) {
             std::unique_lock lock(mutex);
-            if (!changed.wait(lock, stopToken, [&] { return active.pending.has_value(); })) return;
+            if (!changed.wait(lock, stopToken, [&] {
+                return active.pending || (drive && active.grant != attempt);
+            })) return;
+            if (!active.pending) {
+                lock.unlock();
+                drive.reset();
+                attempt = 0;
+                continue;
+            }
             auto work = std::move(*active.pending);
             auto obstruction = std::exchange(active.obstruction, Id{});
             active.pending.reset();
@@ -87,7 +96,7 @@ class ParkingSession {
                 aligned = 0;
                 adjusted = false;
                 Search search;
-                std::ifstream cache(dataRoot() / "profile" / (std::to_string(work.scene.targetId) + ".dps"),
+                std::ifstream cache(work.folder / (std::to_string(work.scene.targetId) + ".dps"),
                                     std::ios::binary);
                 if (!search.load(work.scene, cache)) search.prepare(work.scene);
                 drive.emplace(work.response, std::move(search));
@@ -152,6 +161,7 @@ public:
             active.id = id;
             active.instance = request.instance;
             active.status.phase = Phase::checking;
+            changed.notify_one();
         }
         if (!id) return {};
         auto now = monoUs();
@@ -202,10 +212,12 @@ public:
 
     // Vision owner. Only a new image and its aligned telemetry may release a hold.
     void observe(Id id, Id seq, const Observation& obs, Id frame, Scene scene,
-                 const std::optional<Response>& response, unsigned view, ObservationData evidence) {
+                 const std::optional<Response>& response, unsigned view, ObservationData evidence,
+                 const fs::path& folder, const char* failure) {
         std::lock_guard lock(mutex);
         if (!id || id != active.id || failed()) return;
-        if (!response) return stop("INVALID_PROFILE");
+        if (active.target && active.world != scene.version) return stop("TARGET_CHANGED");
+        if (!response) return stop(failure);
         const auto& t = obs.sample;
         if (t.captured >= id && !supported(t, scene.version, obs.profileVersion)) return stop("UNSUPPORTED");
         if (active.target && !frame) return stop("VIEW_LOST");
@@ -243,6 +255,7 @@ public:
             status.hard = v.hard;
             status.phase = Phase::ready;
             active.target = scene.targetId;
+            active.world = scene.version;
             return;
         }
         if (obs.accepted && scene.reason == "clear") {
@@ -262,7 +275,7 @@ public:
         if (!active.released || active.controlled >= t.captured) return;
         active.controlled = t.captured;
         active.pending.emplace(Work{active.instance, id, seq, captured, t, std::move(scene),
-                                    *response, std::move(evidence)});
+                                    *response, std::move(evidence), folder});
         changed.notify_one();
     }
 };

@@ -5,8 +5,8 @@
 #include <opencv2/imgcodecs.hpp>
 
 namespace dp {
-inline WorldModel loadWorld(Origin origin) {
-    std::ifstream input(dataRoot() / "profile" / "world.txt");
+inline WorldModel loadWorld(Origin origin, const fs::path& folder) {
+    std::ifstream input(folder / "world.txt");
     return input ? WorldModel(input, origin) : WorldModel{};
 }
 
@@ -24,6 +24,7 @@ inline fs::path recordingPath(std::string_view attempt) {
 
 // Local x64 debug format. Version and record size must match before decoding.
 struct Header {
+    static constexpr uint32_t catalogVersion = 0x32525044;
     uint32_t version = 0x31525044, stride = sizeof(Telemetry);
     Origin origin;
 };
@@ -39,14 +40,16 @@ struct Original {
 class Recording {
     std::ofstream output;
 public:
-    Recording(Id attempt, Origin origin) {
+    Recording(Id attempt, Origin origin, Id world = 0) {
         auto path = recordingPath(std::to_string(attempt));
         fs::create_directories(path.parent_path());
         if (fs::exists(path)) throw std::runtime_error("attempt already exists");
         output.exceptions(std::ios::failbit | std::ios::badbit);
         output.open(path, std::ios::binary, _SH_DENYWR);
         Header header{.origin = origin};
+        if (world) header.version = Header::catalogVersion;
         output.write(reinterpret_cast<const char*>(&header), sizeof(header));
+        if (world) output.write(reinterpret_cast<const char*>(&world), sizeof(world));
     }
     void append(const std::deque<Telemetry>& samples, Id now, const Frame& frame, const Observation& obs) {
         Id count = samples.size();
@@ -98,10 +101,15 @@ inline void replay(std::string_view attempt, std::ostream& out, Id extract = 0) 
     // M2 records end before rig geometry. Leave any appended fields unknown.
     constexpr uint32_t m2Stride = 296;
     static_assert(sizeof(Telemetry) >= m2Stride);
-    if (header.version != Header{}.version || (header.stride != sizeof(Telemetry) && header.stride != m2Stride))
+    Id recordedWorld{};
+    if (header.version == Header::catalogVersion) {
+        recordedWorld = readRecord<Id>(input);
+        if (!recordedWorld || header.stride != sizeof(Telemetry)) throw std::invalid_argument("bad catalog header");
+    } else if (header.version != Header{}.version || (header.stride != sizeof(Telemetry) && header.stride != m2Stride))
         throw std::invalid_argument("wrong recording version");
-    Observer observer(header.origin, extract ? Profile{} : loadCalibration().profile);
-    auto world = extract ? WorldModel{} : loadWorld(header.origin);
+    auto folder = recordedWorld ? calibrationRoot() / std::to_string(recordedWorld) : dataRoot() / "profile";
+    Observer observer(header.origin, extract ? Profile{} : loadCalibration(folder).profile);
+    auto world = extract ? WorldModel{} : loadWorld(header.origin, folder);
     Id id{};
     while (input.peek() != EOF) {
         ++id;
@@ -131,6 +139,8 @@ inline void replay(std::string_view attempt, std::ostream& out, Id extract = 0) 
         if (extract) throw std::invalid_argument("no frame");
         auto obs = observer.observe(frame, now);
         auto scene = world.observe(obs, frame);
+        if (recordedWorld && scene.version && recordedWorld != scene.version)
+            throw std::invalid_argument("recorded depot mismatch");
         auto& t = obs.sample;
         auto raw = [&](Channel c, const Placement& p) {
             return t.has(c) ? std::format("[{},{},{},{}]", p.x, p.height, p.z, p.turns) : std::string("null");

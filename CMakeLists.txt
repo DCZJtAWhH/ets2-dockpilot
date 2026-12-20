@@ -17,6 +17,7 @@ add_custom_target(opencv_runtime ALL
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
     "$<TARGET_FILE:opencv_world>" "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/")
 install(FILES "$<TARGET_FILE:opencv_world>" DESTINATION .)
+install(FILES calibration/catalog.txt DESTINATION calibration)
 
 add_library(dockpilot SHARED src/plugin.cpp src/plugin.def)
 target_link_libraries(dockpilot PRIVATE gdi32 user32)
@@ -32,6 +33,10 @@ install(TARGETS dockpilot dockpilot-core dockpilot-diag dockpilot-replay RUNTIME
 
 include(CTest)
 if(BUILD_TESTING)
+    add_test(NAME package COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
+        -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/package.ps1" "${CMAKE_CURRENT_BINARY_DIR}" CONFIGURATIONS Release)
+    add_test(NAME report COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
+        -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/report.ps1" "$<TARGET_FILE_DIR:dockpilot-diag>")
     add_executable(simulation_test tests/simulation.cpp)
     target_link_libraries(simulation_test PRIVATE opencv_world)
     add_dependencies(simulation_test opencv_runtime)
@@ -87,7 +92,8 @@ if(BUILD_TESTING)
     foreach(scenario telemetry no_frames unwritable probe timeout version disconnect missing crash lifecycle
                      bindings takeover interruption exercise duplicate parking_reject parking_unverified parking_complete
                      parking_camera parking_exit parking_lost parking_unrecognized parking_blind parking_blocked
-                     parking_contact parking_post_contact parking_lost_prompt parking_old)
+                     parking_contact parking_post_contact parking_lost_prompt parking_old parking_catalog parking_preload
+                     parking_low_rate parking_changed parking_build)
         add_test(NAME ${scenario} COMMAND host ${scenario})
         set_tests_properties(${scenario} PROPERTIES TIMEOUT 20 WORKING_DIRECTORY "$<TARGET_FILE_DIR:host>")
     endforeach()

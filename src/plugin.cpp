@@ -196,11 +196,20 @@ const char* serve(Session& session, Id run, Log& log, Connection& connection) {
         connection.lastSeq = message.seq;
         message.attempt = 0;
     }
-    HANDLE signals[]{session.stop.value, core.process.value};
+    Handle cycle(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                        TIMER_MODIFY_STATE | SYNCHRONIZE));
+    HANDLE signals[]{session.stop.value, core.process.value, cycle.value};
+    LARGE_INTEGER due{};
+    due.QuadPart = -200000; // Relative 20 ms in units of 100 ns.
     auto build = gameVersion();
     Id lastSent{}, lastBeat = monoUs();
     for (;;) {
-        auto signal = WaitForMultipleObjects(2, signals, FALSE, 20);
+        // Coarse scheduler ticks can make a nominal 20 ms IPC wait exceed
+        // 30 ms. Keep stop and child exit first, and the normal timeout as fallback.
+        bool timed = message.attempt && !message.testAuthorization && cycle &&
+                     SetWaitableTimer(cycle.value, &due, 0, nullptr, nullptr, FALSE);
+        auto signal = WaitForMultipleObjects(timed ? 3 : 2, signals, FALSE, 20);
+        if (signal == WAIT_FAILED) return "PIPE_LOST";
         if (signal == WAIT_OBJECT_0 + 1) return disconnect();
         auto sample = session.sampler.latest();
         if (sample.captured) strcpy_s(sample.geometry.build.data(), sample.geometry.build.size(), build.c_str());

@@ -5,13 +5,20 @@
 #include <opencv2/imgcodecs.hpp>
 
 namespace dp {
+inline fs::path calibrationRoot() {
+    std::wstring path(32768, L'\0');
+    auto n = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (!n || n >= path.size()) throw std::runtime_error("unknown module location");
+    path.resize(n);
+    return fs::path(path).parent_path() / "calibration";
+}
+
 struct Calibration {
     Origin origin{};
     Profile profile{};
 };
 
-inline Calibration loadCalibration() {
-    auto folder = dataRoot() / "profile";
+inline Calibration loadCalibration(const fs::path& folder) {
     std::ifstream settings(folder / "profile.txt");
     if (!settings) return {};
     Calibration c;

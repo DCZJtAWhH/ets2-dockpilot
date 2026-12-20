@@ -73,6 +73,19 @@ inline double stoppingDistance(const Vehicle& v, double speed, double ageSeconds
     return v.margin + std::max(v.creep, std::abs(speed)) * (v.lag + ageSeconds) + v.stopMetres;
 }
 
+inline bool matchesCode(const auto& code, const std::string& expected) {
+    return expected.size() < code.size() && !code[expected.size()] &&
+        std::equal(expected.begin(), expected.end(), code.begin());
+}
+
+inline bool matchesJob(const Telemetry& t, const std::string& city, const std::string& company) {
+    return t.job && matchesCode(t.city, city) && matchesCode(t.company, company);
+}
+
+inline bool matchesRig(const RigGeometry& g, const std::string& truck, const std::string& trailer) {
+    return !g.additionalTrailer && matchesCode(g.truck, truck) && matchesCode(g.trailer, trailer);
+}
+
 class WorldModel {
     struct Stop { double kg, metres, seconds; };
     struct Bay { Id id; Pose marker; double setback, halfLength, halfWidth, stroke, end; };
@@ -104,9 +117,9 @@ class WorldModel {
         return {{(x1.x + x2.x) / 2, (y1.y + y2.y) / 2, 0}, (x2.x - x1.x) / 2, (y2.y - y1.y) / 2};
     }
 
-    void removeOutline(cv::Mat& road, const cv::Mat& image, const Bay& bay) const {
+    void removeOutline(cv::Mat& road, const cv::Mat& mask, const Bay& bay) const {
         std::vector<cv::Point> pixels;
-        cv::findNonZero(markerMask(image) & visible, pixels);
+        cv::findNonZero(mask & visible, pixels);
         std::vector<cv::Point2d> points(pixels.begin(), pixels.end());
         if (points.empty()) return;
         cv::perspectiveTransform(points, points, projection);
@@ -132,7 +145,7 @@ class WorldModel {
         auto tolerance = cv::Scalar::all(threshold);
         cv::inRange(image, ground - tolerance, ground + tolerance, road);
         cv::inRange(image, cv::Scalar::all(0), cv::Scalar::all(8), dark);
-        removeOutline(road, image, bay);
+        removeOutline(road, obs.mask, bay);
         // No extrapolation beyond the four surveyed ground points.
         if (yard.halfLength > surveyed.halfLength || yard.halfWidth > surveyed.halfWidth ||
             yard.center.x != surveyed.center.x || yard.center.y != surveyed.center.y) ++scene.unknown;
@@ -165,13 +178,8 @@ class WorldModel {
         previous = std::move(current);
     }
 
-    static bool matches(const auto& code, const std::string& expected) {
-        return expected.size() < code.size() && !code[expected.size()] &&
-            std::equal(expected.begin(), expected.end(), code.begin());
-    }
-
     bool compatible(const RigGeometry& g) const {
-        return matches(g.truck, truck) && matches(g.trailer, trailer) && !g.additionalTrailer &&
+        return matchesRig(g, truck, trailer) &&
             g.trailerWheels == wheels && std::abs(g.wheelbase - vehicle.wheelbase) < 0.02 &&
             std::abs(g.hitch - vehicle.hitch) < 0.02 && std::abs(g.drawbar - vehicle.drawbar) < 0.02;
     }
@@ -187,6 +195,11 @@ class WorldModel {
 
 public:
     unsigned calibratedView() const { return view; }
+    bool matchesCatalog(Id worldId, const Profile& image, const Telemetry& t) const {
+        return version == worldId && image.version == profile && image.resolution == size &&
+               matchesCode(t.geometry.build, build) && matchesJob(t, city, company) &&
+               compatible(t.geometry);
+    }
     WorldModel() = default;
     WorldModel(std::istream& input, Origin origin) {
         auto require = [&](bool valid) {
@@ -275,8 +288,8 @@ public:
         };
         const auto& g = t.geometry;
         result.version = version;
-        if (!version || !matches(g.build, build) || obs.profileVersion != profile) return reject("uncalibrated");
-        if (!t.job || !matches(t.city, city) || !matches(t.company, company)) return reject("wrong_job");
+        if (!version || !matchesCode(g.build, build) || obs.profileVersion != profile) return reject("uncalibrated");
+        if (!matchesJob(t, city, company)) return reject("wrong_job");
         if (!obs.rig || !t.rearKnown || !compatible(g) || g.cargoKg < 0) return reject("wrong_rig");
         if (!obs.inspected || !obs.marker || obs.candidates != 1 || frame.image.size() != size ||
             view != obs.view || !t.has(speed) || obs.age > 200000 || obs.frameAge > 200000)

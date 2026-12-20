@@ -1,0 +1,282 @@
+param([string]$Exports, [string]$Measurements, [string]$Plan, [string]$Results)
+$ErrorActionPreference = 'Stop'
+
+function Get-Distribution($Values) {
+    $sorted = @($Values | Where-Object { $null -ne $_ } | Sort-Object)
+    if (!$sorted.Count) { return $null }
+    if (!($sorted[0] -ge 0) -or [double]::IsInfinity($sorted[-1])) { throw 'Invalid distribution sample' }
+    [ordered]@{
+        count = $sorted.Count
+        p50 = $sorted[[math]::Ceiling(0.50 * $sorted.Count) - 1]
+        p95 = $sorted[[math]::Ceiling(0.95 * $sorted.Count) - 1]
+        p99 = $sorted[[math]::Ceiling(0.99 * $sorted.Count) - 1]
+        max = $sorted[-1]
+    }
+}
+
+function Read-Attempt($File) {
+    $rows = @(Get-Content -LiteralPath $File -Encoding UTF8 | ConvertFrom-Json)
+    $summary = $rows[-1]
+    $events = @($rows | Where-Object attempt_id)
+    $id = $events[0].attempt_id
+    if (!$id -or $summary.event -ne 'summary' -or $summary.result -notin
+        'completed','rejected','takeover','incomplete','unknown' -or
+        ($rows | Where-Object { $_.schema_version -ne 1 -or $_.run_id -ne $summary.run_id }) -or
+        ($events | Where-Object attempt_id -ne $id)) {
+        throw 'Expected one dockpilot-diag export RUN ATTEMPT per JSONL file'
+    }
+    $plugin = $events | Where-Object process -eq 'plugin'
+    $request = $plugin | Where-Object event -eq 'attempt.requested'
+    $finish = $plugin | Where-Object event -eq 'attempt.finished'
+    $observations = $events | Where-Object event -eq 'observation'
+    # Preserve unknown outcomes, even if a summary survives a damaged export.
+    $complete = $summary.result -eq 'completed'
+    $valid = $null -ne $request -and $null -ne $finish -and $finish.mono_us -ge $request.mono_us -and
+        $finish.reason_code -eq $summary.final_reason
+    if ($valid -and $complete) {
+        $grant = $plugin | Where-Object event -eq 'authorization.granted'
+        $accepted = $observations | Where-Object {
+            $_.process -eq 'core' -and $_.data.accepted -eq $true -and $_.mono_us -ge $grant.mono_us
+        } | Select-Object -First 1
+        $parked = $plugin | Where-Object {
+            $_.event -eq 'safety.parked' -and $_.data.connected -eq $true -and $_.data.parking_brake -eq $true -and
+            $null -ne $_.data.speed_mps -and [math]::Abs($_.data.speed_mps) -le .02 -and
+            $_.mono_us -ge $accepted.mono_us -and $_.mono_us -le $finish.mono_us
+        }
+        $valid = $grant -and $accepted -and $parked -and $summary.final_reason -eq 'COMPLETED' -and
+            $plugin.event -notcontains 'takeover.player'
+        foreach ($obs in $observations) {
+            if (!$valid -or $obs.mono_us -gt $finish.mono_us) { continue }
+            if ($obs.mono_us -ge $accepted.mono_us -and !$obs.data.accepted) { $valid = $false }
+            foreach ($key in 'job_id','target_id','world_version','depot_id','rig_id') {
+                if ($obs.data.$key -and $obs.data.$key -ne $accepted.data.$key) { $valid = $false }
+            }
+        }
+    }
+    $profile = $observations | Where-Object { $_.data.world_version -or $_.data.depot_id } | Select-Object -First 1
+    $job = $request.data.job_id
+    if (!$job) { $job = $observations.data.job_id | Where-Object { $_ } | Select-Object -First 1 }
+    if ($complete -and $job -ne $accepted.data.job_id) { $valid = $false }
+    $maneuvers = $events | Where-Object event -eq 'maneuver'
+    $plans = @($maneuvers | Where-Object { $_.data.plan_id } |
+        Group-Object { $_.data.plan_id } | ForEach-Object { $_.Group[0].data.planning_us })
+    $commands = @{}
+    $latencies = foreach ($event in $events) {
+        $data = $event.data
+        if (!$data.command_id -or !$data.authorization_id) { continue }
+        $command = "$($data.authorization_id)/$($data.command_id)"
+        if ($event.event -eq 'control.request') {
+            $commands["$($event.instance_id)/$command"] = $event.mono_us
+        } elseif ($event.event -eq 'input.applied') {
+            $key = "$($data.peer_instance_id)/$command"
+            if ($commands.ContainsKey($key)) {
+                $event.mono_us - $commands[$key]
+                $commands.Remove($key)
+            }
+        }
+    }
+    [pscustomobject]@{
+        key = "$($summary.run_id)/$id"
+        task = if ($job -and $request.instance_id) { "$($summary.run_id)/$($request.instance_id)/$job" } else { $null }
+        game_build = $request.game_build
+        mod_version = $events[0].mod_version
+        debug_recording = $request.data.debug_recording
+        depot_id = $profile.data.depot_id
+        rig_id = $profile.data.rig_id
+        world_version = $profile.data.world_version
+        requested = $plugin.event -contains 'takeover.requested'
+        taken = $plugin.event -contains 'takeover.player'
+        planning_us = $plans
+        replans = if ($plans.Count) { $plans.Count - 1 } else { $null }
+        max_retries = ($maneuvers.data | Measure-Object retries -Maximum).Maximum
+        vision_us = $observations.data.vision_us
+        request_to_apply_us = $latencies
+        result = if ($valid) { $summary.result } else { 'unknown' }
+        reason = $(if ($valid) { $summary.final_reason })
+        gaps = $summary.gaps
+        duration_ms = if ($valid) { ($finish.mono_us - $request.mono_us) / 1000 }
+    }
+}
+
+function Get-Summary($Attempts) {
+    $first = $Attempts[0]
+    $failures = @{}
+    foreach ($attempt in $Attempts) {
+        if ($attempt.result -ne 'completed') {
+            $code = if ($attempt.reason) { $attempt.reason } else { 'UNKNOWN' }
+            $failures[$code]++
+        }
+    }
+    $taken = @($Attempts | Where-Object taken).Count
+    $completed = @($Attempts | Where-Object result -eq 'completed').Count
+    $rejected = @($Attempts | Where-Object result -eq 'rejected').Count
+    [ordered]@{
+        game_build = $first.game_build
+        mod_version = $first.mod_version
+        attempts = $Attempts.Count
+        depot_id = $first.depot_id
+        rig_id = $first.rig_id
+        world_version = $first.world_version
+        debug_recording = $first.debug_recording
+        completed = $completed
+        success_rate = $completed / $Attempts.Count
+        rejected = $rejected
+        rejection_rate = $rejected / $Attempts.Count
+        unknown = @($Attempts | Where-Object result -eq 'unknown').Count
+        player_takeovers = $taken
+        takeover_rate = $taken / $Attempts.Count
+        takeover_requests = @($Attempts | Where-Object requested).Count
+        timeouts = @($Attempts | Where-Object reason -match '(_TIMEOUT|^EXPIRED)$').Count
+        planning_us = Get-Distribution $Attempts.planning_us
+        replans = Get-Distribution $Attempts.replans
+        max_retries = Get-Distribution $Attempts.max_retries
+        vision_us = Get-Distribution $Attempts.vision_us
+        request_to_apply_us = Get-Distribution $Attempts.request_to_apply_us
+        failures = $failures
+        gaps = ($Attempts | Measure-Object gaps -Sum).Sum
+        duration_ms = Get-Distribution $Attempts.duration_ms
+    }
+}
+
+function Get-Performance($Path) {
+    $keys = 'game_build','mod_version','depot_id','rig_id','save','view','start','mode'
+    $metrics = 'frame_ms','cpu_pct','gpu_pct','memory_mib','brake_latency_ms','stopping_m','takeover_ms'
+    $rows = Import-Csv -LiteralPath $Path -Encoding UTF8
+    foreach ($row in $rows) {
+        foreach ($key in $keys) {
+            if ($row.$key -notmatch '^[A-Za-z0-9._-]{1,64}$') { throw "Missing or invalid $key" }
+        }
+        if ($row.phase -notin 'off','standby','parking','fault' -or $row.mode -notin 'default','debug') {
+            throw 'Invalid phase or mode'
+        }
+        foreach ($metric in $metrics) {
+            if (!$row.$metric) { continue }
+            $value = [double]$row.$metric
+            if (!($value -ge 0) -or [double]::IsInfinity($value) -or ($metric -like '*_pct' -and $value -gt 100)) {
+                throw "Invalid $metric"
+            }
+            $row.$metric = $value
+        }
+        if (!($row.frame_ms -gt 0)) { throw 'Expected positive frame_ms' }
+    }
+    foreach ($group in ($rows | Group-Object -Property $keys -CaseSensitive)) {
+        $comparison = [ordered]@{}
+        foreach ($key in $keys) { $comparison[$key] = $group.Group[0].$key }
+        foreach ($phase in 'off','standby','parking','fault') {
+            $frames = @($group.Group | Where-Object phase -eq $phase)
+            if (!$frames.Count) { continue }
+            $fps = 1000 / ($frames | Measure-Object frame_ms -Average).Average
+            $stats = [ordered]@{ fps = $fps }
+            if ($comparison.off) { $stats.drop_pct = 100 * (1 - $fps / $comparison.off.fps) }
+            foreach ($metric in $metrics) {
+                $stats[$metric] = Get-Distribution ($frames | ForEach-Object {
+                    if ($_.$metric -is [double]) { $_.$metric }
+                })
+            }
+            $comparison[$phase] = $stats
+        }
+        $comparison.fps_target = if ($comparison.mode -eq 'default' -and $comparison.off -and
+            $comparison.standby -and $comparison.parking) {
+            $minimum = $comparison.off.fps * 0.95
+            $comparison.standby.fps -ge $minimum -and $comparison.parking.fps -ge $minimum
+        }
+        $comparison
+    }
+}
+
+function Get-Trial($Plan, $Results, $Attempts) {
+    $frozen = Get-Content -LiteralPath $Plan -Encoding UTF8 -Raw | ConvertFrom-Json
+    $reviews = Get-Content -LiteralPath $Results -Encoding UTF8 -Raw | ConvertFrom-Json
+    if ($reviews.plan_sha256 -ne (Get-FileHash -LiteralPath $Plan).Hash) { throw 'Plan hash mismatch' }
+    $blockers = @()
+    if ($frozen.game_build -notmatch '^1\.62\.\d+\.\d+$' -or $frozen.game_build -eq '1.62.0.65535') {
+        $blockers += 'unsupported_build'
+    }
+    $jobs = @{}
+    $used = @{}
+    $tasks = @{}
+    foreach ($review in $reviews.samples) {
+        $key = "$($review.run_id)/$($review.attempt_id)"
+        if (!$review.job -or $jobs[$review.job] -or $used[$key] -or !$Attempts[$key]) {
+            $blockers += 'sample_mismatch'
+        }
+        if ($review.new_real_task -isnot [bool] -or !$review.new_real_task -or
+            $review.reviewed -isnot [bool] -or !$review.reviewed) { $blockers += 'missing_review' }
+        $jobs[$review.job] = $review
+        $used[$key] = $true
+        $task = $Attempts[$key].task
+        if ($task) {
+            if ($tasks[$task]) { $blockers += 'duplicate_job' }
+            $tasks[$task] = $true
+        }
+        foreach ($risk in 'collision','wrong_target','false_success','resumed_after_revoke','stale_input') {
+            if ($review.$risk -isnot [bool]) { $blockers += 'missing_review' }
+            elseif ($review.$risk) { $blockers += $risk }
+        }
+    }
+    $depots = @($frozen.samples | Group-Object depot_id)
+    if ($frozen.samples.Count -ne 100 -or $reviews.samples.Count -ne 100 -or $Attempts.Count -ne 100 -or
+        $depots.Count -ne 5 -or ($depots | Where-Object Count -ne 20)) {
+        $blockers += 'sample_mismatch'
+    }
+    if (!$frozen.criteria -or !$frozen.game_build -or !$frozen.mod_version -or
+        $frozen.samples.side -notcontains 'left' -or $frozen.samples.side -notcontains 'right' -or
+        $frozen.samples.narrow -notcontains $true) { $blockers += 'incomplete_plan' }
+    $successes = 0
+    $byDepot = @{}
+    foreach ($case in $frozen.samples) {
+        if (!$case.job -or !$case.start -or !$case.view -or $case.side -notin 'left','right' -or
+            $case.narrow -isnot [bool] -or $case.depot_id -notmatch '^[1-9]\d*$' -or
+            $case.rig_id -notmatch '^[1-9]\d*$' -or $case.world_version -notmatch '^[1-9]\d*$' -or
+            $case.cargo_kg -notmatch '^\d+(\.\d+)?$' -or $case.angle_rad -notmatch '^-?\d+(\.\d+)?$') {
+            $blockers += 'incomplete_plan'
+        }
+        $review = $jobs[$case.job]
+        if (!$review) { $blockers += 'sample_mismatch'; continue }
+        $jobs.Remove($case.job)
+        $attempt = $Attempts["$($review.run_id)/$($review.attempt_id)"]
+        $depot = [string]$case.depot_id
+        if (!$byDepot.ContainsKey($depot)) { $byDepot[$depot] = 0 }
+        if ($attempt.result -eq 'unknown' -or $attempt.gaps -ne 0 -or $null -eq $attempt.duration_ms -or
+            $attempt.debug_recording -isnot [bool] -or $attempt.debug_recording) { $blockers += 'missing_evidence' }
+        if ($attempt.game_build -ne $frozen.game_build -or $attempt.mod_version -ne $frozen.mod_version -or
+            ($attempt.depot_id -and $attempt.depot_id -ne $case.depot_id) -or
+            ($attempt.rig_id -and $attempt.rig_id -ne $case.rig_id) -or
+            ($attempt.world_version -and $attempt.world_version -ne $case.world_version)) {
+            $blockers += 'profile_mismatch'
+        }
+        if ($attempt.result -eq 'completed') {
+            if (!$attempt.depot_id -or !$attempt.rig_id -or !$attempt.world_version) { $blockers += 'missing_evidence' }
+            if ($review.extra_actions -isnot [int] -and $review.extra_actions -isnot [long] -or $review.extra_actions -ne 0) {
+                $blockers += 'extra_actions'
+                continue
+            }
+            $byDepot[$depot]++
+            $successes++
+        }
+    }
+    [ordered]@{
+        successes = $successes
+        by_depot = $byDepot
+        blockers = @($blockers | Sort-Object -Unique)
+        threshold_met = !$blockers -and $successes -ge 95 -and $byDepot.Count -eq 5 -and
+            ($byDepot.Values | Measure-Object -Minimum).Minimum -ge 18
+    }
+}
+
+$attempts = @{}
+$hashes = @{}
+foreach ($file in (Get-ChildItem -LiteralPath $Exports -File -Filter '*.jsonl')) {
+    $hash = (Get-FileHash -LiteralPath $file.FullName).Hash
+    if ($hashes[$hash]) { continue }
+    $hashes[$hash] = $true
+    $attempt = Read-Attempt $file.FullName
+    if ($attempts[$attempt.key]) { throw 'Conflicting exports for the same attempt' }
+    $attempts[$attempt.key] = $attempt
+}
+$groups = $attempts.Values | Group-Object game_build,mod_version,depot_id,rig_id,world_version,debug_recording
+[ordered]@{
+    trial = if ($Plan -or $Results) { Get-Trial $Plan $Results $attempts } else { $null }
+    performance = @(if ($Measurements) { Get-Performance $Measurements })
+    groups = @(foreach ($group in $groups) { Get-Summary $group.Group })
+} | ConvertTo-Json -Depth 8

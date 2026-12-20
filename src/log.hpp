@@ -169,6 +169,11 @@ class Log {
             row.observation.fields = e.control->fields();
             if (e.control->sample.captured) row.observation.simulation = e.control->sample.sim;
         }
+        if (row.event == "attempt.requested") {
+            row.observation.fields += std::format(R"(,"debug_recording":{})", recording);
+            if (e.control && e.control->sample.job)
+                row.observation.fields += std::format(R"(,"job_id":{})", e.control->sample.job);
+        }
         return row.encode(std::to_string(source.run));
     }
 
@@ -177,7 +182,7 @@ class Log {
         for (;;) {
             changed.wait(lock, [&] { return stopping || !queue.empty(); });
             if (queue.empty()) return;
-            auto item = queue.front();
+            auto item = std::move(queue.front());
             queue.pop_front();
             auto lost = dropped, high = peak;
             for (;;) {

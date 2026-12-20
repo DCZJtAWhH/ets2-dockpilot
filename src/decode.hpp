@@ -55,6 +55,7 @@ inline std::string observationFields(const JsonObject& data) {
     auto fields = R"(,"source":"scs")" + typedFields(data,
         {L"available", L"subscribed", L"marker_threshold", L"profile_version", L"patch_threshold",
          L"observation_id", L"captured_us", L"age_us", L"epoch", L"job_id", L"speed_mps",
+         L"depot_id", L"rig_id", L"vision_us",
          L"gear", L"steering", L"brake", L"throttle", L"truck_x_m", L"truck_y_m", L"truck_rad",
          L"trailer_x_m", L"trailer_y_m", L"trailer_rad", L"articulation_rad", L"frame_us",
          L"frame_age_us", L"width", L"height", L"view", L"candidates", L"score",
@@ -90,7 +91,8 @@ inline Row decode(std::string_view line, std::string_view run) {
         "core.ready", "core.disconnected", "core.restart", "core.disabled", "heartbeat",
         "self_check.passed", "self_check.failed", "attempt.requested", "attempt.rejected",
         "attempt.finished", "attempt.interrupted", "observation", "observation.failed", "recording.failed",
-        "profile.invalid", "control.request", "maneuver", "authorization.granted", "authorization.revoked",
+        "profile.invalid", "profile.loaded", "profile.released", "recording.suspended", "control.request", "maneuver",
+        "authorization.granted", "authorization.revoked",
         "brake.handover", "brake.released", "input.applied", "input.rejected", "input.feedback",
         "input.cleared", "takeover.requested", "takeover.player", "safety.brake_requested",
         "safety.stopped", "safety.parked", "safety.last_input", "safety.last_feedback", "bindings.checked"};
@@ -105,7 +107,7 @@ inline Row decode(std::string_view line, std::string_view run) {
         "NO_SAFE_PLAN", "PLAN_TIMEOUT", "FOLD_LIMIT", "BLOCKED", "NO_PROGRESS", "TARGET_CHANGED", "DEVIATION",
         "RESUMING", "SATURATION", "ALIGNED", "PULL_REQUIRED", "OVERSHOOT",
         "COMPLETED", "ALREADY_ACCEPTED", "DISPLAY_UNAVAILABLE", "UNSUPPORTED", "VIEW_LOST",
-        "REFINING", "NOT_RECOGNIZED", "CONTACT_RISK", "OLD_PROMPT"};
+        "REFINING", "NOT_RECOGNIZED", "CONTACT_RISK", "OLD_PROMPT", "LOW_RATE", "UNSUPPORTED_BUILD"};
     auto json = JsonObject::Parse(winrt::to_hstring(line));
     auto text = [&](const wchar_t* key) { return winrt::to_string(json.GetNamedString(key)); };
     auto data = json.GetNamedObject(L"data");
@@ -175,6 +177,8 @@ inline Row decode(std::string_view line, std::string_view run) {
         row.observation.fields = observationFields(data);
         row.accepted = data.GetNamedBoolean(L"accepted", false);
     }
+    if (row.event == "attempt.requested")
+        row.observation.fields += typedFields(data, {L"job_id"}, {L"debug_recording"});
     if (number(json, L"schema_version") != 1 || text(L"run_id") != run ||
         (row.process != "plugin" && row.process != "core") || !digits(row.instance) ||
         !events.contains(row.event) || !reasons.contains(row.reason) || !timestamp(row.utc) || !row.seq)
