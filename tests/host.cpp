@@ -397,7 +397,7 @@ void rejectedStarts() {
     CHECK(messages.find("authorization.granted") == std::string::npos);
 }
 
-void blockedDuringHandover(ParkingSignals& signals) {
+void blockedDuringHandover(ParkingSignals& signals, bool release) {
     CHECK(sample("S") == dp::Output{});
     auto out = sample("ZS", {.brake = 1});
     eventually([&] {
@@ -405,15 +405,42 @@ void blockedDuringHandover(ParkingSignals& signals) {
         CHECK(out == (dp::Output{.brake = 1}));
         return messages.find("authorization.granted") != std::string::npos;
     });
-    // Allow the grant to cross the pipe before blocking the scene.
-    for (int i = 0; i < 5; ++i) {
-        Sleep(20);
-        out = sample("ZS", out);
-        CHECK(out == (dp::Output{.brake = 1}));
-    }
+    auto hold = [&](const char* keys) {
+        for (int i = 0; i < 8; ++i) {
+            Sleep(20);
+            out = sample(keys, out);
+            CHECK(out == (dp::Output{.brake = 1}));
+        }
+    };
+    hold("ZS"); // Allow the grant to cross the pipe before blocking the scene.
     // The driver has not released the original brake. No tracking work is queued.
     const auto start = GetTickCount64();
     signals.blocked.set();
+    if (release) {
+        hold("ZS");
+        auto wait = [&](std::wstring_view prompt) {
+            eventually([&] {
+                out = sample("Z", out);
+                CHECK(out == (dp::Output{.brake = 1}));
+                return hint().find(prompt) != std::wstring::npos;
+            });
+        };
+        wait(L"遇阻等待");
+        // Keep the obstruction visible through new observations after brake release.
+        hold("Z");
+        signals.blocked.set(false);
+        wait(L"3 秒后继续");
+        const auto displayed = GetTickCount64();
+        int gear = 1;
+        eventually([&] {
+            if (out.down) --gear;
+            out = sample("Z", out, gear);
+            if (GetTickCount64() - displayed < 3000) CHECK(out == (dp::Output{.brake = 1}));
+            return out.throttle > 0;
+        });
+        CHECK(gear == -1 && sample("X", out, gear) == dp::Output{});
+        return;
+    }
     while (!out.park && GetTickCount64() - start < 16000) {
         Sleep(20);
         out = sample("ZS", out);
@@ -421,7 +448,8 @@ void blockedDuringHandover(ParkingSignals& signals) {
     }
     CHECK(out.park && GetTickCount64() - start >= 14900);
     CHECK(sample("ZS", out, 1, 0, true) == dp::Output{});
-    CHECK(messages.find("attempt.finished BLOCKED") != std::string::npos);
+    CHECK(messages.find("attempt.finished BLOCKED_TIMEOUT") != std::string::npos);
+    eventually([] { return hint().find(L"遇阻等待超时") != std::wstring::npos; });
 }
 
 dp::Output startReverse() {
@@ -795,7 +823,8 @@ int main(int argc, char** argv) try {
                 }
             } else if (scenario == "parking_preload") preload(root);
             else if (scenario == "parking_camera") camera(signals);
-            else if (scenario == "parking_handover_timeout") blockedDuringHandover(signals);
+            else if (scenario == "parking_handover_timeout" || scenario == "parking_handover_resume")
+                blockedDuringHandover(signals, scenario == "parking_handover_resume");
             else if (scenario == "parking_preconditions") rejectedStarts();
             else if (scenario == "parking_old") stalePrompt(signals);
             else if (scenario == "parking_blind" || scenario == "parking_blocked" ||

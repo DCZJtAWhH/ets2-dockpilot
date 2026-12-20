@@ -186,7 +186,7 @@ public:
         active.countdown = request.countdown;
         if (now - id >= Command::parkingLimitUs) stop("EXPIRED");
         // The driver may still be holding the brake, or a search may be running.
-        if (active.waitUntil && now >= active.waitUntil) stop("BLOCKED");
+        if (active.waitUntil && now >= active.waitUntil) stop("BLOCKED_TIMEOUT");
         if (status.phase == Phase::accepted) active.waitUntil = 0;
         if (active.captured && now - active.captured >= Command::lifetimeUs) stop("VIEW_LOST");
         Command command{request.instance, active.grant, request.seq, now, now + Command::lifetimeUs, 0, 0, 0, 1};
