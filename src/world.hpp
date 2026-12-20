@@ -191,13 +191,24 @@ class WorldModel {
             std::abs(g.hitch - vehicle.hitch) < 0.02 && std::abs(g.drawbar - vehicle.drawbar) < 0.02;
     }
 
-    Pose project(const Observation& obs) const {
-        std::vector<cv::Point2d> points(obs.outline.begin(), obs.outline.end());
-        cv::perspectiveTransform(points, points, projection);
+    static Pose markerPose(const std::vector<cv::Point2d>& points) {
         auto nose = (points[0] + points[1]) / 2;
         auto tail = (points[2] + points[3]) / 2;
         auto center = (nose + tail) / 2;
         return {center.x, center.y, std::atan2(nose.y - tail.y, nose.x - tail.x)};
+    }
+
+    bool fitsOutline(const Bay& bay, Pose marker, const std::vector<cv::Point2d>& corners) const {
+        const double c = std::cos(marker.angle), s = std::sin(marker.angle);
+        const double tolerance = bay.stroke + vehicle.margin;
+        for (auto p : corners) {
+            const double dx = p.x - marker.x, dy = p.y - marker.y;
+            const double longitudinal = std::abs(c * dx + s * dy);
+            const double lateral = std::abs(c * dy - s * dx);
+            if (std::abs(longitudinal - bay.halfLength) > tolerance ||
+                std::abs(lateral - bay.halfWidth) > tolerance) return false;
+        }
+        return true;
     }
 
 public:
@@ -321,9 +332,13 @@ public:
         result.calibratedYard = yard;
         result.obstacles = fixed;
         result.fixedCount = fixed.size();
-        auto marker = project(obs);
-        if (std::abs(marker.x - surveyed.center.x) >= surveyed.halfLength ||
-            std::abs(marker.y - surveyed.center.y) >= surveyed.halfWidth) return reject("unconfirmed");
+        std::vector<cv::Point2d> corners(obs.outline.begin(), obs.outline.end());
+        cv::perspectiveTransform(corners, corners, projection);
+        for (auto p : corners) {
+            if (!(std::abs(p.x - surveyed.center.x) < surveyed.halfLength &&
+                  std::abs(p.y - surveyed.center.y) < surveyed.halfWidth)) return reject("unconfirmed");
+        }
+        auto marker = markerPose(corners);
         const Bay* selected{};
         result.matches = 0;
         for (auto& bay : bays) {
@@ -339,6 +354,7 @@ public:
         }
         if (!selected) return reject("no_target");
         if (*result.matches != 1) return reject("ambiguous_target");
+        if (!fitsOutline(*selected, marker, corners)) return reject("unconfirmed");
         auto age = double(std::max(obs.frameAge, obs.age)) / 1000000;
         occupancy(result, obs, frame, age, *selected);
         result.available = clearance(result, result.rig);
