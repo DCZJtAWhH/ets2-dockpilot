@@ -131,7 +131,8 @@ function Read-Attempt($File) {
             if ($control.event -ne 'control.request') { continue }
             $reported = $control.data.first_acceptance_us
             if ($control.data.invalid_first_acceptance -or ($null -ne $reported -and
-                ($reported -is [bool] -or $reported -is [string] -or $reported -ne $firstAcceptance))) {
+                ($reported -is [bool] -or $reported -is [string] -or $reported -ne $firstAcceptance -or
+                 ($null -ne $control.data.issued_us -and $reported -gt $control.data.issued_us)))) {
                 $valid = $false
             }
         }

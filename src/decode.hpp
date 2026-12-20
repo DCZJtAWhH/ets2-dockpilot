@@ -194,6 +194,8 @@ inline Row decode(std::string_view line, std::string_view run) {
         auto value = data.GetNamedValue(L"first_acceptance_us");
         if (value.ValueType() == winrt::Windows::Data::Json::JsonValueType::Number && counter(value.GetNumber())) {
             row.reportedAcceptance = static_cast<Id>(value.GetNumber());
+            if (present(L"issued_us") && value.GetNumber() > data.GetNamedNumber(L"issued_us"))
+                row.invalidAcceptance = true;
             row.observation.fields += std::format(R"(,"first_acceptance_us":{})", *row.reportedAcceptance);
         } else {
             row.invalidAcceptance = true;

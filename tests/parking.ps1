@@ -80,7 +80,8 @@ function Test-AttemptResult($change, $expected = 'unknown') {
 }
 $failures = @()
 $motion = @($trace | Where-Object event -eq 'input.motion')
-foreach ($change in 'motionTime','shiftedTime','zeroTime','negativeTime','fractionTime','flagTime','sparseTime') {
+foreach ($change in 'motionTime','shiftedTime','zeroTime','negativeTime','fractionTime','flagTime','sparseTime',
+    'issuedBefore','issuedEqual') {
     $modified = 0
     $lines | ForEach-Object {
         $row = $_ | ConvertFrom-Json
@@ -95,11 +96,13 @@ foreach ($change in 'motionTime','shiftedTime','zeroTime','negativeTime','fracti
             'fractionTime' { $row.data.first_acceptance_us += .5 }
             'flagTime' { $row.data.first_acceptance_us = $true }
             'sparseTime' { if ($modified -gt 1) { $row.data.PSObject.Properties.Remove('first_acceptance_us') } }
+            'issuedBefore' { if ($modified -eq 2) { $row.data.issued_us = $row.data.first_acceptance_us - 1 } }
+            'issuedEqual' { $row.data.issued_us = $row.data.first_acceptance_us }
         }
         $row | ConvertTo-Json -Depth 4 -Compress
     } | Set-Content -LiteralPath (Join-Path $copy.FullName $core.Name) -Encoding Ascii
     if ($modified -lt 2) { throw 'Missing repeated parking requests' }
-    $expected = if ($change -eq 'sparseTime') { 'completed' } else { 'unknown' }
+    $expected = if ($change -in 'sparseTime','issuedEqual') { 'completed' } else { 'unknown' }
     $failures += @(Test-AttemptResult $change $expected)
 }
 $observationChanges = 'lost','other','missing','job','world','old','skip','deleted','observer',
