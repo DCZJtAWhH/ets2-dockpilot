@@ -17,7 +17,7 @@ std::optional<Id> loggedId(const JsonObject& data, const wchar_t* key) {
 bool initialPlan(const JsonObject& data) {
     if (data.GetNamedNumber(L"direction") || loggedId(data, L"plan_id") != 1 ||
         loggedId(data, L"segment") != 0) return false;
-    // A direction change also holds the brake on plan 1, but has tracking feedback.
+    // A direction change can also hold the brake on plan 1, but starts a later segment.
     for (auto key : {L"progress_m", L"reference_mps", L"reference_steer_rad", L"reference_articulation_rad",
                      L"reference_truck_x_m", L"reference_truck_y_m", L"reference_truck_rad",
                      L"reference_trailer_x_m", L"reference_trailer_y_m", L"reference_trailer_rad",

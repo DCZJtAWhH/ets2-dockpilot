@@ -57,7 +57,7 @@ struct Attempt {
         pin.angle += beta;
         scene.rig = {offset(pin, -v.hitch), trailer, beta};
     }
-    void step(Id intervalUs = 20000) {
+    Decision step(Id intervalUs = 20000) {
         const double dt = double(intervalUs) / 1e6;
         t.captured += intervalUs;
         t.serviceBrake = output.brake;
@@ -99,10 +99,33 @@ struct Attempt {
         output = guard.tick(t.captured, t, {}, true, 42, decision.command, [&](ControlEvent e){ report(e); });
         if (std::abs(t.speedMps) > .02 && guard.authorization())
             CHECK(std::abs(output.steer - t.steer) * v.maxSteer <= dt * v.steerRate + 1e-6);
+        return decision;
     }
 };
 
 #include "placements.hpp"
+
+void refinementFeedback() {
+    Attempt a;
+    a.place({.5, 0, 0}, 0);
+    auto next = [&] {
+        a.t.captured += 20000;
+        return a.drive.next(42, a.guard.authorization(), ++a.seq, a.t, a.scene, a.age, {}, 0, a.t.captured);
+    };
+    auto plan = next();
+    a.t.engineGear = -1;
+    auto move = next();
+    CHECK(move.tracking && move.command.direction == -1);
+    a.place({.1, 0, 0}, 0);
+    auto aligned = next();
+    CHECK(std::string_view(aligned.reason) == "ALIGNED" && aligned.tracking && aligned.tracking->progress > .3);
+    CHECK(a.drive.refine(a.scene, a.t, a.t.captured, aligned));
+    CHECK(aligned.plan == plan.plan + 1 && aligned.planStart.observation == a.t.captured);
+    CHECK(!aligned.tracking && !aligned.saturationUs);
+    auto correction = next();
+    CHECK(correction.plan == aligned.plan && correction.tracking && correction.tracking->progress == 0);
+}
+
 int main(int argc, char** argv) try {
     if (argc > 1 && std::string_view(argv[1]) == "superseded") {
         Source source{18, 42, "core"};
@@ -454,6 +477,7 @@ int main(int argc, char** argv) try {
         CHECK(moving.t.parked && std::abs(moving.scene.rig.trailer.x) < .3);
         return 0;
     }
+    refinementFeedback();
     Attempt a;
     a.scene.obstacles = {{{0, 2.6, 0}, 5, .5}, {{0, -2.6, 0}, 5, .5}};
     a.scene.fixedCount = a.scene.obstacles.size();

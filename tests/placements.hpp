@@ -26,14 +26,21 @@ void placements() {
     auto& offsetRig = tight.scene.rig;
     offsetRig.truck.y = offsetRig.trailer.y = .95;
     int previous = 0, changes = 0;
+    Id segment = 0;
     for (int i = 0; i < 9000 && tight.guard.attempt(); ++i) {
-        tight.step();
+        auto d = tight.step();
+        if (d.segment > segment) {
+            CHECK(!d.command.direction && d.command.brake == 1);
+            CHECK(!d.tracking && !d.saturationUs);
+            segment = d.segment;
+        }
         if (std::abs(tight.t.speedMps) <= .02) continue;
         int direction = tight.t.speedMps > 0 ? 1 : -1;
         if (previous && direction != previous) ++changes;
         previous = direction;
     }
     CHECK(changes >= 2);
+    CHECK(segment >= 2);
     CHECK(std::abs(offsetRig.trailer.x) < .3 && std::abs(offsetRig.trailer.y) < .3);
     CHECK(std::abs(offsetRig.trailer.angle) < .06);
     CHECK(tight.t.parked && std::abs(tight.t.speedMps) <= .02);

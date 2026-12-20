@@ -108,6 +108,7 @@ class Maneuver {
 
     void startSegment() {
         tracking = {};
+        feedback.reset();
         progressAt = saturated = 0;
         braking = false;
     }
@@ -271,6 +272,8 @@ public:
         route.stats.minimum = INFINITY;
         route.segments.push_back({error.x > 0 ? -1 : 1, {{scene.rig}, {end, length}}});
         describePlan(result);
+        result.tracking.reset();
+        result.saturationUs = 0;
         return true;
     }
 
