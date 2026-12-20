@@ -1,4 +1,5 @@
 #include "check.hpp"
+#include "arc_fixture.hpp"
 #include "recorder.hpp"
 #include <sstream>
 
@@ -8,6 +9,7 @@ static void compactFrames() {
     // No real-time sleeps. Exercise a full size frame, a missing image, a new
     // segment before the next deadline, and a non-16:9 window.
     cv::Mat wide(2160, 3840, CV_8UC3, cv::Scalar(13, 80, 200));
+    paintGreenCorner(wide);
     Id first{}, next{};
     {
         Log log([](std::string_view) { return true; }, {1, 2, "core"});
@@ -30,6 +32,7 @@ static void compactFrames() {
     std::string line;
     CHECK(std::getline(a, line) && line.find(R"("width":1920,"height":1080)") != line.npos);
     CHECK(line.find(R"("original_width":3840,"original_height":2160)") != line.npos);
+    CHECK(line.find("unknown_view") != line.npos && line.find("visible_arcs") == line.npos);
     CHECK(std::getline(a, line) && line.find(R"("frame_us":null)") != line.npos);
     CHECK(line.find(R"("sim_time":209999,)") != line.npos);
     CHECK(std::getline(b, line) && line.find(R"("width":1440,"height":1080)") != line.npos);
@@ -55,6 +58,10 @@ static void compactFrames() {
     std::stringstream calibrated;
     replay(name, calibrated);
     CHECK(std::getline(calibrated, line) && line.find(R"("width":3840,"height":2160,"view":1,)") != line.npos);
+    CHECK(line.find(R"("arc_candidates":1)") != line.npos);
+    checkWindowCorner(line);
+    CHECK(line.find(R"("arc_reason":"incomplete_geometry")") != line.npos);
+    CHECK(line.find("center_px") == line.npos && line.find(R"("accepted":false)") != line.npos);
     for (auto entry : {"profile.txt", "view1.png", "acceptance.png", "detach.png", "skip.png"})
         CHECK(fs::remove(profile / entry));
     CHECK(fs::remove(profile));

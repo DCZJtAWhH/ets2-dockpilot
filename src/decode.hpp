@@ -80,13 +80,38 @@ inline std::string observationFields(const JsonObject& data) {
          L"safe_x_m", L"safe_y_m", L"safe_half_length_m", L"safe_half_width_m",
          L"marker_x_px", L"marker_y_px", L"marker_rad"},
         {L"paused", L"connected", L"parking_brake", L"rear_known", L"accepted"});
-    if (data.HasKey(L"trailer_config_source")) {
-        auto code = [&](const wchar_t* key, std::initializer_list<std::string_view> allowed) {
-            auto text = winrt::to_string(data.GetNamedString(key));
-            if (std::find(allowed.begin(), allowed.end(), text) == allowed.end())
-                throw std::invalid_argument("unknown trailer evidence");
-            fields += std::format(R"(,"{}":"{}")", winrt::to_string(key), text);
+    auto code = [&](const wchar_t* key, std::initializer_list<std::string_view> allowed) {
+        auto text = winrt::to_string(data.GetNamedString(key));
+        if (std::find(allowed.begin(), allowed.end(), text) == allowed.end())
+            throw std::invalid_argument("unknown observation evidence");
+        fields += std::format(R"(,"{}":"{}")", winrt::to_string(key), text);
+    };
+    if (data.HasKey(L"arc_status")) {
+        code(L"arc_status", {"none", "partial", "complete", "ambiguous"});
+        code(L"arc_reason", {"no_arc", "incomplete_geometry", "unique_outline", "multiple_outlines",
+                             "conflicting_arcs", "candidate_limit"});
+        fields += typedFields(data, {L"white_components", L"near_score_min", L"far_score_min", L"arc_score_max"}, {});
+        auto arcs = data.GetNamedArray(L"visible_arcs");
+        if (arcs.Size() > 1024 || arcs.Size() != number(data, L"arc_candidates"))
+            throw std::invalid_argument("invalid arc count");
+        auto point = [](const auto& px) {
+            return std::format("[{},{}]", px.GetNumberAt(0), px.GetNumberAt(1));
         };
+        fields += std::format(R"(,"arc_candidates":{},"visible_arcs":[)", arcs.Size());
+        for (uint32_t i = 0; i < arcs.Size(); ++i) {
+            auto arc = arcs.GetObjectAt(i);
+            auto color = winrt::to_string(arc.GetNamedString(L"color"));
+            if (color != "white" && color != "green") throw std::invalid_argument("unknown arc color");
+            if (i) fields += ',';
+            fields += std::format(R"({{"px":{},"color":"{}","score":{}}})",
+                point(arc.GetNamedArray(L"px")), color, arc.GetNamedNumber(L"score"));
+        }
+        fields += ']';
+        if (data.GetNamedString(L"arc_status") == L"complete")
+            fields += std::format(R"(,"center_px":{},"front_rad":{})",
+                point(data.GetNamedArray(L"center_px")), data.GetNamedNumber(L"front_rad"));
+    }
+    if (data.HasKey(L"trailer_config_source")) {
         code(L"trailer_config_source", {"none", "trailer", "trailer.0"});
         code(L"trailer_config_reason", {"legacy", "detached", "no_config", "empty", "missing_count",
             "unsupported_count", "steerable", "missing_steer", "missing_position", "missing_hook",

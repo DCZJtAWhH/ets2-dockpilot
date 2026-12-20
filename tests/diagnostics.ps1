@@ -64,6 +64,19 @@ if ($history[-1].result -ne 'unknown' -or !($history.event -contains 'attempt.in
     throw 'next startup did not flag the interrupted attempt'
 }
 
+$observation = New-Event core 2 50 observation 0 | ConvertFrom-Json
+$observation | Add-Member -NotePropertyMembers @{ sim_time=10; recording_id=$null }
+$observation.data | Add-Member -NotePropertyMembers @{
+    visual_reason='no_marker'; prompt='none'; accepted=$false
+    arc_status='partial'; arc_reason='incomplete_geometry'; arc_candidates=1
+    visible_arcs=@(@{px=@(1209,561);color='green';score=0.8;path='PRIVATE'})
+}
+$observation | ConvertTo-Json -Depth 6 -Compress | Add-Content -LiteralPath $core -Encoding Ascii
+$exported = & .\dockpilot-diag.exe export 123
+$arc = ($exported | ConvertFrom-Json | Where-Object event -eq 'observation').data.visible_arcs[0]
+if ($LASTEXITCODE -or $exported -match 'PRIVATE' -or $arc.color -ne 'green' -or
+    $arc.score -ne 0.8 -or ($arc.px -join ',') -ne '1209,561') { throw 'Lost or unsanitized arc evidence' }
+
 $locked = [IO.File]::Open($core, 'Open', 'ReadWrite', 'Read')
 $unrelated = Join-Path $folder 'notes.jsonl'
 Set-Content -LiteralPath $unrelated -Value 'keep'

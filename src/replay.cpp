@@ -25,12 +25,6 @@ void reviewSurvey(std::string_view recording, const fs::path& path) {
             destination(t.city) == city && destination(t.company) == company && destination(t.geometry.build) == build &&
             destination(t.geometry.truck) == truck && destination(t.geometry.trailer) == trailer;
     };
-    auto normalized = [](const cv::Mat& input) {
-        cv::Mat image;
-        if (input.cols == 1920) return input;
-        cv::resize(input, image, {1920, 1080}, 0, 0, cv::INTER_AREA);
-        return image;
-    };
     auto load = [&](const wchar_t* name) {
         auto spec = config.GetNamedObject(L"templates").GetNamedArray(name);
         auto value = [&](unsigned i) {
@@ -45,7 +39,7 @@ void reviewSurvey(std::string_view recording, const fs::path& path) {
         Patch patch;
         replay(source, std::cout, value(0), nullptr, nullptr, [&](Id, const Observation& obs, const Frame& f, cv::Size size) {
             if (!compatible(obs.sample, f, size)) throw std::invalid_argument("incompatible survey reference");
-            patch = {area.tl(), normalized(f.image)(area).clone()};
+            patch = {area.tl(), survey::normalized(f.image)(area).clone()};
             cv::Scalar mean, deviation;
             cv::meanStdDev(patch.image, mean, deviation);
             if (cv::norm(deviation) < 12) throw std::invalid_argument("blank survey crop");
@@ -64,17 +58,19 @@ void reviewSurvey(std::string_view recording, const fs::path& path) {
             sequence = {};
             return std::string(R"(,"survey":null)");
         }
-        auto image = normalized(f.image);
+        auto image = survey::normalized(f.image);
         auto prompt = patches.prompt(image);
         auto detection = survey::detect(image, survey::correlation(image, patches.cab) >= 0.95);
-        auto onset = sequence.update(obs, f.captured, detection.side, prompt);
+        auto side = detection.verdict().status == "ambiguous" ? "ambiguous" : detection.side;
+        auto onset = sequence.update(obs, f.captured, side, prompt);
         auto fields = survey::pixels(detection);
         if (obs.rig) {
             auto p = local(obs.sample.trailer, origin);
             fields += std::format(R"(,"trailer_sdk_local_m_rad":[{},{},{}])", p.x, p.y, p.angle);
         }
         return std::format(R"(,"survey":{{"outlines":{},"side":"{}","prompt":"{}","acceptance_onset_us":{}{}}})",
-            detection.count, detection.side, prompt, onset ? std::to_string(onset) : "null", fields);
+            detection.limited ? "null" : std::to_string(detection.count), side, prompt,
+            onset ? std::to_string(onset) : "null", fields);
     });
 }
 
