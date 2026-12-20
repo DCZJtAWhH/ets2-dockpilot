@@ -64,7 +64,8 @@ Output drive(Keys keys, bool focused) {
     auto emit = [&](const ControlEvent& event) {
         active->exchange.record(event, t);
         auto name = std::string_view(event.name);
-        if (name == "input.applied" || name == "input.feedback" || name == "input.cleared") return;
+        if (name == "input.applied" || name == "input.feedback" || name == "input.cleared" ||
+            name == "input.motion") return;
         bool alarm = name == "takeover.requested";
         if (name == "attempt.requested") attempt = event.attempt;
         if (alarm) terminal.phase = Phase::takeover;

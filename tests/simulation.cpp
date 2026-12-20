@@ -130,6 +130,20 @@ int main(int argc, char** argv) try {
         return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "invalid") {
+        Attempt nearLimit;
+        auto& t = nearLimit.t;
+        const auto start = nearLimit.guard.authorization();
+        t.captured = start + 179800000;
+        auto plan = nearLimit.drive.next(42, start, 1, t, nearLimit.scene, .02, {});
+        CHECK(!plan.command.stop && !plan.command.direction);
+        t.captured = start + 179830000;
+        auto move = nearLimit.drive.next(42, start, 2, t, nearLimit.scene, .02, {});
+        CHECK(move.command.direction == -1);
+        CHECK(move.command.expires == start + 179990000);
+        t.captured = start + 179990000;
+        move = nearLimit.drive.next(42, start, 3, t, nearLimit.scene, .02, {});
+        CHECK(move.command.direction == -1);
+        CHECK(move.command.expires == start + 180000000);
         Attempt stale;
         stale.age = .21;
         stale.step();

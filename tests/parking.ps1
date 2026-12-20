@@ -75,7 +75,9 @@ function Test-DamagedAttempt($change) {
     } catch { "report-$change threw $($_.Exception.Message)" }
 }
 $failures = @()
-foreach ($change in 'lost', 'other', 'missing', 'job', 'world', 'old', 'skip', 'deleted', 'observer') {
+$observationChanges = 'lost','other','missing','job','world','old','skip','deleted','observer',
+    'oldFrame','oldSample','futureFrame','blocked','zeroGap','insufficient'
+foreach ($change in $observationChanges) {
     $modified = 0
     $lines | ForEach-Object {
         $row = $_ | ConvertFrom-Json
@@ -96,6 +98,12 @@ foreach ($change in 'lost', 'other', 'missing', 'job', 'world', 'old', 'skip', '
                     'job' { $row.data.job_id = 2 }
                     'world' { $row.data.world_version = 1 }
                     'observer' { $row.instance_id = '4321' }
+                    'oldFrame' { $row.data.frame_us = $grant.mono_us - 1 }
+                    'oldSample' { $row.data.captured_us = $grant.mono_us - 1 }
+                    'futureFrame' { $row.data.frame_us = $row.mono_us + 1 }
+                    'blocked' { $row.data.world_reason = 'blocked' }
+                    'zeroGap' { $row.data.available_m = 0 }
+                    'insufficient' { $row.data.available_m = $row.data.required_m }
                 }
             } else { $_; return }
             ++$modified
@@ -111,21 +119,29 @@ $lines | Set-Content -LiteralPath (Join-Path $copy.FullName $core.Name) -Encodin
 $plugin = Get-ChildItem $run.FullName -Filter 'plugin-*.jsonl' | Select-Object -First 1
 $pluginLines = Get-Content $plugin.FullName
 $changes = 'absent','null','different','instance','peer','loss','duplicate','reason','terminal','order',
-    'control','controlPeer','hiddenRevocation','sequence'
+    'control','controlPeer','hiddenRevocation','sequence','oldPark','oldMotion','gear','missingMotion'
 foreach ($change in $changes) {
     $modified = 0
     $pluginLines | ForEach-Object {
         $row = $_ | ConvertFrom-Json
         if ($row.attempt_id -ne $id) { $_; return }
-        if ($row.event -eq 'safety.parked' -and $change -in 'absent','null','different','instance','peer','order') {
+        if ($row.event -eq 'safety.parked' -and $change -in 'absent','null','different','instance','peer','order','oldPark') {
             switch ($change) {
                 'absent' { $row.data.PSObject.Properties.Remove('authorization_id') }
                 'null' { $row.data.authorization_id = $null }
                 'different' { $row.data.authorization_id = $id + 1 }
                 'instance' { $row.instance_id = '1234' }
                 'peer' { $row.data.peer_instance_id = '1234' }
+                'oldPark' { $row.data.captured_us = $grant.mono_us - 1 }
                 'order' { $row.event = 'authorization.revoked'; $row.reason_code = 'COMPLETED' }
             }
+        } elseif ($row.event -eq 'input.motion' -and $change -eq 'oldMotion') {
+            $row.data.captured_us = $grant.mono_us - 1
+        } elseif ($row.event -eq 'input.motion' -and $change -eq 'gear') {
+            $row.data.gear = 1
+        } elseif ($row.event -eq 'input.motion' -and $change -eq 'missingMotion') {
+            ++$modified
+            return
         } elseif ($row.event -eq 'safety.stopped' -and $change -eq 'loss') {
             $row.event = 'authorization.revoked'
             $row.reason_code = 'CORE_LOST'
@@ -156,4 +172,45 @@ foreach ($change in $changes) {
     if (!$modified) { throw "No matching event for $change" }
     $failures += @(Test-DamagedAttempt $change)
 }
+# A parked rig with a prompt is insufficient when no sample shows actual travel.
+foreach ($source in $plugin,$core) {
+    Get-Content $source.FullName | ForEach-Object {
+        $row = $_ | ConvertFrom-Json
+        if ($row.attempt_id -eq $id -and $row.data.speed_mps) {
+            $row.data.speed_mps = 0
+            $row | ConvertTo-Json -Depth 4 -Compress
+        } else { $_ }
+    } | Set-Content -LiteralPath (Join-Path $copy.FullName $source.Name) -Encoding Ascii
+}
+$failures += @(Test-DamagedAttempt 'stationary')
+# Even a sparse trace cannot use the same telemetry sample for driving and parking.
+$confirmed = $recognized | Where-Object { $_.data.parking_brake } | Select-Object -First 1
+@($site | Where-Object { $_.mono_us -lt $grant.mono_us }) + @($confirmed) |
+    ForEach-Object { $_ | ConvertTo-Json -Depth 4 -Compress } |
+    Set-Content -LiteralPath (Join-Path $copy.FullName $core.Name) -Encoding Ascii
+function Write-Motion($Captured, $Logged) {
+    $pluginLines | ConvertFrom-Json | Where-Object { $_.attempt_id -eq $id -and
+        $_.event -in 'attempt.requested','authorization.granted','input.motion','safety.parked',
+            'authorization.revoked','input.cleared','attempt.finished' } | ForEach-Object {
+        if ($_.event -eq 'input.motion') {
+            $_.data.captured_us = $Captured
+            $_.mono_us = $Logged
+        }
+        $_ | ConvertTo-Json -Depth 4 -Compress
+    } | Set-Content -LiteralPath (Join-Path $copy.FullName $plugin.Name) -Encoding Ascii
+}
+Write-Motion $confirmed.data.captured_us $confirmed.data.captured_us
+$failures += @(Test-DamagedAttempt 'motionAtRest')
+# A plugin callback can log a prior sample after the aligned core image is logged.
+Write-Motion ($confirmed.data.captured_us - 1) ($confirmed.mono_us + 1)
+$later = & .\dockpilot-diag.exe export $run.Name $id
+if (($later[-1] | ConvertFrom-Json).result -ne 'completed') { $failures += 'diag-delayedMotion' }
+$later[-1] = $raw[-1]
+$later | Set-Content -LiteralPath "$exports\attempt.jsonl" -Encoding Ascii
+if ((& $tool -Exports $exports | ConvertFrom-Json).groups[0].completed -ne 1) { $failures += 'report-delayedMotion' }
 if ($failures.Count) { throw "Inconsistent completion evidence accepted ($failures)" }
+$motion = @($trace | Where-Object event -eq 'input.motion')
+if ($motion.Count -ne 1 -or $motion[0].data.speed_mps -ge -.02 -or
+    $motion[0].data.captured_us -le $grant.mono_us -or $motion[0].data.captured_us -gt $recognized[0].data.frame_us) {
+    throw 'Missing first motion feedback in default diagnostics'
+}

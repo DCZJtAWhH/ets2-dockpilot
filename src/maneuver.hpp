@@ -15,7 +15,7 @@ struct Decision {
 };
 
 class Maneuver {
-    static constexpr Id timeLimit = 180000000, waitLimit = 15000000;
+    static constexpr Id timeLimit = Command::parkingLimitUs, waitLimit = 15000000;
     struct Tick {
         Command hold;
         const Telemetry& t;
@@ -253,6 +253,7 @@ public:
         Command hold{instance, authorization, seq, now, now + Command::lifetimeUs, 0, 0, 0, 1};
         feedback.reset();
         auto result = decide({hold, t, scene, age, std::min(.16, double(now - last) / 1e6), countdown}, remaining);
+        if (result.command.direction) result.command.expires = Command::motionExpiry(authorization, now);
         last = now;
         result.plan = plan;
         result.elapsedUs = elapsed;

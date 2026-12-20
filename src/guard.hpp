@@ -102,6 +102,7 @@ class Guard {
         if (!focused) return "FOCUS_LOST";
         if (!ready(now, t)) return "STALE_TELEMETRY";
         if (instance != peer) return "CORE_LOST";
+        if (parkingMode && now - attemptId >= Command::parkingLimitUs) return "EXPIRED";
         if (current.seq ? now >= current.expires : now - attemptId >= Command::lifetimeUs) return "EXPIRED";
         if (t.job != job) return "JOB_CHANGED";
         if (parkingMode && !attached(t)) return "UNCONFIRMED";
@@ -342,7 +343,11 @@ public:
             if (notice.round && visibleRound == notice.round) {
                 if (!notice.shown) notice.shown = now;
             } else notice.shown = 0;
-            if (current.direction * t.speedMps > .02 && !last.brake && brakeVerified) drove = true;
+            if (parkingMode && !drove && !abortReason && brakeVerified && !last.brake && !t.parked &&
+                current.direction * t.speedMps > .02 && current.direction * t.engineGear > 0) {
+                drove = true;
+                report("input.motion", "", last);
+            }
             if (!responded(now, t)) {
                 revoke("NO_RESPONSE", report);
                 alert("NO_RESPONSE", report);

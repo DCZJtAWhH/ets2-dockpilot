@@ -93,7 +93,7 @@ inline Row decode(std::string_view line, std::string_view run) {
         "attempt.finished", "attempt.interrupted", "observation", "observation.failed", "recording.failed",
         "profile.invalid", "profile.loaded", "profile.released", "recording.suspended", "control.request", "maneuver",
         "authorization.granted", "authorization.revoked",
-        "brake.handover", "brake.released", "input.applied", "input.rejected", "input.feedback",
+        "brake.handover", "brake.released", "input.applied", "input.rejected", "input.feedback", "input.motion",
         "input.cleared", "takeover.requested", "takeover.player", "safety.brake_requested",
         "safety.stopped", "safety.parked", "safety.last_input", "safety.last_feedback", "bindings.checked"};
     static const std::set<std::string> reasons{
@@ -178,6 +178,19 @@ inline Row decode(std::string_view line, std::string_view run) {
         row.promptConflict = row.accepted != (data.GetNamedString(L"prompt") == L"acceptance");
         auto id = [&](const wchar_t* key) { return present(key) ? number(data, key) : Id{}; };
         row.target = {id(L"job_id"), id(L"world_version"), id(L"target_id"), id(L"depot_id"), id(L"rig_id")};
+        row.frame = id(L"frame_us");
+        if (row.accepted && present(L"required_m") && present(L"available_m")) {
+            const auto required = data.GetNamedNumber(L"required_m");
+            row.clear = data.GetNamedString(L"world_reason", L"") == L"clear" && required > 0 &&
+                data.GetNamedNumber(L"available_m") > required;
+        }
+    }
+    if (present(L"captured_us")) row.captured = number(data, L"captured_us");
+    if (row.event == "input.motion") {
+        const auto speed = data.GetNamedNumber(L"speed_mps", 0.);
+        row.moving = present(L"command_id") && number(data, L"command_id") &&
+            data.GetNamedBoolean(L"connected", false) && !data.GetNamedBoolean(L"parking_brake", true) &&
+            std::abs(speed) > .02 && std::abs(speed) <= 5. / 3.6 && speed * data.GetNamedNumber(L"gear", 0.) > 0;
     }
     if ((row.control && row.event == "safety.parked") || row.accepted)
         row.parked = data.GetNamedBoolean(L"connected", false) && data.GetNamedBoolean(L"parking_brake", false) &&

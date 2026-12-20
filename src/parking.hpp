@@ -177,7 +177,7 @@ public:
         if (request.authorization != active.grant) return {};
         active.released = request.released;
         active.countdown = request.countdown;
-        if (now - id >= 180000000) stop("EXPIRED");
+        if (now - id >= Command::parkingLimitUs) stop("EXPIRED");
         if (active.captured && now - active.captured >= Command::lifetimeUs) stop("VIEW_LOST");
         Command command{request.instance, active.grant, request.seq, now, now + Command::lifetimeUs, 0, 0, 0, 1};
         command.stop = active.grant && stopping();
@@ -189,7 +189,7 @@ public:
             command.steer = d.command.steer;
             command.throttle = d.command.throttle;
             command.brake = d.command.brake;
-            if (command.direction) command.expires = active.captured + Command::lifetimeUs;
+            if (command.direction) command.expires = Command::motionExpiry(id, active.captured);
             if (active.phase != status.phase || d.plan != active.plan || active.lastReason != d.reason ||
                 d.segment != active.segment || now - active.logged >= 500000) {
                 active.logged = now;

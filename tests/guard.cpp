@@ -77,6 +77,36 @@ int main() try {
     auto driveCommand = authorized.request();
     driveCommand.status.phase = Phase::adjusting;
     CHECK(authorized.tick(driveCommand).throttle == .2f);
+    // A backend command issued at 179.990 s can still have most of its 160 ms
+    // lifetime left. The plugin must stop it even if the backend fails to.
+    auto nearLimit = authorized;
+    const Id deadline = nearLimit.guard.attempt() + 180000000;
+    while (nearLimit.now < deadline - 20000)
+        CHECK(nearLimit.tick(nearLimit.hold(Phase::planning)) == (Output{.brake = 1}));
+    nearLimit.now = deadline - 10000;
+    auto lastMove = nearLimit.request();
+    lastMove.status.phase = Phase::adjusting;
+    auto lateDelivery = nearLimit;
+    CHECK(nearLimit.tick(lastMove).throttle == .2f);
+    nearLimit.now = deadline - 1;
+    CHECK(nearLimit.tick().throttle == .2f);
+    nearLimit.now = deadline;
+    CHECK(nearLimit.guard.needsCheck(deadline, nearLimit.t, {}, true, nearLimit.instance));
+    CHECK(nearLimit.tick() == (Output{.brake = 1}));
+    CHECK(!nearLimit.guard.authorization());
+    CHECK(nearLimit.tick().park);
+    nearLimit.t.parked = 1;
+    CHECK(nearLimit.tick() == Output{});
+    CHECK(nearLimit.events.back() == "attempt.finished" && nearLimit.reasons.back() == "EXPIRED");
+    auto simultaneousExit = lateDelivery;
+    simultaneousExit.now = deadline;
+    simultaneousExit.keys.exit = true;
+    CHECK(simultaneousExit.tick(lastMove) == Output{});
+    CHECK(simultaneousExit.reasons.back() == "EXIT");
+    lateDelivery.now = deadline + 10000;
+    CHECK(lateDelivery.tick(lastMove) == (Output{.brake = 1}));
+    CHECK(!lateDelivery.guard.authorization());
+    CHECK(std::ranges::count(lateDelivery.events, "input.rejected") == 1);
     auto blocked = authorized;
     auto obstruction = blocked.hold(Phase::waiting);
     strcpy_s(obstruction.status.reason.data(), obstruction.status.reason.size(), "BLOCKED");

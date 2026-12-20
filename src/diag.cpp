@@ -6,11 +6,15 @@
 namespace {
 using namespace dp;
 
+bool fresh(Id captured, Id logged) {
+    return captured && captured <= logged && logged - captured < Command::lifetimeUs;
+}
+
 // Only a completed attempt needs the full plugin handoff. Rejections and
 // historical observation-only recordings can lack a driving authorization.
 struct Completion {
-    static constexpr std::array<std::string_view, 6> order{
-        "attempt.requested", "authorization.granted", "safety.parked",
+    static constexpr std::array<std::string_view, 7> order{
+        "attempt.requested", "authorization.granted", "input.motion", "safety.parked",
         "authorization.revoked", "input.cleared", "attempt.finished"};
     size_t next{};
     std::string plugin;
@@ -28,9 +32,11 @@ struct Completion {
         if (!row.connection.peer || plugin.starts_with('0') || row.instance != plugin ||
             std::to_string(row.connection.peer) != core) return false;
         if (!step) return row.event != "observation";
+        const bool terminal = row.event == "authorization.revoked" || row.event == "input.cleared" ||
+                              row.event == "attempt.finished";
         if (next == order.size() || row.event != order[next] ||
             row.authorization != (next ? row.attempt : 0) ||
-            row.reason != (next >= 3 ? "COMPLETED" : "")) return false;
+            row.reason != (terminal ? "COMPLETED" : "")) return false;
         ++next;
         return true;
     }
@@ -61,18 +67,24 @@ int timeline(std::string_view run, Id attempt) {
     std::map<std::pair<std::string, std::string>, const Row*> previous;
     std::set<std::string> peers;
     struct Attempt {
-        bool requested{}, finished{}, rejected{}, observed{}, test{}, granted{}, takeover{}, accepted{}, parked{};
+        bool requested{}, finished{}, rejected{}, observed{}, test{}, takeover{}, parked{};
+        Id granted{}, motion{}, firstAcceptance{}, recognizedParked{};
         std::string first, finalReason;
         Row::Target target{};
         Completion completion;
-        bool conflict{}, recognizedParked{};
+        bool conflict{};
 
         void observe(const Row& row) {
             observed = !row.attempt && row.observation.recording;
             if (!requested || finished) return;
-            if (row.promptConflict || (!granted && row.accepted) || (accepted && !row.accepted)) conflict = true;
-            accepted = granted && row.accepted;
-            recognizedParked = accepted && row.parked;
+            if (row.promptConflict || (firstAcceptance && !row.accepted)) conflict = true;
+            if (row.accepted) {
+                if (!granted || !fresh(row.captured, row.mono) || row.frame < row.captured ||
+                    row.frame > row.mono || !row.clear) conflict = true;
+                // The plugin may log motion after the core logs a later sample.
+                if (!firstAcceptance || row.captured < firstAcceptance) firstAcceptance = row.captured;
+            }
+            recognizedParked = row.accepted && row.parked ? row.captured : 0;
             // A view switch can leave the bay unknown during startup only.
             const auto& next = row.target;
             if (!next.bay && !granted) return;
@@ -104,11 +116,18 @@ int timeline(std::string_view run, Id attempt) {
         if (row.control) status.test = true;
         if (row.process == "plugin" && row.event == "authorization.granted") {
             if (!status.target.bay) status.conflict = true;
-            status.granted = true;
+            status.granted = row.mono;
         }
         if (row.event == "takeover.player") status.takeover = true;
+        if (row.event == "input.motion") {
+            if (!row.moving || row.captured <= status.granted || !fresh(row.captured, row.mono))
+                status.conflict = true;
+            status.motion = row.captured;
+        }
         if (row.process == "core" && row.event == "observation") status.observe(row);
-        if (row.process == "plugin" && !status.finished && status.recognizedParked && row.parked)
+        if (row.process == "plugin" && !status.finished && status.recognizedParked && row.parked &&
+            row.captured >= status.recognizedParked && row.captured <= row.mono &&
+            fresh(status.recognizedParked, row.mono))
             status.parked = true;
         if (row.process == "plugin" && row.event == "attempt.requested") {
             status.requested = true;
@@ -126,7 +145,7 @@ int timeline(std::string_view run, Id attempt) {
         if (status.observed && !status.requested) continue;
         if (status.finalReason == "COMPLETED" &&
             (!status.parked || !status.requested || status.takeover || status.rejected || status.conflict ||
-             status.completion.next != Completion::order.size()))
+             status.firstAcceptance <= status.motion || status.completion.next != Completion::order.size()))
             status.finished = false;
         if (!status.finished) ++unknown;
         if (!status.finished || !status.requested || (!status.test && !status.rejected)) ++gaps;

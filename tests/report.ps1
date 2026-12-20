@@ -44,10 +44,13 @@ function Write-Attempt([int]$Id, $Result, $Reason, $Depot, $Debug = $false, $Gap
             New-Event maneuver 2900 @{plan_id=4;planning_us=320;retries=2} core
         }
         if ($Result -eq 'completed') {
+            New-Event input.motion 2950 @{command_id=6;captured_us=2920;connected=$true;parking_brake=$false
+                speed_mps=-.15;gear=-1}
             New-Event observation 3100 @{job_id=$Job;target_id=1;accepted=$true;prompt='acceptance';depot_id=$Depot
+                captured_us=3000;frame_us=3050;world_reason='clear';available_m=2;required_m=.5
                 rig_id=77;world_version=5;parking_brake=$true;connected=$true;speed_mps=0} core
             if ($Lost) { New-Event observation 3150 @{job_id=$Job;target_id=2;accepted=$false;depot_id=101;world_version=6} core }
-            New-Event safety.parked 3200 @{parking_brake=$true;speed_mps=0;connected=$true}
+            New-Event safety.parked 3200 @{parking_brake=$true;speed_mps=0;connected=$true;captured_us=3180}
             New-Event authorization.revoked 3300
             New-Event input.cleared 3400
         }

@@ -15,7 +15,7 @@ function Get-Distribution($Values) {
 }
 
 function Test-CompletionOrder($Events, $Id) {
-    $order = 'attempt.requested','authorization.granted','safety.parked',
+    $order = 'attempt.requested','authorization.granted','input.motion','safety.parked',
         'authorization.revoked','input.cleared','attempt.finished'
     $steps = @($Events | Where-Object { $_.event -in $order })
     if (($steps.event -join ',') -cne ($order -join ',')) { return $false }
@@ -68,7 +68,15 @@ function Read-Attempt($File) {
         $finish.reason_code -eq $summary.final_reason
     if ($complete) { $valid = $valid -and (Test-CompletionOrder $events $id) }
     if ($valid -and $complete) {
+        $lifetimeUs = 160000
         $grant = $plugin | Where-Object event -eq 'authorization.granted'
+        $motion = $plugin | Where-Object event -eq 'input.motion'
+        $travel = $motion.data
+        $valid = $travel.command_id -gt 0 -and $travel.connected -eq $true -and
+            $travel.parking_brake -eq $false -and [math]::Abs($travel.speed_mps) -gt .02 -and
+            [math]::Abs($travel.speed_mps) -le (5 / 3.6) -and $travel.speed_mps * $travel.gear -gt 0 -and
+            $travel.captured_us -gt $grant.mono_us -and $travel.captured_us -le $motion.mono_us -and
+            $motion.mono_us - $travel.captured_us -lt $lifetimeUs
         $accepted = $observations | Where-Object {
             $_.data.accepted -eq $true -and $_.mono_us -ge $grant.mono_us
         } | Select-Object -First 1
@@ -77,19 +85,25 @@ function Read-Attempt($File) {
             $null -ne $_.data.speed_mps -and [math]::Abs($_.data.speed_mps) -le .02 -and
             $_.mono_us -ge $accepted.mono_us -and $_.mono_us -le $finish.mono_us
         }
-        $valid = $grant -and $accepted -and $parked -and $summary.final_reason -eq 'COMPLETED' -and
+        $valid = $valid -and $accepted -and $parked -and $summary.final_reason -eq 'COMPLETED' -and
             $plugin.event -notcontains 'takeover.player'
         $targetBeforeGrant = $false
         $recognizedParked = $false
         foreach ($obs in $observations) {
             if (!$valid -or $obs.mono_us -gt $finish.mono_us) { continue }
-            if (($obs.data.accepted -eq $true) -ne ($obs.data.prompt -eq 'acceptance') -or
-                ($obs.data.accepted -and $obs.mono_us -lt $grant.mono_us)) { $valid = $false }
+            if (($obs.data.accepted -eq $true) -ne ($obs.data.prompt -eq 'acceptance')) { $valid = $false }
+            if ($obs.data.accepted -and ($obs.data.captured_us -le $travel.captured_us -or
+                $obs.data.frame_us -lt $obs.data.captured_us -or $obs.data.frame_us -gt $obs.mono_us -or
+                $obs.mono_us - $obs.data.captured_us -ge $lifetimeUs -or $obs.data.world_reason -cne 'clear' -or
+                $obs.data.required_m -le 0 -or $obs.data.available_m -le $obs.data.required_m)) { $valid = $false }
             if ($obs.mono_us -ge $accepted.mono_us -and !$obs.data.accepted) { $valid = $false }
             if ($obs.mono_us -le $parked.mono_us) {
                 $recognizedParked = $obs.data.accepted -eq $true -and $obs.data.parking_brake -eq $true -and
                     $obs.data.connected -eq $true -and $null -ne $obs.data.speed_mps -and
-                    [math]::Abs($obs.data.speed_mps) -le .02
+                    [math]::Abs($obs.data.speed_mps) -le .02 -and
+                    $parked.data.captured_us -ge $obs.data.captured_us -and
+                    $parked.data.captured_us -le $parked.mono_us -and
+                    $parked.mono_us - $obs.data.captured_us -lt $lifetimeUs
             }
             # A view switch can precede target acquisition. From the grant onward every frame must agree.
             if ($obs.data.target_id -or $obs.mono_us -ge $grant.mono_us) {

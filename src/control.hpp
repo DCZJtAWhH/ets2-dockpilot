@@ -1,5 +1,6 @@
 #pragma once
 #include "telemetry.hpp"
+#include <algorithm>
 
 namespace dp {
 enum class Phase : uint32_t {
@@ -28,8 +29,12 @@ struct Status {
 };
 
 struct Command {
+    static constexpr Id parkingLimitUs = 180000000;
     static constexpr Id lifetimeUs = 160000;
     static constexpr double lifetimeSeconds = double(lifetimeUs) / 1e6;
+    static constexpr Id motionExpiry(Id attempt, Id captured) {
+        return std::min(captured + lifetimeUs, attempt + parkingLimitUs);
+    }
     Id instance{}, authorization{}, seq{}, issued{}, expires{};
     int direction{}; // +1 drive, -1 reverse
     float steer{}, throttle{}, brake{};
