@@ -123,8 +123,11 @@ class Guard {
         if (parkingMode && now - attemptId >= Command::parkingLimitUs) return "EXPIRED";
         if (current.seq ? now >= current.expires : now - attemptId >= Command::lifetimeUs) return "EXPIRED";
         if (t.job != job) return "JOB_CHANGED";
-        if (parkingMode && rigFailure(t)) return "UNCONFIRMED";
-        if (parkingMode && grant && folding(t)) return "FOLD_LIMIT";
+        if (parkingMode) {
+            if (rigFailure(t)) return "UNCONFIRMED";
+            if (auto reason = t.geometry.trailerFailure()) return reason;
+            if (grant && folding(t)) return "FOLD_LIMIT";
+        }
         if (std::abs(t.speedMps) > 5.0 / 3.6) return "OVERSPEED";
         if (t.engineGear * t.speedMps < 0 && !stopped(t)) return "WRONG_DIRECTION";
         if (shifting && now - shifting >= 2000000) return "SHIFT_FAILED";
@@ -451,7 +454,10 @@ public:
         else if (!instance) refusal = "CORE_LOST";
         else if (!focused || t.paused || keys.inactive || keys.inputTimeout || takeover(keys, originalBrakes))
             refusal = "NOT_READY";
-        else if (parkingRequested) refusal = rigFailure(t);
+        else if (parkingRequested) {
+            refusal = rigFailure(t);
+            if (!refusal) refusal = t.geometry.trailerFailure();
+        }
         if (refusal) {
             report("attempt.finished", parkingRequested ? refusal : "NOT_READY");
             attemptId = 0;

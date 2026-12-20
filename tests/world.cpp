@@ -1,5 +1,6 @@
 #include "check.hpp"
 #include "world.hpp"
+#include "fixed_trailer.hpp"
 #include "recording.hpp"
 #include <sstream>
 using namespace dp;
@@ -41,7 +42,8 @@ Telemetry telemetry(Id time) {
     t.truck = {105.5, 0, 200, -0.25};
     t.rearZ = 1.5;
     t.trailer = {101.5, 0, 200, -0.25};
-    t.geometry = {{"truck"}, {"trailer"}, {"1.62.4.2"}, 3.5, 0.5, 5, 8, 15000, 6};
+    t.geometry = {{"truck"}, {"trailer"}, {"1.62.4.2"}, 3.5, 0.5, 0, 0, 15000};
+    fixedTrailer(t.geometry);
     return t;
 }
 
@@ -97,7 +99,7 @@ int main() try {
     overlap.replace(overlap.find("2 -8 4 0 3 5"), 12, "2 -8 0 0 3 7");
     auto ambiguous = Attempt(overlap).next(telemetry(10000), picture(10000));
     CHECK(!ambiguous.targetId && ambiguous.reason == "ambiguous_target" && ambiguous.matches == 2);
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < 9; ++i) {
         auto t = telemetry(20000 + i);
         if (!i) t.geometry.wheelbase = 3.7;
         if (i == 1) t.geometry.build[0] = '2';
@@ -106,6 +108,8 @@ int main() try {
         if (i == 4) t.geometry.cargoKg = 25000;
         if (i == 5) t.rearKnown = 0;
         if (i == 6) t.truck.x = 200;
+        if (i == 7) t.geometry.config.steerable = 0x30;
+        if (i == 8) t.geometry.config.steerKnown = 0x3e;
         CHECK(!attempt.next(t, picture(t.captured)).targetId);
     }
     auto reversed = picture(30000);

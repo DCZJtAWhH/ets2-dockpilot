@@ -138,6 +138,7 @@ Monitor::Monitor(Log& log, DWORD game, Id run) : parking(log), worker([this, &lo
                 scene.moving != lastMoving || scene.unknown != lastUnknown || scene.obstacles.size() != lastCount ||
                 obs.prompt != previous.prompt || obs.view != previous.view || obs.candidates != previous.candidates ||
                 obs.sample.job != previous.sample.job || obs.sample.epoch != previous.sample.epoch ||
+                obs.sample.geometry != previous.sample.geometry ||
                 obs.sample.available != previous.sample.available || now - lastLog >= 1000000;
             ObservationData data{};
             if (attempt || changed) {

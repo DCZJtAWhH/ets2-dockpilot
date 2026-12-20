@@ -186,7 +186,7 @@ class WorldModel {
     }
 
     bool compatible(const RigGeometry& g) const {
-        return matchesRig(g, truck, trailer) &&
+        return !g.trailerFailure() && matchesRig(g, truck, trailer) &&
             g.trailerWheels == wheels && std::abs(g.wheelbase - vehicle.wheelbase) < 0.02 &&
             std::abs(g.hitch - vehicle.hitch) < 0.02 && std::abs(g.drawbar - vehicle.drawbar) < 0.02;
     }

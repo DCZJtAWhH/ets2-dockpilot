@@ -70,17 +70,61 @@ class Sampler {
         }
     }
 
-    void vehicle(const scs_named_value_t* attrs, bool truck) {
+    using Source = TrailerConfig::Source;
+    void clearTrailer(Source source) {
         auto& g = current.geometry;
-        auto& id = truck ? g.truck : g.trailer;
-        id = {};
-        if (truck) {
-            g.wheelbase = g.hitch = 0;
-            current.rearKnown = 0;
-        } else {
-            g.trailerWheels = 0;
-            g.drawbar = g.axleZ = 0;
+        g.trailer = {};
+        g.trailerWheels = 0;
+        g.drawbar = g.axleZ = 0;
+        g.config = {.source = source};
+    }
+
+    void trailer(const scs_named_value_t* attrs, Source source) {
+        // Both aliases are full snapshots. Never fill gaps with another event's wheels.
+        clearTrailer(source);
+        auto& g = current.geometry;
+        auto& c = g.config;
+        if (!attrs || !attrs->name) {
+            c.empty = 1;
+            return;
         }
+        auto point = [](const scs_value_t& value, TrailerConfig::Point& out) {
+            if (value.type != SCS_VALUE_TYPE_fvector) return false;
+            const auto& p = value.value_fvector;
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
+            out = {p.x, p.y, p.z};
+            return true;
+        };
+        for (auto a = attrs; a->name; ++a) {
+            const std::string_view name(a->name);
+            const auto& v = a->value;
+            if (name == SCS_TELEMETRY_CONFIG_ATTRIBUTE_id && v.type == SCS_VALUE_TYPE_string &&
+                v.value_string.value && strlen(v.value_string.value) < g.trailer.size())
+                strcpy_s(g.trailer.data(), g.trailer.size(), v.value_string.value);
+            if (name == SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_count && v.type == SCS_VALUE_TYPE_u32) {
+                g.trailerWheels = v.value_u32.value;
+                c.countKnown = 1;
+            }
+            if (name == SCS_TELEMETRY_CONFIG_ATTRIBUTE_hook_position)
+                c.hookKnown = point(v, c.hook);
+            if (a->index >= c.wheels.size()) continue;
+            const auto bit = 1u << a->index;
+            if (name == SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_position && point(v, c.wheels[a->index]))
+                c.positions |= bit;
+            if (name == SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_steerable && v.type == SCS_VALUE_TYPE_bool) {
+                c.steerKnown |= bit;
+                if (v.value_bool.value) c.steerable |= bit;
+            }
+        }
+        g.updateTrailerModel();
+    }
+
+    void truck(const scs_named_value_t* attrs) {
+        auto& g = current.geometry;
+        auto& id = g.truck;
+        id = {};
+        g.wheelbase = g.hitch = 0;
+        current.rearKnown = 0;
         struct Wheel { double z{}; bool present{}; int steer{-1}, powered{-1}; };
         std::array<Wheel, 12> wheels{};
         unsigned count{};
@@ -104,7 +148,7 @@ class Sampler {
                 std::isfinite(v.value_fvector.z)) {
                 wheel.z = v.value_fvector.z;
                 wheel.present = true;
-                if (truck && (!current.rearKnown || wheel.z > current.rearZ)) {
+                if (!current.rearKnown || wheel.z > current.rearZ) {
                     current.rearZ = wheel.z;
                     current.rearKnown = 1;
                 }
@@ -113,32 +157,29 @@ class Sampler {
             if (name == SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_steerable) wheel.steer = v.value_bool.value;
             if (name == SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_powered) wheel.powered = v.value_bool.value;
         }
-        if (!hitched || !count || count > wheels.size() || count % 2 || (truck && count != 4)) return;
+        if (!hitched || count != 4) return;
         double sum{};
         unsigned rear{};
         for (unsigned i = 0; i < count; ++i) {
             const auto& w = wheels[i];
             if (!w.present) return;
-            bool driven = truck && std::abs(w.z - current.rearZ) < 0.02;
-            if (w.steer != int(truck && !driven) || (truck && w.powered != int(driven))) return;
+            bool driven = std::abs(w.z - current.rearZ) < 0.02;
+            if (w.steer != int(!driven) || w.powered != int(driven)) return;
             rear += driven;
             sum += w.z;
         }
         // In vehicle-local coordinates +Z points backwards. d is positive ahead of the axle.
-        if (truck && rear == 2) {
+        if (rear == 2) {
             g.wheelbase = 2 * current.rearZ - sum / 2;
             g.hitch = current.rearZ - hook;
-        } else if (!truck) {
-            g.axleZ = sum / count;
-            g.drawbar = g.axleZ - hook;
-            g.trailerWheels = count;
         }
     }
 
     void configure(const scs_telemetry_configuration_t& cfg) {
         std::string_view key(cfg.id);
-        if (key == SCS_TELEMETRY_CONFIG_truck) return vehicle(cfg.attributes, true);
-        if (key == SCS_TELEMETRY_CONFIG_trailer || key == "trailer.0") return vehicle(cfg.attributes, false);
+        if (key == SCS_TELEMETRY_CONFIG_truck) return truck(cfg.attributes);
+        if (key == SCS_TELEMETRY_CONFIG_trailer) return trailer(cfg.attributes, Source::trailer);
+        if (key == "trailer.0") return trailer(cfg.attributes, Source::trailer0);
         if (key == "trailer.1") current.geometry.additionalTrailer = cfg.attributes->name != nullptr;
         if (key != SCS_TELEMETRY_CONFIG_job) return;
         current.geometry.cargoKg = -1;
@@ -166,7 +207,10 @@ class Sampler {
         else if (id == SCS_TELEMETRY_EVENT_frame_end) {
             // Preserve the discontinuity even when the pipe worker skips an intermediate frame.
             bool attached = self.current.has(coupling) && self.current.connected;
-            if (self.coupled && !attached) ++self.current.epoch;
+            if (self.coupled && !attached) {
+                ++self.current.epoch;
+                self.clearTrailer(Source::detached);
+            }
             self.coupled = attached;
             self.input = self.current;
             std::unique_lock lock(self.mutex, std::try_to_lock);

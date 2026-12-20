@@ -249,9 +249,34 @@ $attempt = Get-ChildItem -LiteralPath $folder -Filter '*.dpr' | Select-Object -F
 if (!$attempt) { throw 'missing recorded attempt' }
 $data = & .\dockpilot-replay.exe replay $attempt.BaseName | ConvertFrom-Json
 if ($LASTEXITCODE -or $data[0].speed_mps -ne -2.5 -or $data[0].truck_y_m -ne -21.5 -or
+    $data[0].trailer_axle_type -ne 'fixed' -or $data[0].trailer_wheels -ne 4 -or
+    $data[0].drawbar_m -ne 8 -or $data[0].axle_z_m -ne 5 -or $data[0].trailer_steer_known_mask -ne 15 -or
     $data[0].sim_time -ne 42000 -or $data[0].visual_reason -ne 'no_frame' -or
     $data[0].destination_city -ne 'city' -or $data[0].destination_company -ne 'company') {
     throw 'did not reproduce the SDK sample'
+}
+# The host wrote one sample without an image. Remove the appended wheel snapshot
+# to reproduce DPR4-6, retaining the old count and model values verbatim.
+$bytes = [IO.File]::ReadAllBytes($attempt.FullName)
+$tail = 64 + [BitConverter]::ToUInt32($bytes, 4)
+$old = $bytes[0..(64 + 504 - 1)] + $bytes[$tail..($bytes.Length - 1)]
+[BitConverter]::GetBytes([uint32]504).CopyTo($old, 4)
+foreach ($version in '4', '5', '6') {
+    $old[3] = [byte][char]$version
+    $path = Join-Path $folder "10$version.dpr"
+    if ($version -eq '5') {
+        $owner = [BitConverter]::GetBytes([uint64]71) + [BitConverter]::GetBytes([uint64]72)
+        [IO.File]::WriteAllBytes($path, $old[0..23] + $owner + $old[24..($old.Length - 1)])
+        $row = & .\dockpilot-replay.exe replay-attempt 71 72 | ConvertFrom-Json
+    } else {
+        [IO.File]::WriteAllBytes($path, $old)
+        $row = & .\dockpilot-replay.exe replay "10$version" | ConvertFrom-Json
+    }
+    if ($LASTEXITCODE -or $row.trailer_wheels -ne 4 -or $row.drawbar_m -ne 8 -or $row.axle_z_m -ne 5 -or
+        $row.trailer_axle_type -ne 'unknown' -or $row.trailer_config_reason -ne 'legacy' -or
+        $null -ne $row.trailer_steer_known_mask -or $null -ne $row.trailer_mean_z_m) {
+        throw "Lost or inferred trailer data in DPR$version"
+    }
 }
 & .\dockpilot-replay.exe precompute $attempt.BaseName $data[0].observation_id
 if (!$LASTEXITCODE -or (Get-ChildItem $env:LOCALAPPDATA -Filter '*.dps' -Recurse)) {
@@ -289,7 +314,7 @@ Set-Location -LiteralPath $env:LOCALAPPDATA
 # with a 296-byte telemetry record, before rig geometry was appended.
 $bytes = [IO.File]::ReadAllBytes((Resolve-Path 'DockPilot\recordings\42.dpr').Path)
 $stride = [BitConverter]::ToUInt32($bytes, 4)
-$sampleStart = 40 + 8 + 16 # DPR4 header, command window, observation time and sample count
+$sampleStart = 40 + 8 + 16 # DPR7 header, command window, observation time and sample count
 $tail = $sampleStart + $stride
 $lengthOffset = $tail + 56 + 8 # original observation and frame timestamp
 $end = $lengthOffset + 8 + [BitConverter]::ToUInt64($bytes, $lengthOffset) - 1

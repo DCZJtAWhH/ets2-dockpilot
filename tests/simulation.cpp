@@ -1,4 +1,5 @@
 #include "check.hpp"
+#include "fixed_trailer.hpp"
 #include "guard.hpp"
 #include "maneuver.hpp"
 #include "files.hpp"
@@ -41,6 +42,7 @@ struct Attempt {
         t.available = (1 << channelCount) - 1;
         t.paused = 0;
         t.connected = 1;
+        fixedTrailer(t.geometry);
         t.engineGear = 1;
         t.job = 1;
         scene.version = scene.targetId = 1;
@@ -217,6 +219,7 @@ int main(int argc, char** argv) try {
         auto& t = obs.sample;
         t.available = (1u << channelCount) - 1;
         t.job = t.connected = obs.view = 1;
+        fixedTrailer(t.geometry);
         t.paused = 0;
         t.geometry.build = {"1.62.0.65535"};
         obs.inspected = true;

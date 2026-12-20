@@ -34,11 +34,30 @@ struct Header {
     static constexpr uint32_t legacyVersion = 0x31525044;
     static constexpr uint32_t catalogVersion = 0x32525044;
     static constexpr uint32_t continuedVersion = 0x33525044;
-    static constexpr uint32_t contextVersion = 0x34525044;
-    static constexpr uint32_t attemptVersion = 0x35525044;
-    static constexpr uint32_t compactVersion = 0x36525044;
+    static constexpr uint32_t oldContext = 0x34525044;
+    static constexpr uint32_t oldAttempt = 0x35525044;
+    static constexpr uint32_t oldCompact = 0x36525044;
+    static constexpr uint32_t contextVersion = 0x37525044;
+    static constexpr uint32_t attemptVersion = 0x38525044;
+    static constexpr uint32_t compactVersion = 0x39525044;
     uint32_t version = contextVersion, stride = sizeof(Telemetry);
     Origin origin;
+
+    bool attempt() const { return version == attemptVersion || version == oldAttempt; }
+    bool compact() const { return version == compactVersion || version == oldCompact; }
+    bool validLayout() const {
+        switch (version) {
+        case contextVersion: case attemptVersion: case compactVersion:
+            return stride == sizeof(Telemetry);
+        case legacyVersion:
+            if (stride == 296) return true; // M2, before RigGeometry
+            [[fallthrough]];
+        case catalogVersion: case continuedVersion: case oldContext: case oldAttempt: case oldCompact:
+            return stride == 504; // Before TrailerConfig
+        default:
+            return false;
+        }
+    }
 };
 
 struct RecordingAttempt {
@@ -54,7 +73,7 @@ struct Original {
     double score;
 };
 
-// DPR6 stores the original window dimensions alongside each JPEG so a 1080p
+// DPR6 and DPR9 store the original window dimensions alongside each JPEG so a 1080p
 // recording of a 4K window cannot be mistaken for native 1080p calibration.
 struct WindowSize {
     int32_t width, height;
@@ -159,26 +178,24 @@ inline void replay(std::string_view recording, std::ostream& out, Id selected = 
     std::ifstream input(recordingPath(recording), std::ios::binary, _SH_DENYWR);
     input.exceptions(std::ios::badbit | std::ios::failbit);
     auto header = readRecord<Header>(input);
-    // M2 records end before rig geometry. Leave any appended fields unknown.
-    constexpr uint32_t m2Stride = 296;
-    static_assert(sizeof(Telemetry) >= m2Stride);
+    if (!header.validLayout()) throw std::invalid_argument("wrong recording version or stride");
     Id recordedWorld{}, previousObservation{};
     std::string identity;
     RecordingAttempt owner;
-    if (header.version == Header::attemptVersion) {
+    if (header.attempt()) {
         owner = readRecord<RecordingAttempt>(input);
         if (!owner.run || !owner.attempt) throw std::invalid_argument("missing attempt");
         identity = std::format(R"(,"run_id":"{}","attempt_id":{})", owner.run, owner.attempt);
     }
-    const bool compact = header.version == Header::compactVersion;
-    const bool context = compact || header.version == Header::contextVersion || header.version == Header::attemptVersion;
+    const bool compact = header.compact();
+    const bool context = compact || header.attempt() || header.version == Header::contextVersion ||
+                         header.version == Header::oldContext;
     if (context || header.version == Header::catalogVersion || header.version == Header::continuedVersion) {
         recordedWorld = readRecord<Id>(input);
         if (context || header.version == Header::continuedVersion) previousObservation = readRecord<Id>(input);
-        if ((!context && !recordedWorld && !previousObservation) || header.stride != sizeof(Telemetry))
+        if (!context && !recordedWorld && !previousObservation)
             throw std::invalid_argument("bad recording header");
-    } else if (header.version != Header::legacyVersion || (header.stride != sizeof(Telemetry) && header.stride != m2Stride))
-        throw std::invalid_argument("wrong recording version");
+    }
     auto folder = recordedWorld ? calibrationRoot() / std::to_string(recordedWorld) : dataRoot() / "profile";
     auto calibration = extract || survey ? Calibration{} : loadCalibration(folder);
     if ((precompute || decisions) && (calibration.origin.x != header.origin.x || calibration.origin.z != header.origin.z))
@@ -201,6 +218,7 @@ inline void replay(std::string_view recording, std::ostream& out, Id selected = 
         while (count--) {
             Telemetry sample{};
             input.read(reinterpret_cast<char*>(&sample), header.stride);
+            if (header.stride < sizeof(Telemetry)) sample.geometry.config.source = TrailerConfig::Source::legacy;
             observer.push(sample);
         }
         auto original = readRecord<Original>(input);
