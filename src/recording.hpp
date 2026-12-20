@@ -106,7 +106,9 @@ inline void extractFrame(std::string_view attempt, Id id, const std::vector<unsi
         || written != png.size()) throw std::runtime_error("cannot save frame");
 }
 
-inline void replay(std::string_view attempt, std::ostream& out, Id extract = 0) {
+inline void replay(std::string_view attempt, std::ostream& out, Id selected = 0,
+                   void (*precompute)(const fs::path&, const Scene&) = nullptr) {
+    const Id extract = precompute ? 0 : selected;
     std::ifstream input(recordingPath(attempt), std::ios::binary, _SH_DENYWR);
     input.exceptions(std::ios::badbit | std::ios::failbit);
     auto header = readRecord<Header>(input);
@@ -123,7 +125,10 @@ inline void replay(std::string_view attempt, std::ostream& out, Id extract = 0) 
     } else if (header.version != Header::legacyVersion || (header.stride != sizeof(Telemetry) && header.stride != m2Stride))
         throw std::invalid_argument("wrong recording version");
     auto folder = recordedWorld ? calibrationRoot() / std::to_string(recordedWorld) : dataRoot() / "profile";
-    Observer observer(header.origin, extract ? Profile{} : loadCalibration(folder).profile);
+    auto calibration = extract ? Calibration{} : loadCalibration(folder);
+    if (precompute && (calibration.origin.x != header.origin.x || calibration.origin.z != header.origin.z))
+        throw std::invalid_argument("recorded origin mismatch");
+    Observer observer(header.origin, std::move(calibration.profile));
     auto world = extract ? WorldModel{} : loadWorld(header.origin, folder);
     Id id = previousObservation;
     while (input.peek() != EOF) {
@@ -160,6 +165,10 @@ inline void replay(std::string_view attempt, std::ostream& out, Id extract = 0) 
         auto scene = world.observe(obs, frame, double(commandWindowUs) / 1e6);
         if (recordedWorld && scene.version && recordedWorld != scene.version)
             throw std::invalid_argument("recorded depot mismatch");
+        if (precompute) {
+            if (id == selected) return precompute(folder, scene);
+            continue;
+        }
         auto& t = obs.sample;
         auto raw = [&](Channel c, const Placement& p) {
             return t.has(c) ? std::format("[{},{},{},{}]", p.x, p.height, p.z, p.turns) : std::string("null");
@@ -181,6 +190,6 @@ inline void replay(std::string_view attempt, std::ostream& out, Id extract = 0) 
             header.origin.x, header.origin.z, t.rearKnown ? std::format("{}", t.rearZ) : "null",
             raw(truckPose, t.truck), raw(trailerPose, t.trailer), evidence(id, obs, frame, scene));
     }
-    if (id == previousObservation || extract) throw std::invalid_argument("empty recording");
+    if (id == previousObservation || selected) throw std::invalid_argument("missing observation");
 }
 }
