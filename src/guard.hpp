@@ -21,6 +21,7 @@ class Guard {
     Command current{};
     Output last{};
     Id applied{}, sampled{};
+    enum class Batch { idle, pending, interrupted } batch{};
     struct Cleared {
         Id attempt{}, authorization{}, seq{}, at{};
     } cleared;
@@ -35,15 +36,6 @@ class Guard {
             matches(last.brake, t.serviceBrake)) mismatch = 0;
         else if (!mismatch) mismatch = now;
         return !mismatch || now - mismatch < 500000;
-    }
-    Output submit(Output output, const Telemetry& t, auto& report) {
-        if (attemptId && (output != last || current.seq != applied)) {
-            last = output;
-            applied = current.seq;
-            sampled = t.captured;
-            report("input.applied", "", output);
-        }
-        return output;
     }
     Id peer{}, epoch{}, job{};
     Id braking{}, stationary{};
@@ -219,7 +211,7 @@ class Guard {
         report("attempt.finished", reason);
         bool down = held;
         Id locked = acceptedJob;
-        Cleared pending{attemptId, grant, current.seq, now};
+        Cleared pending{attemptId, grant, applied, now};
         *this = {};
         acceptedJob = locked;
         held = down;
@@ -267,9 +259,29 @@ public:
         return hazard(now, instance, t, focused) != nullptr;
     }
 
-    template<class Emit>
+    // The SDK completes a batch on its last driving input. A protective
+    // correction must not acknowledge the interrupted command it replaced.
+    void completeInput(Output output, const Telemetry& t, auto emit) {
+        const Id seq = batch == Batch::interrupted ? 0 : current.seq;
+        if (batch == Batch::pending) batch = Batch::idle;
+        if (!attemptId || (output == last && seq == applied)) return;
+        last = output;
+        applied = seq;
+        sampled = t.captured;
+        emit(ControlEvent{"input.applied", "", attemptId, grant, applied, last});
+    }
+
+    // Simulations consume all driving inputs at once.
     Output tick(Id now, const Telemetry& t, Keys keys, bool focused, Id instance, const Command& command,
-                Emit emit, bool parkingRequested = false, bool displayReady = true, Id visibleRound = 0) {
+                auto emit, bool parkingRequested = false, bool displayReady = true, Id visibleRound = 0) {
+        auto out = beginInput(now, t, keys, focused, instance, command, emit,
+                              parkingRequested, displayReady, visibleRound);
+        completeInput(out, t, emit);
+        return out;
+    }
+
+    Output beginInput(Id now, const Telemetry& t, Keys keys, bool focused, Id instance, const Command& command,
+                      auto emit, bool parkingRequested, bool displayReady, Id visibleRound) {
         bool pressed = !std::exchange(held, keys.start) && keys.start;
         auto reject = [&](const char* reason) {
             if (command.seq) emit(ControlEvent{"input.rejected", reason, attemptId, command.authorization, command.seq});
@@ -284,9 +296,14 @@ public:
         auto report = [&](const char* event, const char* reason = "", Output out = {}) {
             emit(ControlEvent{event, reason, attemptId, grant, current.seq, out});
         };
+        if (attemptId && batch == Batch::pending) {
+            batch = Batch::interrupted;
+            if (current.seq != applied) report("input.rejected", "UNCONFIRMED");
+        }
+        if (batch == Batch::idle) batch = Batch::pending;
         if (attemptId) {
             if (sampled && t.captured > sampled) {
-                report("input.feedback", "", last);
+                emit(ControlEvent{"input.feedback", "", attemptId, grant, applied, last});
                 sampled = 0;
             }
             if (auto reason = takeover(keys, originalBrakes)) {
@@ -309,12 +326,12 @@ public:
                 // The plugin already holds the service brake during checks.
                 // A lost link or rolling rig must not silently release it.
                 if (!abortReason) abortReason = hazard(now, instance, t, focused);
-                if (!abortReason && !stopped(t)) abortReason = "UNCONFIRMED";
+                if (!abortReason && (batch == Batch::interrupted || !stopped(t))) abortReason = "UNCONFIRMED";
                 if (!abortReason && !displayReady) abortReason = "DISPLAY_UNAVAILABLE";
                 if (abortReason) {
                     reject(abortReason);
                     if (!ready(now, t) || !stopped(t) || !displayReady) alert(abortReason, report);
-                    return submit(protect(now, t, report), t, report);
+                    return protect(now, t, report);
                 }
                 const bool heldBrake = t.captured >= attemptId && matches(1, t.serviceBrake);
                 if (!heldBrake && now - attemptId >= 500000) {
@@ -338,15 +355,17 @@ public:
                         brakeVerified = !originalBrakes && t.captured >= released && current.issued >= released;
                     }
                 }
-                return submit({.brake = 1}, t, report);
+                return {.brake = 1};
             }
             if (auto reason = hazard(now, instance, t, focused)) revoke(reason, report);
             if (parkingMode && !displayReady) revoke("DISPLAY_UNAVAILABLE", report);
+            if (batch == Batch::interrupted) revoke("UNCONFIRMED", report);
             // Only count time after the UI has actually rendered this round.
             if (notice.round && visibleRound == notice.round) {
                 if (!notice.shown) notice.shown = now;
             } else notice.shown = 0;
-            if (parkingMode && !firstMotion && !abortReason && brakeVerified && !last.brake && !t.parked &&
+            if (parkingMode && !firstMotion && !abortReason && brakeVerified && applied && current.seq == applied &&
+                !last.brake && !t.parked &&
                 current.direction * t.speedMps > .02 && current.direction * t.engineGear > 0) {
                 firstMotion = t.captured;
                 report("input.motion", "", last);
@@ -379,9 +398,9 @@ public:
                     brakeVerified = true;
                 else if (now - released >= 500000) revoke("NO_RESPONSE", report);
             }
-            if (abortReason || firstAcceptance) return submit(protect(now, t, report), t, report);
-            if (!brakeVerified) return submit({.brake = 1}, t, report);
-            return submit(drive(now, t), t, report);
+            if (abortReason || firstAcceptance) return protect(now, t, report);
+            if (!brakeVerified) return {.brake = 1};
+            return drive(now, t);
         }
         if (!pressed) {
             originalBrakes = focused && !t.paused ? keys.brakes : 0;
@@ -415,7 +434,7 @@ public:
         originalBrakes = keys.brakes;
         released = now;
         if (originalBrakes) report("brake.handover");
-        return submit({.brake = 1}, t, report);
+        return {.brake = 1};
     }
 };
 }

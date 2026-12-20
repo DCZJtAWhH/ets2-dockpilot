@@ -159,6 +159,19 @@ foreach ($name in 'control.request','input.applied','input.feedback') {
     }
 }
 
+foreach ($scenario in 'partial_input','restart_input') {
+    $run = Get-ControlRun $scenario
+    $partial = & .\dockpilot-diag.exe export $run.Name | ConvertFrom-Json
+    $last = $partial | Where-Object event -eq 'safety.last_input'
+    $evidence = 'input.applied','input.feedback','safety.last_input','safety.last_feedback'
+    if ($last.data.target_brake -ne 1 -or !($partial.event -contains 'takeover.player') -or
+        ($partial | Where-Object { $_.event -in $evidence -and $_.data.command_id })) {
+        throw "$scenario replaced the last complete brake submission or produced false feedback"
+    }
+    if (!($partial | Where-Object { $_.event -eq 'input.rejected' -and $_.reason_code -eq 'UNCONFIRMED' -and
+        $_.data.command_id })) { throw "Missing decision for the interrupted throttle command in $scenario" }
+}
+
 $run = Get-ControlRun 'interruption'
 $fault = & .\dockpilot-diag.exe export $run.Name | ConvertFrom-Json
 $last = $fault | Where-Object event -eq 'safety.last_input'

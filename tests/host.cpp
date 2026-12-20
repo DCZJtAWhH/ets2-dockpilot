@@ -317,13 +317,49 @@ void exercise() {
     CHECK(messages.find("safety.parked") != std::string::npos);
 }
 
-void midFrameInterruption(bool delay) {
+void partialInput(bool restart) {
+    CHECK(sample("") == dp::Output{});
+    auto hold = sample("Z");
+    CHECK(hold.brake == 1);
+    scs_input_event_t event{};
+    eventually([&] {
+        telemetry(hold, 1, 0, false);
+        CHECK(device.input_event_callback(&event, SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame,
+                                          device.callback_context) == SCS_RESULT_ok);
+        CHECK(event.input_index == 0);
+        if (event.value_float.value > 0) return true;
+        for (unsigned i = 1; i < device.input_count; ++i) {
+            CHECK(device.input_event_callback(&event, 0, device.callback_context) == SCS_RESULT_ok);
+            CHECK(event.input_index == i);
+        }
+        return false;
+    });
+    if (restart) {
+        // Start the next frame before the SDK has polled throttle.
+        CHECK(poll() == hold);
+        CHECK(sample("X") == dp::Output{});
+        return;
+    }
+    // Take over before the SDK can poll throttle, with fresh brake feedback.
+    CHECK(SetEnvironmentVariableA("SIM_KEYS", "X"));
+    telemetry(hold, 1, 0, false);
+    CHECK(device.input_event_callback(&event, 0, device.callback_context) == SCS_RESULT_ok);
+    CHECK(event.input_index == 0 && !event.value_float.value);
+    CHECK(sample("X") == dp::Output{});
+}
+
+void midFrameInterruption(bool delay, bool restart = false) {
     auto moving = pullAway();
     telemetry(moving, 1, .5f, false);
     scs_input_event_t event{};
     CHECK(device.input_event_callback(&event, SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame,
                                       device.callback_context) == SCS_RESULT_ok);
     CHECK(event.input_index == 0 && event.value_float.value > 0);
+    if (restart) {
+        CHECK(poll() == dp::Output{.brake = 1});
+        CHECK(sample("X") == dp::Output{});
+        return;
+    }
     if (delay) Sleep(170);
     else CHECK(SetEnvironmentVariableA("SIM_KEYS", "X"));
     for (unsigned i = 0; i < 6; ++i) {
@@ -637,8 +673,9 @@ int main(int argc, char** argv) try {
     else if (simulatedView) calibrated(root / "DockPilot" / "profile");
     if (scenario == "parking_record_failure") std::ofstream(root / "DockPilot" / "recordings") << "blocked";
     if (scenario == "parking_unverified") simulatedView = false;
+    bool partialPoll = scenario == "partial_input" || scenario == "restart_input";
     bool simulation = parking || scenario == "takeover" || scenario == "exercise" ||
-                      scenario == "duplicate" || scenario == "interruption";
+                      scenario == "duplicate" || scenario == "interruption" || partialPoll;
     fs::copy_file(simulation ? "simulated.dll" : "dockpilot.dll", plugin);
     bool faulty = scenario == "timeout" || scenario == "disconnect" || scenario == "version";
     CHECK(SetEnvironmentVariableA("PEER_FAULT", scenario.c_str()));
@@ -846,6 +883,7 @@ int main(int argc, char** argv) try {
         emit(SCS_TELEMETRY_EVENT_started);
         if (scenario != "takeover") {
             if (scenario == "exercise") exercise();
+            else if (partialPoll) partialInput(scenario == "restart_input");
             else interruption(root, scenario == "duplicate");
             inputShutdown();
             shutdown();
@@ -891,6 +929,7 @@ int main(int argc, char** argv) try {
         CHECK(sample("Z") == dp::Output{});
         midFrameInterruption(false);
         midFrameInterruption(true);
+        midFrameInterruption(false, true);
         const std::pair<const char*, const char*> actions[]{
             {"A", "STEERING"}, {"D", "STEERING"}, {"W", "THROTTLE"}, {"\x10", "SHIFT"},
             {" ", "PARK"}, {"S", "BRAKE"}, {"X", "EXIT"}
