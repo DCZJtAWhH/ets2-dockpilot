@@ -9,11 +9,11 @@
 按 [README](../README.md#构建和自动验证) 配置构建目录后，运行模拟测试。每行将探针读到的配置与正式采样器对同一事件的处理结果并列输出。
 
 ```powershell
-cmake --build build-vs --config Release --target axle_probe_test
-ctest --test-dir build-vs -C Release -R '^axle_probe$' -V
+cmake --build build/vs --config Release --target axle_probe_test
+ctest --test-dir build/vs -C Release -R '^axle_probe$' -V
 ```
 
-1. 退出 ETS2，仅将 `build-vs\Release\axle-probe.dll` 复制到游戏的 `bin\win_x64\plugins`，保留原有 `dockpilot.dll`。
+1. 退出 ETS2，仅将 `build\vs\Release\axle-probe.dll` 复制到游戏的 `bin\win_x64\plugins`，保留原有 `dockpilot.dll`。
 2. 启动游戏，允许 SDK，载入已连接挂车的存档。无需驾驶或开启录制。在文档目录的 `Euro Truck Simulator 2\game.log.txt` 搜索 `AxleProbe`。按序号分别查看 `trailer` 和 `trailer.0`，载入完成前可能先出现 `empty`。
 3. 退出游戏后移除 `axle-probe.dll`。重新启动前保存需要复核的日志行。
 

@@ -9,13 +9,13 @@
 按 README 构建后在仓库根目录执行，构建目录按本机实际路径替换。两条命令都输出 JSON Lines，最后一条检查这两份指定样本。回放其他同配置录制时只需替换第一条命令的录制编号并另存结果。
 
 ```powershell
-$bin = '.\build-depot\Release\dockpilot-replay.exe'
+$bin = '.\build\vs\Release\dockpilot-replay.exe'
 $survey = '.\calibration\surveys\lyon-tradeaux.json'
-& $bin survey 627767341919 $survey | Set-Content -Encoding UTF8 .\build-depot\survey.jsonl
+& $bin survey 627767341919 $survey | Set-Content -Encoding UTF8 .\build\vs\survey.jsonl
 if ($LASTEXITCODE) { throw 'Survey failed' }
-& $bin survey 625160167945 $survey | Set-Content -Encoding UTF8 .\build-depot\short.jsonl
+& $bin survey 625160167945 $survey | Set-Content -Encoding UTF8 .\build\vs\short.jsonl
 if ($LASTEXITCODE) { throw 'Survey failed' }
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\lyon-survey.ps1 .\build-depot\survey.jsonl .\build-depot\short.jsonl
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\lyon-survey.ps1 .\build\vs\survey.jsonl .\build\vs\short.jsonl
 ```
 
 `survey` 只在有画面的行附加同名对象。配置不符时该对象为空值。此命令跳过已安装的在线模板与地图。原录制结果见 `original_*`，在线判据仍用 [普通回放](observation.md)复核。离线识别不会设置顶层 `accepted` 或 `target_id`。

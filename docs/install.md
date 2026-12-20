@@ -40,8 +40,8 @@ Get-ChildItem "$env:LOCALAPPDATA\DockPilot\logs" -Directory
 
 ## 维护者制包
 
-在仓库根目录按 README 使用 VS 2022 x64 完成 Release 构建。需要完整的 OpenCV 4.12 和 SCS SDK 1.17 目录及 Visual Studio 的 v143 x64 可再发行组件。运行下列命令生成 `build\package\DockPilot-<版本>-preview-x64.zip` 并留存输出的 SHA-256。脚本使用全新的 CMake 安装目录，拒绝非空兼容清单。对外分发前须单独核对第三方许可、运行库再分发授权、签名和实机发布门槛。
+在仓库根目录按 README 使用 VS 2022 x64 完成 Release 构建。需要完整的 OpenCV 4.12 和 SCS SDK 1.17 目录及 Visual Studio 的 v143 x64 可再发行组件。运行下列命令生成 `build\vs\package\DockPilot-<版本>-preview-x64.zip` 并留存输出的 SHA-256。脚本使用全新的 CMake 安装目录，拒绝非空兼容清单。对外分发前须单独核对第三方许可、运行库再分发授权、签名和实机发布门槛。
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\packaging\build.ps1 -Build build
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\packaging\build.ps1
 ```

@@ -12,16 +12,18 @@ M3 增加了[空场低速演练](docs/control.md)。默认仍由玩家驾驶。�
 
 ## 构建和自动验证
 
+所有构建都放在仓库根目录的 `build/<名称>/` 下。以下命令使用 `build/vs/`，Ninja 可用 `build/ninja/`，专项构建可另选子目录。打包脚本默认读取 `build/vs/`，使用其他构建目录时传入 `-Build build/<名称>`。ZIP 默认写入对应构建目录的 `package/`。
+
 在 Windows 10 1903+ 或 Windows 11 x64 上使用 VS 2022 的 C++ 桌面工具、Windows SDK、CMake 3.22+ 和 Windows PowerShell。下载并解压 [SCS SDK 1.17](https://download.eurotrucksimulator2.com/scs_sdk_1_17.zip)，指向包含 `include/scssdk_telemetry.h` 的目录。另需 [OpenCV 4.12 Windows x64](https://github.com/opencv/opencv/releases/tag/4.12.0) 预编译包，指向包含 OpenCVConfig.cmake 的 build 目录。准备好后构建和运行期间均无需联网。
 
 ```powershell
-cmake -S . -B build-vs -G "Visual Studio 17 2022" -A x64 -DSCS_SDK_ROOT=C:/sdk/scs_sdk_1_17 -DOpenCV_DIR=C:/opencv/build
-cmake --build build-vs --config Release --parallel
-ctest --test-dir build-vs -C Release --output-on-failure
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\packaging\build.ps1 -Build build-vs
+cmake -S . -B build/vs -G "Visual Studio 17 2022" -A x64 -DSCS_SDK_ROOT=C:/sdk/scs_sdk_1_17 -DOpenCV_DIR=C:/opencv/build
+cmake --build build/vs --config Release --parallel
+ctest --test-dir build/vs -C Release --output-on-failure
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\packaging\build.ps1
 ```
 
-MSVC 使用 C++20、/W4 和 /WX。玩家机器需有 x64 Visual C++ 运行库。测试在构建目录下隔离日志，并使用模拟 SDK 宿主加载真实 DLL。可用 `ctest --test-dir build-vs -C Release -R crash -V` 单独复现。
+MSVC 使用 C++20、/W4 和 /WX。玩家机器需有 x64 Visual C++ 运行库。测试在构建目录下隔离日志，并使用模拟 SDK 宿主加载真实 DLL。可用 `ctest --test-dir build/vs -C Release -R crash -V` 单独复现。
 
 | 用例 | 操作及观察 |
 |---|---|
@@ -42,10 +44,10 @@ MSVC 使用 C++20、/W4 和 /WX。玩家机器需有 x64 Visual C++ 运行库。
 
 按[实机验收清单](docs/real-game-acceptance.md)分阶段检查启停、只读采样、空场演练和真实任务。清单附现场记录与逐帧性能空表。
 
-1. 退出游戏，按[安装、升级和卸载说明](docs/install.md)部署 `build-vs/package` 下的开发预览 ZIP。诊断和回放工具保留在解压目录。
+1. 退出游戏，按[安装、升级和卸载说明](docs/install.md)部署 `build/vs/package` 下的开发预览 ZIP。诊断和回放工具保留在解压目录。
 2. 从 Steam 正常启动 ETS2，按游戏提示允许 SDK。无需移动或发出驾驶操作。进入能产生遥测帧的场景，在开发者控制台或文档目录下的 `Euro Truck Simulator 2/game.log.txt` 查找 DockPilot。应出现 `STANDBY`，任务管理器中只有一个无主窗口的后台进程。提示通过下一个 SDK 帧回调显示，在无帧期间会延后。
 3. 从任务管理器结束本次游戏对应的后台。检查退出提示、新进程、日志中的自检和再次待命。使用已启用的开发者控制台执行 `sdk reinit`、`sdk unload`、`sdk reload`，检查后台数量。退出游戏后应无残留。移走后台 EXE 再启动可复现 `START_FAILED`。实机帧耗时需另测。
-4. 可选拒启演练。在 `build-vs/Release` 目录运行 `.\host.exe probe` 即可生成隔离记录。实机演练可在完全退出 Steam 后，从设置了 `$env:DOCKPILOT_PROBE='1'` 的 PowerShell 启动 Steam，再正常启动游戏。每次插件激活仅在首次待命时模拟一次请求，收到 `M1_DISABLED` 和尝试编号。重启后台不会再发。退出 Steam 后在普通环境重新启动可关闭演练。
+4. 可选拒启演练。在 `build/vs/Release` 目录运行 `.\host.exe probe` 即可生成隔离记录。实机演练可在完全退出 Steam 后，从设置了 `$env:DOCKPILOT_PROBE='1'` 的 PowerShell 启动 Steam，再正常启动游戏。每次插件激活仅在首次待命时模拟一次请求，收到 `M1_DISABLED` 和尝试编号。重启后台不会再发。退出 Steam 后在普通环境重新启动可关闭演练。
 
 插件工作线程通过本机限定的重叠 I/O 命名管道握手，验证对端进程、协议版本、实例和递增序号。后台验证运行编号和协议，初始化独立日志并完成通信自检。约每 20 ms 尝试发送最新遥测，空闲约每 200 ms 心跳，单次 I/O 超时 1.5 秒。异常后按 250、500、1000 ms 退避，连续第四次失败提示 `RESTART_LIMIT` 并停用，重新激活插件可重试。运行满 30 秒重置连续失败计数。停用时插件撤销控制并发出信号，工作线程负责清理，作业对象在游戏异常退出时回收后台。
 

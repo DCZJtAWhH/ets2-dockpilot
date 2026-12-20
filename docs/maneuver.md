@@ -1,6 +1,6 @@
 # M5 自动路径规划与闭环控制
 
-[仿真入口](../tests/simulation.cpp)从一次启动键请求开始。人工场地和车组由测试注入，Guard 审核授权、换挡、制动及轴输出。仿真根据这些输出独立积分运动，将下一帧实测值送回控制器。运行 `ctest --test-dir build -C Release --output-on-failure -R "simulation|guard|world|course|export"`。几何到位仅用于测试运动，不能替代游戏停靠认可。仿真没有画面、实车阻力、轮胎侧滑、真实输入响应或载重标定证据。
+[仿真入口](../tests/simulation.cpp)从一次启动键请求开始。人工场地和车组由测试注入，Guard 审核授权、换挡、制动及轴输出。仿真根据这些输出独立积分运动，将下一帧实测值送回控制器。运行 `ctest --test-dir build/vs -C Release --output-on-failure -R "simulation|guard|world|course|export"`。几何到位仅用于测试运动，不能替代游戏停靠认可。仿真没有画面、实车阻力、轮胎侧滑、真实输入响应或载重标定证据。
 
 ## 后台接入
 

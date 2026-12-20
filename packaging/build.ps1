@@ -1,5 +1,5 @@
 param(
-    [string]$Build = 'build',
+    [string]$Build = "$PSScriptRoot\..\build\vs",
     [string]$Output = "$Build\package"
 )
 $ErrorActionPreference = 'Stop'

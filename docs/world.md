@@ -1,6 +1,6 @@
 # M4 车组与货场标定
 
-仅开发人员建立档案。观测、录制和回放仍只读，`world_reason=clear` 表示本帧的静态车组净空通过，不能据此发出驾驶指令或判定已停靠。安装包不提供已验证档案。合成样本和不同起点的可执行示例见 [tests/world.cpp](../tests/world.cpp)。执行 `ctest --test-dir build -C Release -R "world|telemetry|replay|export" --output-on-failure`。
+仅开发人员建立档案。观测、录制和回放仍只读，`world_reason=clear` 表示本帧的静态车组净空通过，不能据此发出驾驶指令或判定已停靠。安装包不提供已验证档案。合成样本和不同起点的可执行示例见 [tests/world.cpp](../tests/world.cpp)。执行 `ctest --test-dir build/vs -C Release -R "world|telemetry|replay|export" --output-on-failure`。
 
 ## 采样流程
 
