@@ -56,3 +56,29 @@ $group = (& "$PSScriptRoot/../tools/report.ps1" -Exports $env:LOCALAPPDATA | Con
 if ($group.planning_us.count -ne 2 -or $group.replans.max -ne 1 -or $null -ne $group.observation_to_apply_us) {
     throw 'Expected one timing per plan and one replan before the first poll'
 }
+
+$command = & "$Bin/simulation_test.exe" superseded recovery
+if ($LASTEXITCODE) { throw 'Missing recovery observation before the next poll' }
+$attempt = (& "$Bin/dockpilot-diag.exe" export 20 | ConvertFrom-Json)[0].attempt_id
+$export = & "$Bin/dockpilot-diag.exe" export 20 $attempt
+$trace = $export | ConvertFrom-Json
+$trigger = @($trace | Where-Object { $_.event -eq 'observation' -and $_.data.observation_id -eq 3 })
+$recovery = @($trace | Where-Object event -eq 'recovery')
+$moves = @($trace | Where-Object event -eq 'maneuver')
+$data = $recovery[0].data
+if ($LASTEXITCODE -or $trigger.Count -ne 1 -or $recovery.Count -ne 1 -or
+    $recovery[0].stage -ne 'M5' -or $recovery[0].reason_code -ne 'DEVIATION' -or
+    $trace[-1].first_anomaly -ne 'DEVIATION' -or $data.observation_id -ne 3 -or
+    $data.captured_us -ne $trigger[0].data.captured_us -or $data.lateral_m -ne .6 -or $data.trailer_y_m -ne .6 -or
+    $data.plan_id -ne 1 -or $data.plan_observation_id -ne 2 -or $data.retries -ne 1 -or
+    $null -ne $data.command_id -or $null -ne $data.issued_us -or $null -ne $data.direction -or
+    $moves.Count -ne 1 -or $moves[0].data.command_id -ne $command -or $moves[0].data.plan_id -ne 2 -or
+    $moves[0].data.observation_id -ne 4 -or @($trace | Where-Object event -eq 'plan').Count -ne 2) {
+    throw 'Recovery must preserve the original deviation without creating another plan or command'
+}
+$export | Set-Content -LiteralPath "$env:LOCALAPPDATA/replan.jsonl" -Encoding Ascii
+$group = (& "$PSScriptRoot/../tools/report.ps1" -Exports $env:LOCALAPPDATA | ConvertFrom-Json).groups[0]
+if ($group.planning_us.count -ne 2 -or $group.replans.max -ne 1 -or $group.max_retries.max -ne 1 -or
+    $null -ne $group.observation_to_apply_us) {
+    throw 'Recovery distorted planning counts, retry evidence or command timing'
+}

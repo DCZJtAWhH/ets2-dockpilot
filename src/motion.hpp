@@ -18,6 +18,7 @@ struct SearchStats {
 struct Route {
     std::vector<TravelSegment> segments;
     SearchStats stats;
+    unsigned changes{};
 };
 
 inline Pose poseError(Pose actual, Pose reference) {

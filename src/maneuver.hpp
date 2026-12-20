@@ -18,6 +18,7 @@ struct Decision {
     Id saturationUs{}, remainingUs{}, resumeUs{}, blockedSince{};
     double ageSeconds{};
     PlanStart planStart{};
+    const char* recoveryReason{};
 };
 
 class Maneuver {
@@ -59,7 +60,7 @@ class Maneuver {
         result.planStart = planStart;
         result.elapsedUs = elapsed;
         result.search = route.stats;
-        result.changes = route.segments.empty() ? 0 : route.segments.size() - 1;
+        result.changes = route.changes;
         result.segment = segment;
     }
 
@@ -302,7 +303,9 @@ public:
         feedback.reset();
         Tick tick{hold, observation, t, scene, age, std::min(.16, double(now - last) / 1e6), countdown, started};
         const auto waitUntil = blocked ? blocked + waitLimit : 0;
+        const bool recovering = recovery != nullptr;
         auto result = validAge ? decide(tick, remaining, ageUs) : tick.finish("STALE_TELEMETRY");
+        if (!recovering) result.recoveryReason = recovery;
         if (result.command.direction)
             result.command.expires = Command::motionExpiry(authorization, now, waitUntil);
         last = now;

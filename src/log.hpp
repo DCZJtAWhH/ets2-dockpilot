@@ -98,7 +98,7 @@ struct Row {
                code != "RESUMING" && code != "SUPERSEDED" && code != "REVOKED";
     }
     bool warning() const { return isWarning(reason); }
-    bool maneuverEvidence() const { return event == "maneuver" || event == "plan"; }
+    bool maneuverEvidence() const { return event == "maneuver" || event == "plan" || event == "recovery"; }
     std::string encode(std::string_view run) const {
         auto optionalText = [](const std::string& text) {
             return text.empty() ? "null" : std::format("\"{}\"", text);
@@ -244,7 +244,7 @@ class Log {
         std::string_view event = item.name;
         if (event == "authorization.granted") nextDetail = {};
         const bool revoked = event == "authorization.revoked";
-        const bool fault = (revoked || event == "control.request" || event == "maneuver") &&
+        const bool fault = (revoked || event == "control.request" || event == "maneuver" || event == "recovery") &&
                            Row::isWarning(item.reason) && item.reason != "TEST_STOP";
         if (revoked || fault) protectionUntil = item.mono + 2000000;
         if (fault) attachContext(item);
