@@ -10,6 +10,7 @@
 #include <bit>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <vector>
 #include <opencv2/imgcodecs.hpp>
 namespace fs = std::filesystem;
@@ -167,13 +168,15 @@ SCSAPI_RESULT registerDevice(const scs_input_device_t* info) {
     return SCS_RESULT_ok;
 }
 
-dp::Output poll() {
+dp::Output poll(std::initializer_list<const char*> keySamples = {}) {
     viewPulse = 0;
     dp::Output out;
     scs_input_event_t event{};
     auto flags = SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame;
     unsigned corrections = 0;
+    auto keys = keySamples.begin();
     for (unsigned i = 0; ; ++i) {
+        if (keys != keySamples.end()) CHECK(SetEnvironmentVariableA("SIM_KEYS", *keys++));
         auto result = device.input_event_callback(&event, flags, device.callback_context);
         flags = 0;
         if (result == SCS_RESULT_not_found) {
@@ -348,6 +351,38 @@ void partialInput(bool restart) {
     CHECK(sample("X") == dp::Output{});
 }
 
+void midFrameHandover() {
+    const dp::Output hold{.brake = 1};
+    auto start = [&](const char* brakes) {
+        CHECK(sample(brakes) == dp::Output{});
+        CHECK(sample((std::string("Z") + brakes).c_str(), hold) == hold);
+        messages.clear();
+    };
+    auto takeover = [](dp::Output out) {
+        CHECK(out == dp::Output{});
+        CHECK(messages.find("authorization.revoked BRAKE") != std::string::npos);
+        CHECK(messages.find("takeover.player BRAKE") != std::string::npos);
+    };
+    start("S");
+    takeover(poll({"ZS", "Z", "ZS"}));
+
+    start("S\x28"); // S and the down arrow.
+    takeover(poll({"ZS\x28", "ZS", "ZS\x28"}));
+
+    start("S");
+    CHECK(poll({"ZS", "Z"}) == hold);
+    takeover(sample("ZS", hold));
+
+    start("S");
+    CHECK(poll({"ZS", "Z"}) == hold);
+    CHECK(messages.find("brake.released") == std::string::npos);
+    CHECK(poll() == hold); // No telemetry from after release yet.
+    eventually([&] { return sample("Z", hold).throttle > 0; });
+    auto release = messages.find("brake.released");
+    CHECK(release != std::string::npos && release == messages.rfind("brake.released"));
+    CHECK(sample("X") == dp::Output{});
+}
+
 void midFrameInterruption(bool delay, bool restart = false) {
     auto moving = pullAway();
     telemetry(moving, 1, .5f, false);
@@ -452,8 +487,14 @@ void blockedDuringHandover(ParkingSignals& signals, bool release) {
     // The driver has not released the original brake. No tracking work is queued.
     const auto start = GetTickCount64();
     signals.blocked.set();
+    eventually([&] {
+        out = sample("ZS", out);
+        CHECK(out == (dp::Output{.brake = 1}));
+        auto prompt = hint();
+        return prompt.find(L"遇阻等待") != std::wstring::npos &&
+               prompt.find(L"松开行车制动后复核") != std::wstring::npos;
+    });
     if (release) {
-        hold("ZS");
         auto wait = [&](std::wstring_view prompt) {
             eventually([&] {
                 out = sample("Z", out);
@@ -976,6 +1017,7 @@ int main(int argc, char** argv) try {
         CHECK(partial.input_index == 0 && !partial.value_float.value);
         CHECK(poll() == dp::Output{});
         CHECK(sample("Z") == dp::Output{});
+        midFrameHandover();
         midFrameInterruption(false);
         midFrameInterruption(true);
         midFrameInterruption(false, true);

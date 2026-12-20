@@ -12,6 +12,7 @@ struct Drive {
     bool focus{true}, parking{};
     std::vector<std::string> events, reasons;
     Id applied{}, feedback{};
+    ControlEvent rejected{};
     Drive() {
         t.available = (1u << channelCount) - 1;
         t.paused = 0;
@@ -25,6 +26,7 @@ struct Drive {
                 reasons.push_back(e.reason);
                 if (events.back() == "input.applied") applied = e.seq;
                 if (events.back() == "input.feedback") feedback = e.seq;
+                if (events.back() == "input.rejected") rejected = e;
             }, parking, true, visibleRound);
         now += 20000;
         return out;
@@ -48,6 +50,15 @@ int main() try {
     CHECK(!pending.guard.authorization());
     pending.t.serviceBrake = 1;
     CHECK(pending.tick(pending.hold(Phase::checking)) == (Output{.brake = 1}));
+    auto premature = pending;
+    auto adjust = premature.request();
+    adjust.status.phase = Phase::adjusting;
+    CHECK(premature.tick(adjust) == Output{});
+    CHECK(!premature.guard.authorization() && !premature.guard.attempt());
+    CHECK(premature.rejected.seq == adjust.seq);
+    CHECK(std::ranges::count(premature.events, "input.rejected") == 1);
+    CHECK(std::string_view(premature.rejected.reason) == "INVALID_COMMAND");
+
     auto refusal = pending.hold(Phase::rejected);
     strcpy_s(refusal.status.reason.data(), refusal.status.reason.size(), "INVALID_PROFILE");
     auto refused = pending;

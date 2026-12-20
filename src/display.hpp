@@ -72,6 +72,7 @@ class Display {
         case Phase::adjusting: return L"调整车组姿态";
         case Phase::reversing: return L"倒车入库";
         case Phase::waiting:
+            if (reason == "BRAKE_HELD") return L"遇阻等待，松开行车制动后复核";
             if (reason == "ALIGNED") return L"等待游戏停靠认可";
             return reason == "BLOCKED" ? L"遇阻等待" : L"正在制动";
         case Phase::resuming: return std::format(L"{} 秒后继续", n.status.seconds);
