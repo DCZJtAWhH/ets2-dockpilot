@@ -9,7 +9,7 @@ class Monitor {
     ParkingSession parking;
     std::jthread worker;
 public:
-    explicit Monitor(Log& log, DWORD game);
+    explicit Monitor(Log& log, DWORD game, Id run);
     Command update(const Message& request);
 };
 }

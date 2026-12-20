@@ -63,7 +63,7 @@ int respond(Link& link, Id run, Id instance, Log& log, DWORD game) {
     expected.instance = instance;
     expected.kind = Kind::ready;
     if (!link.send(expected)) return 4;
-    Monitor monitor(log, game);
+    Monitor monitor(log, game, run);
     Course course;
     while (link.receive(request)) {
         ++expected.seq;

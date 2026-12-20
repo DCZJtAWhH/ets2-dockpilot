@@ -77,6 +77,50 @@ foreach ($scenario in 'parking_slow_frame','parking_slow_start') {
         throw "a telemetry gap in $scenario did not suspend recording before exit"
     }
 }
+$again = & .\host.exe parking_attempts
+if ($LASTEXITCODE) { throw 'failed to restart parking after takeover' }
+$env:LOCALAPPDATA = Join-Path $Bin $again
+$run = Get-ChildItem "$env:LOCALAPPDATA\DockPilot\logs" -Directory | Select-Object -First 1
+$trace = & .\dockpilot-diag.exe export $run.Name | ConvertFrom-Json
+$starts = @($trace | Where-Object event -eq 'attempt.requested')
+$observed = @($trace | Where-Object event -eq 'observation')
+$first = $observed | Where-Object attempt_id -eq $starts[0].attempt_id | Select-Object -First 1
+$second = $observed | Where-Object attempt_id -eq $starts[1].attempt_id | Select-Object -First 1
+$manual = $observed | Where-Object { !$_.attempt_id -and $_.mono_us -gt $first.mono_us -and
+    $_.mono_us -lt $second.mono_us } | Select-Object -First 1
+if ($LASTEXITCODE -or $starts.Count -ne 2 -or !$first.recording_id -or !$second.recording_id -or
+    !$manual.recording_id -or $first.recording_id -eq $second.recording_id -or
+    $manual.recording_id -in $first.recording_id,$second.recording_id) {
+    throw 'recordings mixed two attempts or the manual adjustment between them'
+}
+$firstFrames = @(& .\dockpilot-replay.exe replay-attempt $run.Name $first.attempt_id | ConvertFrom-Json)
+if ($LASTEXITCODE -or !$firstFrames.Count -or
+    !($firstFrames | Where-Object world_reason -eq 'blocked') -or
+    ($firstFrames | Where-Object { $_.run_id -ne $run.Name -or $_.attempt_id -ne $first.attempt_id -or
+        $_.recording_id -ne $first.recording_id -or $_.observation_id -ge $manual.data.observation_id })) {
+    throw 'expected only the first interrupted parking attempt'
+}
+$folder = Join-Path $env:LOCALAPPDATA 'DockPilot\recordings'
+$firstPath = Join-Path $folder "$($first.recording_id).dpr"
+# A partial ownership header cannot identify an attempt. A different game run
+# may reuse its monotonic attempt number.
+$bytes = [IO.File]::ReadAllBytes($firstPath)
+[IO.File]::WriteAllBytes("$folder\900.dpr", $bytes[0..38])
+[BitConverter]::GetBytes([uint64]123).CopyTo($bytes, 24)
+[IO.File]::WriteAllBytes("$folder\901.dpr", $bytes)
+& .\dockpilot-replay.exe clear-attempt $run.Name $first.attempt_id
+if ($LASTEXITCODE -or (Test-Path -LiteralPath $firstPath) -or !(Test-Path "$folder\900.dpr") -or
+    !(Test-Path "$folder\901.dpr") -or !(Test-Path "$folder\$($manual.recording_id).dpr")) {
+    throw 'attempt clearing must preserve partial headers, manual samples and other runs'
+}
+$secondFrames = @(& .\dockpilot-replay.exe replay-attempt $run.Name $second.attempt_id | ConvertFrom-Json)
+if ($LASTEXITCODE -or !($secondFrames | Where-Object frame_us) -or
+    ($secondFrames | Where-Object { $_.recording_id -ne $second.recording_id -or
+        ($_.frame_us -and $_.frame_us -lt $second.attempt_id) -or
+        ($_.captured_us -and $_.captured_us -lt $second.attempt_id) -or
+        $_.observation_id -le $manual.data.observation_id })) {
+    throw 'second attempt was not independently replayable'
+}
 $slow = & .\host.exe parking_slow_disk
 if ($LASTEXITCODE) { throw 'slow recording disk interrupted driving or takeover' }
 $env:LOCALAPPDATA = Join-Path $Bin $slow
