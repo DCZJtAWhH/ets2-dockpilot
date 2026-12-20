@@ -104,7 +104,7 @@ class Guard {
         if (parkingMode && now - attemptId >= Command::parkingLimitUs) return "EXPIRED";
         if (current.seq ? now >= current.expires : now - attemptId >= Command::lifetimeUs) return "EXPIRED";
         if (t.job != job) return "JOB_CHANGED";
-        if (parkingMode && !attached(t)) return "UNCONFIRMED";
+        if (parkingMode && rigFailure(t)) return "UNCONFIRMED";
         if (parkingMode && grant && folding(t)) return "FOLD_LIMIT";
         if (std::abs(t.speedMps) > 5.0 / 3.6) return "OVERSPEED";
         if (t.engineGear * t.speedMps < 0 && !stopped(t)) return "WRONG_DIRECTION";
@@ -227,8 +227,12 @@ class Guard {
         return {};
     }
     static bool stopped(const Telemetry& t) { return std::abs(t.speedMps) <= .02; }
-    static bool attached(const Telemetry& t) {
-        return t.job && t.has(coupling) && t.connected && t.has(truckPose) && t.has(trailerPose);
+    static const char* rigFailure(const Telemetry& t) {
+        if (!t.job) return "NO_JOB";
+        if (!t.has(coupling)) return "STALE_TELEMETRY";
+        if (!t.connected) return "TRAILER_DISCONNECTED";
+        if (!t.has(truckPose) || !t.has(trailerPose)) return "STALE_TELEMETRY";
+        return nullptr;
     }
     static bool ready(Id now, const Telemetry& t) {
         return t.captured && now - t.captured <= 150000 && t.has(speed) && t.has(gear) &&
@@ -388,10 +392,15 @@ public:
         if (parkingRequested && t.job && acceptedJob == t.job)
             return finish(now, "ALREADY_ACCEPTED", report);
         if (parkingRequested && !displayReady) return finish(now, "DISPLAY_UNAVAILABLE", report);
-        if (!ready(now, t) || !stopped(t) || !focused || !instance || t.paused ||
-            (parkingRequested && !attached(t)) ||
-            keys.inactive || keys.inputTimeout || takeover(keys, originalBrakes)) {
-            report("attempt.finished", "NOT_READY");
+        const char* refusal = nullptr;
+        if (!ready(now, t)) refusal = "STALE_TELEMETRY";
+        else if (!stopped(t)) refusal = "MOVING";
+        else if (!instance) refusal = "CORE_LOST";
+        else if (!focused || t.paused || keys.inactive || keys.inputTimeout || takeover(keys, originalBrakes))
+            refusal = "NOT_READY";
+        else if (parkingRequested) refusal = rigFailure(t);
+        if (refusal) {
+            report("attempt.finished", parkingRequested ? refusal : "NOT_READY");
             attemptId = 0;
             return {};
         }
