@@ -271,6 +271,40 @@ int main(int argc, char** argv) try {
         return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "obstacle") {
+        Attempt late;
+        late.step();
+        late.scene.reason = "blocked";
+        late.step();
+        const auto firstBlock = late.t.captured;
+        auto replanning = late;
+        while (replanning.t.captured < firstBlock + 14960000) replanning.step();
+        replanning.scene.reason = "clear";
+        replanning.t.captured += 20000;
+        // Only 1 us remains for replanning. An exhausted wait cannot start another round.
+        auto timeout = replanning.drive.next(42, replanning.guard.authorization(), ++replanning.seq,
+                                             replanning.t, replanning.scene, .019999, {});
+        CHECK(timeout.command.stop && std::string_view(timeout.reason) == "BLOCKED");
+        while (late.t.captured < firstBlock + 11940000) late.step();
+        late.scene.reason = "clear";
+        while (late.t.captured < firstBlock + 14960000) {
+            late.step();
+            CHECK(late.guard.authorization() && late.output.brake == 1);
+        }
+        CHECK(late.display.shown == firstBlock + 11980000);
+        // A valid recovery request with 1 ms to spare must not survive late delivery.
+        auto timely = late;
+        timely.t.captured += 20000;
+        auto resume = timely.drive.next(42, timely.guard.authorization(), ++timely.seq,
+                                        timely.t, timely.scene, .019, timely.display);
+        CHECK(resume.command.direction == -1 && !resume.command.stop);
+        CHECK(resume.command.expires == firstBlock + 15000000);
+        // The full notice elapsed on this frame, but its 20 ms age uses up the 15 s wait.
+        late.step();
+        CHECK(!late.guard.authorization() && late.output.brake == 1);
+        CHECK(!late.output.down && !late.output.throttle);
+        for (int i = 0; i < 10 && late.guard.attempt(); ++i) late.step();
+        CHECK(late.t.parked && !late.guard.attempt());
+
         Attempt neutral;
         for (int i = 0; i < 8 && !neutral.output.down; ++i) neutral.step();
         CHECK(neutral.output.down);

@@ -10,6 +10,7 @@ enum class Phase : uint32_t {
 
 struct Countdown {
     static constexpr Id durationUs = 3000000;
+    static constexpr Id waitLimitUs = 15000000;
     Id round{}, shown{};
     Id remaining(Id expected, Id now) const {
         if (!expected || round != expected || shown < expected || now < shown) return durationUs;
@@ -33,8 +34,9 @@ struct Command {
     static constexpr Id parkingLimitUs = 180000000;
     static constexpr Id lifetimeUs = 160000;
     static constexpr double lifetimeSeconds = double(lifetimeUs) / 1e6;
-    static constexpr Id motionExpiry(Id attempt, Id captured) {
-        return std::min(captured + lifetimeUs, attempt + parkingLimitUs);
+    static constexpr Id motionExpiry(Id attempt, Id captured, Id waitUntil = 0) {
+        const auto expiry = std::min(captured + lifetimeUs, attempt + parkingLimitUs);
+        return waitUntil ? std::min(expiry, waitUntil) : expiry;
     }
     Id instance{}, authorization{}, seq{}, issued{}, expires{};
     int direction{}; // +1 drive, -1 reverse

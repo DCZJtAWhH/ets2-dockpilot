@@ -368,6 +368,33 @@ void catalog(const fs::path& root, std::string_view scenario) {
     }
 }
 
+void blockedDuringHandover(ParkingSignals& signals) {
+    CHECK(sample("S") == dp::Output{});
+    auto out = sample("ZS", {.brake = 1});
+    eventually([&] {
+        out = sample("ZS", out);
+        CHECK(out == (dp::Output{.brake = 1}));
+        return messages.find("authorization.granted") != std::string::npos;
+    });
+    // Allow the grant to cross the pipe before blocking the scene.
+    for (int i = 0; i < 5; ++i) {
+        Sleep(20);
+        out = sample("ZS", out);
+        CHECK(out == (dp::Output{.brake = 1}));
+    }
+    // The driver has not released the original brake. No tracking work is queued.
+    const auto start = GetTickCount64();
+    signals.blocked.set();
+    while (!out.park && GetTickCount64() - start < 16000) {
+        Sleep(20);
+        out = sample("ZS", out);
+        CHECK(out.brake == 1 && !out.throttle && !out.up && !out.down);
+    }
+    CHECK(out.park && GetTickCount64() - start >= 14900);
+    CHECK(sample("ZS", out, 1, 0, true) == dp::Output{});
+    CHECK(messages.find("attempt.finished BLOCKED") != std::string::npos);
+}
+
 dp::Output startReverse() {
     auto out = sample("Z", {}, -1);
     eventually([&] {
@@ -724,6 +751,7 @@ int main(int argc, char** argv) try {
                 }
             } else if (scenario == "parking_preload") preload(root);
             else if (scenario == "parking_camera") camera(signals);
+            else if (scenario == "parking_handover_timeout") blockedDuringHandover(signals);
             else if (scenario == "parking_old") stalePrompt(signals);
             else if (scenario == "parking_blind" || scenario == "parking_blocked" ||
                      scenario == "parking_contact" || scenario == "parking_intrusion")
