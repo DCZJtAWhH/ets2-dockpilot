@@ -96,6 +96,7 @@ class Search {
         std::vector<size_t> path;
         for (size_t i = goal; i; i = nodes[i].parent) path.push_back(i);
         Route result{};
+        result.changes = nodes[goal].shifts;
         stats.minimum = nodes[goal].minimum;
         for (auto it = path.rbegin(); it != path.rend(); ++it) {
             const auto& n = nodes[*it];

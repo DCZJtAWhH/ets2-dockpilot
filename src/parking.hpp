@@ -120,17 +120,20 @@ class ParkingSession {
                     }
                 }
             } else aligned = 0;
-            // Prepare the search evidence before taking the pipe lock. No command has been issued.
-            ObservationData plan;
-            if (decision.plan && decision.planStart.observation == work.observation)
-                plan = maneuverData(work.observation, decision, work.sample, work.scene);
+            // Prepare evidence before taking the pipe lock. No command has been issued.
+            ObservationData evidence;
+            if (decision.recoveryReason || (decision.plan && decision.planStart.observation == work.observation))
+                evidence = maneuverData(work.observation, decision, work.sample, work.scene);
             lock.lock();
             if (active.grant != attempt || active.instance != work.instance || stopping()) continue;
             // A newer frame can supersede this hold before the pipe polls the result.
-            if (!plan.fields.empty()) {
+            if (!evidence.fields.empty()) {
                 if (!work.evidence.fields.empty())
                     log.record("observation", "", attempt, {}, std::exchange(work.evidence, {}));
-                log.record("plan", decision.reason, attempt, {}, std::move(plan));
+                if (decision.recoveryReason)
+                    log.record("recovery", decision.recoveryReason, attempt, {}, std::move(evidence));
+                else
+                    log.record("plan", decision.reason, attempt, {}, std::move(evidence));
             }
             if (decision.blockedSince) active.blocked(decision.blockedSince);
             if (decision.command.stop) {

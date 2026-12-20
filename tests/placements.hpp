@@ -32,6 +32,15 @@ void placements() {
         if (d.segment > segment) {
             CHECK(!d.command.direction && d.command.brake == 1);
             CHECK(!d.tracking && !d.saturationUs);
+            if (!segment) {
+                auto drift = tight;
+                drift.scene.rig.truck.y += .6;
+                drift.scene.rig.trailer.y += .6;
+                auto recovery = drift.step();
+                CHECK(std::string_view(recovery.reason) == "DEVIATION" && recovery.retries == 1);
+                CHECK(recovery.plan == d.plan && recovery.segment == d.segment);
+                CHECK(d.changes >= 2 && recovery.changes == d.changes);
+            }
             segment = d.segment;
         }
         if (std::abs(tight.t.speedMps) <= .02) continue;

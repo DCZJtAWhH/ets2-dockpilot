@@ -120,7 +120,7 @@ function Read-Attempt($File) {
     $request = $plugin | Where-Object event -eq 'attempt.requested' | Select-Object -First 1
     $finish = $plugin | Where-Object event -eq 'attempt.finished' | Select-Object -First 1
     $observations = $events | Where-Object { $_.event -eq 'observation' -and $_.process -eq 'core' }
-    $maneuvers = $events | Where-Object { $_.event -in 'plan','maneuver' }
+    $maneuvers = $events | Where-Object { $_.event -in 'plan','recovery','maneuver' }
     # Preserve unknown outcomes, even if a summary survives a damaged export.
     $complete = $summary.result -eq 'completed'
     $valid = $null -ne $request -and $null -ne $finish -and $finish.mono_us -ge $request.mono_us -and

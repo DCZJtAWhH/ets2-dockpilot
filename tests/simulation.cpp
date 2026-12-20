@@ -129,7 +129,8 @@ void refinementFeedback() {
 int main(int argc, char** argv) try {
     if (argc > 1 && std::string_view(argv[1]) == "superseded") {
         const bool replan = argc > 2 && std::string_view(argv[2]) == "replan";
-        Source source{replan ? 19u : 18u, 42, "core"};
+        const bool drift = argc > 2 && std::string_view(argv[2]) == "recovery";
+        Source source{drift ? 20u : replan ? 19u : 18u, 42, "core"};
         Files sink(source);
         std::atomic<bool> observed{};
         Log log([&](std::string_view line) {
@@ -167,10 +168,17 @@ int main(int argc, char** argv) try {
         // Withhold the next poll until a fresher pose supersedes the planning hold.
         eventually([&] { return observed.load(); });
         a.place({7.95, 0, 0}, 0);
-        if (replan) {
+        if (replan || drift) {
             observed = false;
-            a.scene.reason = "blocked";
+            if (drift) a.place({7.95, .6, 0}, 0);
+            else a.scene.reason = "blocked";
             observe(3);
+            if (drift) {
+                // Let the worker process the deviation before replacing its hold, without polling.
+                eventually([&] { return observed.load(); });
+                observed = false;
+                a.place({7.95, 0, 0}, 0);
+            }
             a.scene.reason = "clear";
             observe(4);
             eventually([&] { return observed.load(); });
