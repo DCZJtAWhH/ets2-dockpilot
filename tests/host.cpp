@@ -887,10 +887,15 @@ int main(int argc, char** argv) try {
                 eventually([&] {
                     out = sample("Z", out, -1);
                     CHECK(out.throttle && !out.brake);
-                    return readLogs(root, "core-").find("RECORDING_BACKLOG") != std::string::npos;
+                    return readLogs(root, "core-").find("recording.sampled") != std::string::npos;
                 });
-                exitOnIntrusion(signals, out);
                 slowDisk.set(false);
+                for (int i = 0; i < 10; ++i) {
+                    Sleep(20);
+                    out = sample("Z", out, -1);
+                    CHECK(out.throttle && !out.brake);
+                }
+                exitOnIntrusion(signals, out);
             } else if (scenario == "parking_record" || scenario == "parking_low_rate" || scenario == "parking_changed") {
                 auto out = startReverse();
                 if (scenario == "parking_changed") {

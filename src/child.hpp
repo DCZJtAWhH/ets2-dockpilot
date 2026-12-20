@@ -10,6 +10,7 @@ class Child {
 public:
     Handle process{nullptr};
     DWORD pid{};
+    DWORD exitWaitMs = 300;
 
     bool launch(HMODULE module, Id run) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
@@ -47,7 +48,7 @@ public:
     }
 
     ~Child() {
-        if (process && WaitForSingleObject(process.value, 300) == WAIT_TIMEOUT) {
+        if (process && WaitForSingleObject(process.value, exitWaitMs) == WAIT_TIMEOUT) {
             TerminateJobObject(job.value, 1);
             WaitForSingleObject(process.value, INFINITE);
         }

@@ -28,7 +28,7 @@ MSVC 使用 C++20、/W4 和 /WX。玩家机器需有 x64 Visual C++ 运行库。
 | bindings、guard、course | 正式 DLL 的默认禁用与键位冲突，控制接口的制动交接、换向和中断，后台演练序列 |
 | exercise、takeover | 测试 DLL 与真实后台一起运行，验证 SDK 输入、同向与反向接管、回零及换向驻车 |
 | interruption、duplicate | 强制退出驾驶中的后台或用替身重发指令，检查插件独立保护和授权撤销 |
-| telemetry、observation、replay | 模拟 SDK 传入任务、车轮和各通道，验证跨进程观测、合成图像时序与提示、按尝试回放、导出和清除 |
+| telemetry、observation、recorder、replay | 模拟 SDK 传入任务、车轮和各通道，验证跨进程观测、慢盘下的画面采样与遥测连续性、积压恢复、按尝试回放、导出和清除 |
 | lifecycle、missing、no_frames | 重复初始化、停用、重载、缺失 EXE，检查单实例、错误提示、延后提示和退出 |
 | crash | 连续四次强制结束真实子进程，检查实例、退出证据、重新待命和重启上限 |
 | disconnect、timeout、version | 替代后台在握手或心跳时断开管道、停止应答、回复错误版本 |

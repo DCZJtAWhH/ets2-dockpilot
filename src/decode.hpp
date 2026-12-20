@@ -103,7 +103,8 @@ inline Row decode(std::string_view line, std::string_view run) {
         "core.ready", "core.disconnected", "core.restart", "core.disabled", "heartbeat",
         "self_check.passed", "self_check.failed", "attempt.requested", "attempt.rejected",
         "attempt.finished", "attempt.interrupted", "observation", "observation.failed", "recording.failed",
-        "profile.invalid", "profile.loaded", "profile.released", "recording.suspended", "control.request", "maneuver",
+        "profile.invalid", "profile.loaded", "profile.released", "recording.suspended", "recording.sampled",
+        "control.request", "maneuver",
         "plan", "recovery", "authorization.granted", "authorization.revoked",
         "brake.handover", "brake.released", "input.applied", "input.rejected", "input.feedback", "input.motion",
         "input.cleared", "takeover.requested", "takeover.player", "safety.brake_requested",
@@ -160,10 +161,10 @@ inline Row decode(std::string_view line, std::string_view run) {
         if (json.GetNamedValue(L"sim_time").ValueType() != winrt::Windows::Data::Json::JsonValueType::Null)
             row.observation.simulation = number(json, L"sim_time");
     }
-    if ((row.event == "observation" || row.event == "recording.failed") &&
+    if ((row.event == "observation" || row.event == "recording.failed" || row.event == "recording.sampled") &&
         json.GetNamedValue(L"recording_id").ValueType() != winrt::Windows::Data::Json::JsonValueType::Null)
         row.observation.recording = number(json, L"recording_id");
-    if (row.event == "recording.failed") {
+    if (row.event == "recording.failed" || row.event == "recording.sampled") {
         row.observation.fields = typedFields(data, {L"observation_id"}, {});
     } else if (row.maneuverEvidence()) {
         // Do not drop a contradictory decision when a supplied ID is malformed.

@@ -36,6 +36,7 @@ struct Header {
     static constexpr uint32_t continuedVersion = 0x33525044;
     static constexpr uint32_t contextVersion = 0x34525044;
     static constexpr uint32_t attemptVersion = 0x35525044;
+    static constexpr uint32_t compactVersion = 0x36525044;
     uint32_t version = contextVersion, stride = sizeof(Telemetry);
     Origin origin;
 };
@@ -53,16 +54,33 @@ struct Original {
     double score;
 };
 
+// DPR6 stores the original window dimensions alongside each JPEG so a 1080p
+// recording of a 4K window cannot be mistaken for native 1080p calibration.
+struct WindowSize {
+    int32_t width, height;
+    cv::Size stored() const {
+        if (width <= 0 || height <= 0 || width > 16384 || height > 16384)
+            throw std::invalid_argument("bad recording dimensions");
+        double scale = std::min({1., 1920. / width, 1080. / height});
+        return {std::max(1, cvRound(width * scale)), std::max(1, cvRound(height * scale))};
+    }
+};
+
 class Recording {
     std::ofstream output;
+    bool compact;
 public:
-    Recording(Id recording, Origin origin, Id world = 0, Id previousObservation = 0, RecordingAttempt owner = {}) {
+    enum class Images { lossless, compact };
+    Recording(Id recording, Origin origin, Id world = 0, Id previousObservation = 0, RecordingAttempt owner = {},
+              Images images = Images::lossless) : compact(images == Images::compact) {
+        if (compact && owner.attempt) throw std::invalid_argument("lossless attempt required");
         auto path = recordingPath(std::to_string(recording));
         fs::create_directories(path.parent_path());
         if (fs::exists(path)) throw std::runtime_error("recording already exists");
         output.exceptions(std::ios::failbit | std::ios::badbit);
         output.open(path, std::ios::binary, _SH_DENYWR);
         Header header{.origin = origin};
+        if (compact) header.version = Header::compactVersion;
         if (owner.attempt) header.version = Header::attemptVersion;
         output.write(reinterpret_cast<const char*>(&header), sizeof(header));
         if (owner.attempt) output.write(reinterpret_cast<const char*>(&owner), sizeof(owner));
@@ -80,13 +98,24 @@ public:
                           static_cast<uint32_t>(std::ranges::find(promptCodes, obs.prompt) - promptCodes.begin()),
                           obs.inspected, obs.marker.value_or(Marker{}), obs.score};
         output.write(reinterpret_cast<const char*>(&original), sizeof(original));
-        std::vector<unsigned char> png;
-        if (!frame.image.empty() && !cv::imencode(".png", frame.image, png, {cv::IMWRITE_PNG_COMPRESSION, 1}))
-            throw std::runtime_error("frame encoding failed");
-        Id bytes = png.size();
+        std::vector<unsigned char> encoded;
+        WindowSize originalSize{frame.image.cols, frame.image.rows};
+        if (!frame.image.empty()) {
+            if (compact) {
+                cv::Mat image;
+                auto size = originalSize.stored();
+                if (size == frame.image.size()) image = frame.image;
+                else cv::resize(frame.image, image, size, 0, 0, cv::INTER_AREA);
+                if (!cv::imencode(".jpg", image, encoded, {cv::IMWRITE_JPEG_QUALITY, 90}))
+                    throw std::runtime_error("JPEG encoding failed");
+            } else if (!cv::imencode(".png", frame.image, encoded))
+                throw std::runtime_error("PNG encoding failed");
+        }
+        Id bytes = encoded.size();
         output.write(reinterpret_cast<const char*>(&frame.captured), sizeof(frame.captured));
         output.write(reinterpret_cast<const char*>(&bytes), sizeof(bytes));
-        if (bytes) output.write(reinterpret_cast<const char*>(png.data()), bytes);
+        if (bytes && compact) output.write(reinterpret_cast<const char*>(&originalSize), sizeof(originalSize));
+        if (bytes) output.write(reinterpret_cast<const char*>(encoded.data()), bytes);
 #ifdef DOCKPILOT_FAKE_CAPTURE
         ImageSignal slowDisk{GetCurrentProcessId(), L"slow-disk"};
         eventually([&] { return !slowDisk.visible(); });
@@ -138,7 +167,8 @@ inline void replay(std::string_view recording, std::ostream& out, Id selected = 
         if (!owner.run || !owner.attempt) throw std::invalid_argument("missing attempt");
         identity = std::format(R"(,"run_id":"{}","attempt_id":{})", owner.run, owner.attempt);
     }
-    const bool context = header.version == Header::contextVersion || header.version == Header::attemptVersion;
+    const bool compact = header.version == Header::compactVersion;
+    const bool context = compact || header.version == Header::contextVersion || header.version == Header::attemptVersion;
     if (context || header.version == Header::catalogVersion || header.version == Header::continuedVersion) {
         recordedWorld = readRecord<Id>(input);
         if (context || header.version == Header::continuedVersion) previousObservation = readRecord<Id>(input);
@@ -152,6 +182,7 @@ inline void replay(std::string_view recording, std::ostream& out, Id selected = 
         throw std::invalid_argument("recorded origin mismatch");
     DecisionReview review;
     if (decisions) review = decisions(owner, std::stoull(std::string(recording)), folder);
+    const auto profileSize = calibration.profile.resolution;
     Observer observer(header.origin, std::move(calibration.profile));
     auto world = extract ? WorldModel{} : loadWorld(header.origin, folder);
     Id id = previousObservation;
@@ -173,16 +204,30 @@ inline void replay(std::string_view recording, std::ostream& out, Id selected = 
         Frame frame{readRecord<Id>(input)};
         Id bytes = readRecord<Id>(input);
         if (bytes > 64 * segmentBytes) throw std::invalid_argument("bad frame size");
+        WindowSize source{};
+        if (bytes && compact) source = readRecord<WindowSize>(input);
         if (extract && id != extract) {
             input.seekg(bytes, std::ios::cur);
             continue;
         }
+        std::string dimensions;
         if (bytes) {
-            std::vector<unsigned char> png(bytes);
-            input.read(reinterpret_cast<char*>(png.data()), bytes);
-            frame.image = cv::imdecode(png, cv::IMREAD_COLOR);
+            std::vector<unsigned char> encoded(bytes);
+            input.read(reinterpret_cast<char*>(encoded.data()), bytes);
+            frame.image = cv::imdecode(encoded, cv::IMREAD_COLOR);
             if (frame.image.empty()) throw std::invalid_argument("bad frame");
-            if (extract) return extractFrame(recording, id, png);
+            if (compact) {
+                if (source.stored() != frame.image.size()) throw std::invalid_argument("wrong frame resolution");
+                dimensions = std::format(R"(,"original_width":{},"original_height":{},"stored_width":{},"stored_height":{})",
+                                         source.width, source.height, frame.image.cols, frame.image.rows);
+                if (extract) {
+                    if (!cv::imencode(".png", frame.image, encoded)) throw std::runtime_error("cannot export PNG");
+                } else if (!profileSize.empty() && frame.image.size() != cv::Size(source.width, source.height)) {
+                    // Template and ground coordinates refer to the original game window.
+                    cv::resize(frame.image, frame.image, {source.width, source.height}, 0, 0, cv::INTER_LINEAR);
+                }
+            }
+            if (extract) return extractFrame(recording, id, encoded);
         }
         if (extract) throw std::invalid_argument("no frame");
         auto obs = observer.observe(frame, now);
@@ -213,7 +258,7 @@ inline void replay(std::string_view recording, std::ostream& out, Id selected = 
                 original.marker.x, original.marker.y, original.marker.angle) : "",
             header.origin.x, header.origin.z, t.rearKnown ? std::format("{}", t.rearZ) : "null",
             raw(truckPose, t.truck), raw(trailerPose, t.trailer),
-            evidence(id, obs, frame, scene) + (review ? review(id, obs, frame, scene) : ""));
+            dimensions + evidence(id, obs, frame, scene) + (review ? review(id, obs, frame, scene) : ""));
     }
     if (id == previousObservation || selected) throw std::invalid_argument("missing observation");
 }
