@@ -138,8 +138,24 @@ Monitor::Monitor(Log& log, DWORD game) : parking(log), worker([this, &log, game]
         Id lastTarget{};
         size_t lastMoving{}, lastUnknown{}, lastCount{};
         Telemetry latest;
+        Handle cycle(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                            TIMER_MODIFY_STATE | SYNCHRONIZE));
+        auto started = monoUs();
         while (!stop.stop_requested()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(lastAttempt || observe || record ? 34 : 100));
+            if (lastAttempt || observe || record) {
+                // Charge capture and processing to this cycle. Never replay missed ticks.
+                constexpr Id periodUs = 34000;
+                auto elapsed = monoUs() - started;
+                auto waitUs = elapsed < periodUs ? periodUs - elapsed : 1000;
+                LARGE_INTEGER due{};
+                due.QuadPart = -static_cast<LONGLONG>(waitUs * 10);
+                if (!cycle || !SetWaitableTimer(cycle.value, &due, 0, nullptr, nullptr, FALSE) ||
+                    WaitForSingleObject(cycle.value, periodUs / 1000) == WAIT_FAILED)
+                    std::this_thread::sleep_for(std::chrono::microseconds(waitUs));
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            started = monoUs();
             std::deque<Telemetry> batch;
             {
                 std::lock_guard lock(mutex);
