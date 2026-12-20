@@ -230,7 +230,8 @@ const char* serve(Session& session, Id run, Log& log, Connection& connection) {
         if (signal == WAIT_OBJECT_0) {
             ++message.seq;
             message.kind = Kind::stop;
-            link.send(message);
+            // Allow the last queued lossless images to drain only on orderly recording shutdown.
+            if (link.send(message) && enabled(L"DOCKPILOT_RECORD")) core.exitWaitMs = 3000;
             return nullptr;
         }
         session.exchange.request(message);

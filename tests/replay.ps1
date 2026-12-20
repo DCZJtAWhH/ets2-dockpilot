@@ -205,16 +205,18 @@ if ($LASTEXITCODE) { throw 'slow recording disk interrupted driving or takeover'
 $env:LOCALAPPDATA = Join-Path $Bin $slow
 $run = Get-ChildItem "$env:LOCALAPPDATA\DockPilot\logs" -Directory | Select-Object -First 1
 $trace = & .\dockpilot-diag.exe export $run.Name | ConvertFrom-Json
-$backlog = @($trace | Where-Object reason_code -eq 'RECORDING_BACKLOG')
 $exit = $trace | Where-Object event -eq 'takeover.player'
-if ($LASTEXITCODE -or $backlog.Count -ne 1 -or !$backlog[0].recording_id -or !$exit.attempt_id -or
-    $backlog[0].attempt_id -ne $exit.attempt_id -or $backlog[0].mono_us -ge $exit.mono_us) {
-    throw 'missing recording backlog evidence before player takeover'
+$sampled = @($trace | Where-Object { $_.event -eq 'recording.sampled' -and $_.attempt_id -eq $exit.attempt_id })
+if ($LASTEXITCODE -or $sampled.Count -ne 1 -or !$sampled[0].recording_id -or !$exit.attempt_id -or
+    $sampled[0].mono_us -ge $exit.mono_us -or ($trace | Where-Object event -eq 'recording.failed')) {
+    throw 'expected image sampling without stopping the recording before player takeover'
 }
-$prefix = @(& .\dockpilot-replay.exe replay $backlog[0].recording_id | ConvertFrom-Json)
-if ($LASTEXITCODE -or !$prefix.Count -or $prefix[-1].frame_us -ge $backlog[0].mono_us -or
-    $prefix[-1].observation_id + 1 -ne $backlog[0].data.observation_id) {
-    throw 'expected a replayable recording ending before the backlog'
+$frames = @(& .\dockpilot-replay.exe replay $sampled[0].recording_id | ConvertFrom-Json)
+$skipped = $frames | Where-Object observation_id -eq $sampled[0].data.observation_id
+if ($LASTEXITCODE -or !$skipped.captured_us -or $skipped.frame_us -or
+    !($frames | Where-Object { $_.frame_us -gt $sampled[0].mono_us }) -or
+    $frames[-1].observation_id - $frames[0].observation_id + 1 -ne $frames.Count) {
+    throw 'expected continuous telemetry and resumed images after a slow write'
 }
 $failed = & .\host.exe parking_record_failure
 if ($LASTEXITCODE) { throw 'recording failure interrupted driving or takeover' }

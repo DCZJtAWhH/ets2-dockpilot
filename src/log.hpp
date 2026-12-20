@@ -106,7 +106,8 @@ struct Row {
         auto optionalText = [](const std::string& text) {
             return text.empty() ? "null" : std::format("\"{}\"", text);
         };
-        bool m2 = event.starts_with("observation") || event == "profile.invalid" || event == "recording.failed";
+        bool m2 = event.starts_with("observation") || event == "profile.invalid" ||
+                  event == "recording.failed" || event == "recording.sampled";
         return std::format(
             R"({{"schema_version":1,"run_id":"{}","process":"{}","instance_id":"{}","seq":{},)"
             R"("mod_version":{},"protocol_version":{},"game_sdk_version":{},"game_build":{},)"
