@@ -365,26 +365,25 @@ public:
                     if (!ready(now, t) || !stopped(t) || !displayReady) alert(abortReason, report);
                     return protect(now, t, report);
                 }
+                auto refuse = [&](const char* reason) {
+                    reject(reason);
+                    return finish(now, reason, report);
+                };
                 const bool heldBrake = t.captured >= attemptId && matches(1, t.serviceBrake);
                 if (!heldBrake && now - attemptId >= 500000) {
                     alert("NO_RESPONSE", report);
-                    return finish(now, "NO_RESPONSE", report);
+                    return refuse("NO_RESPONSE");
                 }
                 if (command.seq) {
-                    if (auto reason = invalid(now, command)) {
-                        reject(reason);
-                        return finish(now, reason, report);
-                    }
+                    if (auto reason = invalid(now, command)) return refuse(reason);
                     current = command;
-                    if (current.status.phase == Phase::rejected) {
-                        return finish(now, current.status.reason.data(), report);
-                    }
+                    if (current.status.phase == Phase::rejected) return refuse(current.status.reason.data());
                     if (current.status.phase == Phase::ready && heldBrake) {
                         const auto& status = current.status;
                         if (!(status.reserve > 0 && status.reserve < status.hard && status.hard < 1.57))
-                            return finish(now, "INVALID_PROFILE", report);
+                            return refuse("INVALID_PROFILE");
                         foldLimit = status.hard - status.reserve;
-                        if (folding(t)) return finish(now, "FOLD_LIMIT", report);
+                        if (folding(t)) return refuse("FOLD_LIMIT");
                         grant = attemptId;
                         report("authorization.granted");
                         brakeVerified = !originalBrakes && t.captured >= released && current.issued >= released;

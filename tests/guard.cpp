@@ -12,7 +12,8 @@ struct Drive {
     bool focus{true}, parking{};
     std::vector<std::string> events, reasons;
     Id applied{}, feedback{};
-    ControlEvent rejected{};
+    Id rejected{};
+    std::string rejectionReason;
     Drive() {
         t.available = (1u << channelCount) - 1;
         t.paused = 0;
@@ -26,10 +27,20 @@ struct Drive {
                 reasons.push_back(e.reason);
                 if (events.back() == "input.applied") applied = e.seq;
                 if (events.back() == "input.feedback") feedback = e.seq;
-                if (events.back() == "input.rejected") rejected = e;
+                if (events.back() == "input.rejected") {
+                    rejected = e.seq;
+                    rejectionReason = e.reason;
+                }
             }, parking, true, visibleRound);
         now += 20000;
         return out;
+    }
+    void checkRejection(Id command, std::string_view reason) const {
+        CHECK(std::ranges::count(events, "input.rejected") == 1);
+        CHECK(rejected == command && rejectionReason == reason);
+        CHECK(applied != command);
+        CHECK(events.back() == "attempt.finished" && reasons.back() == reason);
+        CHECK(!guard.authorization() && !guard.attempt());
     }
     Command request(int direction = 1) {
         return {instance, guard.authorization(), ++seq, now, now + 160000, direction, .18f, .2f};
@@ -54,17 +65,13 @@ int main() try {
     auto adjust = premature.request();
     adjust.status.phase = Phase::adjusting;
     CHECK(premature.tick(adjust) == Output{});
-    CHECK(!premature.guard.authorization() && !premature.guard.attempt());
-    CHECK(premature.rejected.seq == adjust.seq);
-    CHECK(std::ranges::count(premature.events, "input.rejected") == 1);
-    CHECK(std::string_view(premature.rejected.reason) == "INVALID_COMMAND");
+    premature.checkRejection(adjust.seq, "INVALID_COMMAND");
 
     auto refusal = pending.hold(Phase::rejected);
     strcpy_s(refusal.status.reason.data(), refusal.status.reason.size(), "INVALID_PROFILE");
     auto refused = pending;
     CHECK(refused.tick(refusal) == Output{});
-    CHECK(!refused.guard.authorization() && !refused.guard.attempt());
-    CHECK(refused.reasons.back() == "INVALID_PROFILE");
+    refused.checkRejection(refusal.seq, "INVALID_PROFILE");
     CHECK(refused.tick() == Output{});
     CHECK(std::ranges::count(refused.events, "authorization.granted") == 0);
     for (int hazard = 0; hazard != 3; ++hazard) {
@@ -154,7 +161,11 @@ int main() try {
     }
     auto unknownLimits = pending;
     CHECK(unknownLimits.tick(unknownLimits.hold(Phase::ready)) == Output{});
-    CHECK(!unknownLimits.guard.authorization());
+    unknownLimits.checkRejection(unknownLimits.seq, "INVALID_PROFILE");
+    auto folded = pending;
+    folded.t.trailer.turns = .17;
+    CHECK(folded.tick(ready) == Output{});
+    folded.checkRejection(ready.seq, "FOLD_LIMIT");
 
     auto sameSample = authorized;
     sameSample.t.speedMps = .1;
@@ -318,15 +329,23 @@ int main() try {
 
     auto noBrake = pending;
     noBrake.t.serviceBrake = 0;
-    for (unsigned i = 0; i != 25; ++i) {
+    while (noBrake.now < noBrake.guard.attempt() + 500000) {
         auto response = noBrake.hold(Phase::ready);
         response.status = ready.status;
-        auto applied = noBrake.tick(response);
-        CHECK(!applied.throttle && !noBrake.guard.authorization());
-        if (!noBrake.guard.attempt()) break;
+        CHECK(noBrake.tick(response) == (Output{.brake = 1}));
+        CHECK(!noBrake.guard.authorization());
     }
+    auto silent = noBrake;
+    CHECK(silent.tick() == Output{});
+    CHECK(silent.events.back() == "attempt.finished" && silent.reasons.back() == "NO_RESPONSE");
+    CHECK(std::ranges::count(silent.events, "input.rejected") == 0);
+    auto lateReady = noBrake.hold(Phase::ready);
+    lateReady.status = ready.status;
+    CHECK(noBrake.tick(lateReady) == Output{});
     CHECK(std::ranges::count(noBrake.events, "takeover.requested") == 1);
-    CHECK(noBrake.events.back() == "attempt.finished" && noBrake.reasons.back() == "NO_RESPONSE");
+    noBrake.checkRejection(lateReady.seq, "NO_RESPONSE");
+    CHECK(noBrake.tick() == Output{});
+    CHECK(noBrake.events.back() == "input.feedback" && noBrake.feedback == noBrake.applied);
 
     Drive d;
     auto output = d.tick();
