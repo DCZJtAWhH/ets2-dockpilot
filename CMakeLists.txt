@@ -96,8 +96,11 @@ if(BUILD_TESTING)
                      parking_camera parking_exit parking_lost parking_unrecognized parking_blind parking_blocked
                      parking_contact parking_post_contact parking_lost_prompt parking_old parking_catalog parking_preload
                      parking_low_rate parking_changed parking_build parking_unwritable parking_early_prompt
-                     parking_intrusion parking_handover_timeout)
+                     parking_intrusion parking_handover_resume)
         add_test(NAME ${scenario} COMMAND host ${scenario})
         set_tests_properties(${scenario} PROPERTIES TIMEOUT 20 WORKING_DIRECTORY "$<TARGET_FILE_DIR:host>")
     endforeach()
+    add_test(NAME parking_handover_timeout COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
+        -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/handover.ps1" "$<TARGET_FILE_DIR:host>")
+    set_tests_properties(parking_handover_timeout PROPERTIES TIMEOUT 25)
 endif()

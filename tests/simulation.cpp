@@ -334,7 +334,7 @@ int main(int argc, char** argv) try {
         // Only 1 us remains for replanning. An exhausted wait cannot start another round.
         auto timeout = replanning.drive.next(42, replanning.guard.authorization(), ++replanning.seq,
                                              replanning.t, replanning.scene, .019999, {});
-        CHECK(timeout.command.stop && std::string_view(timeout.reason) == "BLOCKED");
+        CHECK(timeout.command.stop && std::string_view(timeout.reason) == "BLOCKED_TIMEOUT");
         while (late.t.captured < firstBlock + 11940000) late.step();
         late.scene.reason = "clear";
         while (late.t.captured < firstBlock + 14960000) {

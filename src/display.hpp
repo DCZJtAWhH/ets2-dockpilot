@@ -86,6 +86,7 @@ class Display {
     }
     static std::wstring_view explain(std::string_view reason) {
         if (reason == "BLOCKED") return L"停车空间不足";
+        if (reason == "BLOCKED_TIMEOUT") return L"遇阻等待超时";
         if (reason == "MOVING") return L"请先停稳车组";
         if (reason == "TRAILER_DISCONNECTED") return L"挂车未连接";
         if (reason == "NO_JOB") return L"当前没有货运任务";

@@ -102,7 +102,7 @@ class Maneuver {
         const auto start = Clock::now();
         const auto budget = tick.started + std::chrono::microseconds(std::min(remaining, waitRemaining));
         const auto deadline = std::min(start + std::chrono::seconds(4), budget);
-        const auto timeout = waitRemaining < remaining ? "BLOCKED" : "EXPIRED";
+        const auto timeout = waitRemaining < remaining ? "BLOCKED_TIMEOUT" : "EXPIRED";
         if (start >= budget) return tick.finish(timeout);
         ++plan;
         segment = 0;
@@ -201,12 +201,13 @@ class Maneuver {
         Id waitRemaining = remaining;
         if (blocked) {
             const auto waiting = t.captured - blocked;
-            if (waiting >= waitLimit || ageUs >= waitLimit - waiting) return tick.finish("BLOCKED");
+            if (waiting >= waitLimit || ageUs >= waitLimit - waiting) return tick.finish("BLOCKED_TIMEOUT");
             waitRemaining = waitLimit - waiting - ageUs;
         }
         const bool safe = scene.reason == "clear" &&
             clearance(scene, scene.rig) > stoppingDistance(scene.vehicle, t.speedMps, tick.age);
-        if (!last && (!safe || !tick.stopped())) return tick.finish("NOT_READY");
+        // A confirmed grant may already be waiting on an obstruction during brake handover.
+        if (!last && (!tick.stopped() || (!safe && !blocked))) return tick.finish("NOT_READY");
         if (!safe || (blocked && (!tick.stopped() || (!prepared && stillBlocked(scene))))) return wait(tick);
 
         if (route.segments.empty() || (blocked && !prepared)) {
