@@ -3,6 +3,7 @@
 #include "maneuver.hpp"
 #include "files.hpp"
 #include "maneuver_log.hpp"
+#include <limits>
 
 using namespace dp;
 
@@ -133,17 +134,35 @@ int main(int argc, char** argv) try {
         Attempt nearLimit;
         auto& t = nearLimit.t;
         const auto start = nearLimit.guard.authorization();
+        // The scene waited for the worker. No search may start once its age consumes the last budget.
+        Attempt late;
+        late.t.captured = start + 180000000 - 62507;
+        auto exhausted = late.drive.next(42, start, 1, late.t, late.scene, .062507, {});
+        CHECK(exhausted.command.stop && std::string_view(exhausted.reason) == "EXPIRED");
+        CHECK(!exhausted.remainingUs && !exhausted.plan);
+        for (double age : {-1., .21, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
+            Attempt invalid;
+            auto rejected = invalid.drive.next(42, start, 1, invalid.t, invalid.scene, age, {});
+            CHECK(rejected.command.stop && std::string_view(rejected.reason) == "STALE_TELEMETRY");
+            CHECK(!rejected.plan);
+        }
         t.captured = start + 179800000;
         auto plan = nearLimit.drive.next(42, start, 1, t, nearLimit.scene, .02, {});
         CHECK(!plan.command.stop && !plan.command.direction);
+        CHECK(plan.remainingUs == 180000);
         t.captured = start + 179830000;
         auto move = nearLimit.drive.next(42, start, 2, t, nearLimit.scene, .02, {});
         CHECK(move.command.direction == -1);
         CHECK(move.command.expires == start + 179990000);
-        t.captured = start + 179990000;
-        move = nearLimit.drive.next(42, start, 3, t, nearLimit.scene, .02, {});
+        t.captured = start + 180000000 - 62505;
+        move = nearLimit.drive.next(42, start, 3, t, nearLimit.scene, .062504, {});
+        CHECK(move.remainingUs == 1);
         CHECK(move.command.direction == -1);
         CHECK(move.command.expires == start + 180000000);
+        t.captured = start + 179990000;
+        move = nearLimit.drive.next(42, start, 4, t, nearLimit.scene, .02, {});
+        CHECK(move.command.stop && !move.command.direction && !move.remainingUs);
+        CHECK(std::string_view(move.reason) == "EXPIRED");
         Attempt stale;
         stale.age = .21;
         stale.step();

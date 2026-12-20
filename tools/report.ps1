@@ -96,8 +96,12 @@ function Read-Attempt($File) {
             $plugin.event -notcontains 'takeover.player'
         $targetBeforeGrant = $false
         $recognizedParked = $false
+        $firstAcceptance = $accepted.data.captured_us
         foreach ($obs in $observations) {
             if (!$valid -or $obs.mono_us -gt $finish.mono_us) { continue }
+            if ($obs.data.accepted -and $obs.data.captured_us -lt $firstAcceptance) {
+                $firstAcceptance = $obs.data.captured_us
+            }
             if (($obs.data.accepted -eq $true) -ne ($obs.data.prompt -eq 'acceptance')) { $valid = $false }
             if ($obs.data.accepted -and ($obs.data.captured_us -le $travel.captured_us -or
                 $obs.data.frame_us -lt $obs.data.captured_us -or $obs.data.frame_us -gt $obs.mono_us -or
@@ -121,6 +125,14 @@ function Read-Attempt($File) {
             }
             foreach ($key in 'job_id','target_id','world_version','depot_id','rig_id') {
                 if ($obs.data.$key -and $obs.data.$key -ne $accepted.data.$key) { $valid = $false }
+            }
+        }
+        foreach ($control in $events) {
+            if ($control.event -ne 'control.request') { continue }
+            $reported = $control.data.first_acceptance_us
+            if ($control.data.invalid_first_acceptance -or ($null -ne $reported -and
+                ($reported -is [bool] -or $reported -is [string] -or $reported -ne $firstAcceptance))) {
+                $valid = $false
             }
         }
         $valid = $valid -and $targetBeforeGrant -and $recognizedParked

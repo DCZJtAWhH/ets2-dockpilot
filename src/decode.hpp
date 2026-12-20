@@ -15,10 +15,13 @@ struct JsonApartment {
     ~JsonApartment() { winrt::uninit_apartment(); }
 };
 
+inline bool counter(double value) {
+    return value >= 0 && value <= 9007199254740991.0 && value == std::floor(value);
+}
+
 inline Id number(const JsonObject& object, const wchar_t* key) {
     double value = object.GetNamedNumber(key);
-    if (value < 0 || value > 9007199254740991.0 || value != std::floor(value))
-        throw std::invalid_argument("invalid counter");
+    if (!counter(value)) throw std::invalid_argument("invalid counter");
     return static_cast<Id>(value);
 }
 
@@ -165,7 +168,7 @@ inline Row decode(std::string_view line, std::string_view run) {
             {L"saturated", L"stop", L"parking_brake", L"connected"});
     } else if (row.control) {
         row.observation.fields = typedFields(data,
-            {L"phase_id", L"resume_seconds", L"view", L"requested_view", L"first_acceptance_us",
+            {L"phase_id", L"resume_seconds", L"view", L"requested_view",
              L"authorization_id", L"command_id", L"captured_us", L"speed_mps", L"gear", L"steering",
              L"brake", L"throttle", L"target_steering", L"target_throttle", L"target_brake",
              L"direction", L"issued_us", L"expires_us"},
@@ -186,6 +189,17 @@ inline Row decode(std::string_view line, std::string_view run) {
         }
     }
     if (present(L"captured_us")) row.captured = number(data, L"captured_us");
+    if (row.event == "control.request" && present(L"first_acceptance_us")) {
+        // Preserve malformed evidence as a conflict instead of dropping the entire request.
+        auto value = data.GetNamedValue(L"first_acceptance_us");
+        if (value.ValueType() == winrt::Windows::Data::Json::JsonValueType::Number && counter(value.GetNumber())) {
+            row.reportedAcceptance = static_cast<Id>(value.GetNumber());
+            row.observation.fields += std::format(R"(,"first_acceptance_us":{})", *row.reportedAcceptance);
+        } else {
+            row.invalidAcceptance = true;
+            row.observation.fields += R"(,"invalid_first_acceptance":true)";
+        }
+    }
     if (row.event == "input.motion") {
         const auto speed = data.GetNamedNumber(L"speed_mps", 0.);
         row.moving = present(L"command_id") && number(data, L"command_id") &&

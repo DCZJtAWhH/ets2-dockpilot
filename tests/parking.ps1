@@ -79,6 +79,29 @@ function Test-AttemptResult($change, $expected = 'unknown') {
     } catch { "report-$change threw $($_.Exception.Message)" }
 }
 $failures = @()
+$motion = @($trace | Where-Object event -eq 'input.motion')
+foreach ($change in 'motionTime','shiftedTime','zeroTime','negativeTime','fractionTime','flagTime','sparseTime') {
+    $modified = 0
+    $lines | ForEach-Object {
+        $row = $_ | ConvertFrom-Json
+        if ($row.attempt_id -ne $id -or $row.event -ne 'control.request' -or
+            $null -eq $row.data.first_acceptance_us) { $_; return }
+        ++$modified
+        switch ($change) {
+            'motionTime' { $row.data.first_acceptance_us = $motion[0].data.captured_us }
+            'shiftedTime' { if ($modified -eq 2) { ++$row.data.first_acceptance_us } }
+            'zeroTime' { $row.data.first_acceptance_us = 0 }
+            'negativeTime' { $row.data.first_acceptance_us = -1 }
+            'fractionTime' { $row.data.first_acceptance_us += .5 }
+            'flagTime' { $row.data.first_acceptance_us = $true }
+            'sparseTime' { if ($modified -gt 1) { $row.data.PSObject.Properties.Remove('first_acceptance_us') } }
+        }
+        $row | ConvertTo-Json -Depth 4 -Compress
+    } | Set-Content -LiteralPath (Join-Path $copy.FullName $core.Name) -Encoding Ascii
+    if ($modified -lt 2) { throw 'Missing repeated parking requests' }
+    $expected = if ($change -eq 'sparseTime') { 'completed' } else { 'unknown' }
+    $failures += @(Test-AttemptResult $change $expected)
+}
 $observationChanges = 'lost','other','missing','job','world','old','skip','deleted','observer',
     'oldFrame','oldSample','futureFrame','blocked','zeroGap','insufficient'
 foreach ($change in $observationChanges) {
@@ -246,7 +269,6 @@ foreach ($offset in -1,0,1,10,20,30) {
     } else { $failures += @(Test-AttemptResult "deadline$offset") }
 }
 if ($failures.Count) { throw "Inconsistent completion evidence accepted ($failures)" }
-$motion = @($trace | Where-Object event -eq 'input.motion')
 if ($motion.Count -ne 1 -or $motion[0].data.speed_mps -ge -.02 -or
     $motion[0].data.captured_us -le $grant.mono_us -or $motion[0].data.captured_us -ge $recognized[0].data.captured_us) {
     throw 'Missing first motion feedback in default diagnostics'

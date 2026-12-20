@@ -15,6 +15,7 @@ struct Decision {
 };
 
 class Maneuver {
+    using Clock = std::chrono::steady_clock;
     static constexpr Id timeLimit = Command::parkingLimitUs, waitLimit = 15000000;
     struct Tick {
         Command hold;
@@ -22,6 +23,7 @@ class Maneuver {
         const Scene& scene;
         double age, dt;
         Countdown countdown;
+        Clock::time_point started;
         bool stopped() const { return std::abs(t.speedMps) <= .02; }
         Decision finish(const char* reason) const {
             auto command = hold;
@@ -97,19 +99,20 @@ class Maneuver {
         const auto& scene = tick.scene;
         const bool pull = std::abs(scene.rig.articulation) >= scene.vehicle.recoverable ||
             (recovery && std::string_view(recovery) == "PULL_REQUIRED");
+        const auto start = Clock::now();
+        const auto deadline = std::min(start + std::chrono::seconds(4),
+                                       tick.started + std::chrono::microseconds(remaining));
+        if (start >= deadline) return tick.finish("EXPIRED");
         ++plan;
         segment = 0;
         startSegment();
-        const auto start = std::chrono::steady_clock::now();
-        const auto budget = std::min<Id>(4000000, remaining);
-        route = search.plan(scene, tick.age, response.angle(tick.t.steer),
-                            start + std::chrono::microseconds(budget), pull);
-        elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - start).count();
+        route = search.plan(scene, tick.age, response.angle(tick.t.steer), deadline, pull);
+        const auto end = Clock::now();
+        elapsed = std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
         plannedLastTick = true;
-        if (route.segments.empty() || elapsed >= budget) {
+        if (route.segments.empty() || end >= deadline) {
             if (blocked) return wait(tick);
-            return tick.finish(elapsed >= budget ? "PLAN_TIMEOUT" : "NO_SAFE_PLAN");
+            return tick.finish(end >= deadline ? "PLAN_TIMEOUT" : "NO_SAFE_PLAN");
         }
         prepared = true;
         recovery = nullptr;
@@ -186,7 +189,7 @@ class Maneuver {
         if (last && (t.captured <= last || t.captured - last > 160000 + (plannedLastTick ? elapsed : 0)))
             return tick.finish("STALE_TELEMETRY");
         plannedLastTick = false;
-        if (!(tick.age >= 0 && tick.age <= .2 && std::abs(t.steer) <= 1) || t.paused ||
+        if (!(std::abs(t.steer) <= 1) || t.paused ||
             !t.connected || !t.has(speed) || !t.has(steering) || !t.has(gear))
             return tick.finish("STALE_TELEMETRY");
         if (scene.targetId != target) return tick.finish("TARGET_CHANGED");
@@ -242,6 +245,7 @@ public:
     Decision next(Id instance, Id authorization, Id seq, const Telemetry& t, const Scene& scene, double age,
                   Countdown countdown, Id lastObstruction = 0) {
         if (!authorization) return {};
+        const auto started = Clock::now();
         if (current != authorization) {
             *this = Maneuver(response, std::move(search));
             current = authorization;
@@ -249,10 +253,20 @@ public:
         }
         if (lastObstruction) obstructed(lastObstruction);
         const auto now = t.captured;
-        auto remaining = now < authorization || now - authorization >= timeLimit ? 0 : timeLimit - (now - authorization);
+        const bool validAge = age >= 0 && age <= .2;
+        Id remaining{};
+        if (validAge && now >= authorization && now - authorization < timeLimit) {
+            // Round fractional microseconds up, but preserve whole microseconds
+            // that passed through double(us) / 1e6 in the observation worker.
+            auto ageUs = static_cast<Id>(age * 1e6);
+            if (double(ageUs) / 1e6 < age) ++ageUs;
+            const auto atCapture = timeLimit - (now - authorization);
+            if (atCapture > ageUs) remaining = atCapture - ageUs;
+        }
         Command hold{instance, authorization, seq, now, now + Command::lifetimeUs, 0, 0, 0, 1};
         feedback.reset();
-        auto result = decide({hold, t, scene, age, std::min(.16, double(now - last) / 1e6), countdown}, remaining);
+        Tick tick{hold, t, scene, age, std::min(.16, double(now - last) / 1e6), countdown, started};
+        auto result = validAge ? decide(tick, remaining) : tick.finish("STALE_TELEMETRY");
         if (result.command.direction) result.command.expires = Command::motionExpiry(authorization, now);
         last = now;
         result.plan = plan;

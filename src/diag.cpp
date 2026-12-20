@@ -75,6 +75,7 @@ int timeline(std::string_view run, Id attempt) {
     struct Attempt {
         bool requested{}, finished{}, rejected{}, observed{}, test{}, takeover{}, parked{};
         Id granted{}, motion{}, firstAcceptance{}, recognizedParked{};
+        std::optional<Id> reportedAcceptance;
         std::string first, finalReason;
         Row::Target target{};
         Completion completion;
@@ -131,6 +132,12 @@ int timeline(std::string_view run, Id attempt) {
             status.motion = row.captured;
         }
         if (row.process == "core" && row.event == "observation") status.observe(row);
+        if (row.invalidAcceptance) status.conflict = true;
+        if (row.reportedAcceptance) {
+            if (status.reportedAcceptance && status.reportedAcceptance != row.reportedAcceptance)
+                status.conflict = true;
+            status.reportedAcceptance = row.reportedAcceptance;
+        }
         if (row.process == "plugin" && !status.finished && status.recognizedParked && row.parked &&
             row.captured >= status.recognizedParked && row.captured <= row.mono &&
             fresh(status.recognizedParked, row.mono))
@@ -151,7 +158,9 @@ int timeline(std::string_view run, Id attempt) {
         if (status.observed && !status.requested) continue;
         if (status.finalReason == "COMPLETED" &&
             (!status.parked || !status.requested || status.takeover || status.rejected || status.conflict ||
-             status.firstAcceptance <= status.motion || status.completion.next != Completion::order.size()))
+             status.firstAcceptance <= status.motion ||
+             (status.reportedAcceptance && *status.reportedAcceptance != status.firstAcceptance) ||
+             status.completion.next != Completion::order.size()))
             status.finished = false;
         if (!status.finished) ++unknown;
         if (!status.finished || !status.requested || (!status.test && !status.rejected)) ++gaps;

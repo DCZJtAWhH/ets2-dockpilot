@@ -85,6 +85,8 @@ struct Row {
     bool control{};
     bool accepted{}, parked{}, promptConflict{}, clear{}, moving{};
     Id authorization{}, captured{}, frame{};
+    std::optional<Id> reportedAcceptance{};
+    bool invalidAcceptance{};
     struct Target {
         Id job{}, world{}, bay{}, depot{}, rig{};
         bool operator==(const Target&) const = default;
