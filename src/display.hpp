@@ -72,6 +72,7 @@ class Display {
         case Phase::adjusting: return L"调整车组姿态";
         case Phase::reversing: return L"倒车入库";
         case Phase::waiting:
+            if (reason == "BRAKE_HELD") return L"遇阻等待，松开行车制动后复核";
             if (reason == "ALIGNED") return L"等待游戏停靠认可";
             return reason == "BLOCKED" ? L"遇阻等待" : L"正在制动";
         case Phase::resuming: return std::format(L"{} 秒后继续", n.status.seconds);
@@ -85,6 +86,11 @@ class Display {
         }
     }
     static std::wstring_view explain(std::string_view reason) {
+        if (reason == "BLOCKED") return L"停车空间不足";
+        if (reason == "BLOCKED_TIMEOUT") return L"遇阻等待超时";
+        if (reason == "MOVING") return L"请先停稳车组";
+        if (reason == "TRAILER_DISCONNECTED") return L"挂车未连接";
+        if (reason == "NO_JOB") return L"当前没有货运任务";
         if (reason == "INVALID_PROFILE") return L"缺少匹配的标定";
         if (reason == "UNSUPPORTED_BUILD") return L"当前游戏版本尚未适配";
         if (reason == "UNSUPPORTED") return L"当前游戏与标定组合未经验证";

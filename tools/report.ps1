@@ -54,6 +54,57 @@ function Test-CompletionOrder($Events, $Id) {
     return $true
 }
 
+function Get-InputTimings($Events, $Observations, $Request) {
+    $core = $Request.data.peer_instance_id
+    if ($core -notmatch '^[1-9]\d*$' -or $Request.instance_id -notmatch '^[1-9]\d*$') { return }
+    # The vision thread may log the observation after handing it to the controller.
+    # Keep null entries for duplicate IDs so a later row cannot resolve an ambiguous match.
+    $samples = @{}
+    foreach ($obs in $Observations) {
+        $id = $obs.data.observation_id
+        if ($obs.instance_id -ne $core -or !$id) { continue }
+        $samples[$id] = if (!$samples.ContainsKey($id)) { $obs.data }
+    }
+    $decisions = @{}
+    $commands = @{}
+    $authorized = $false
+    foreach ($event in $Events) {
+        $data = $event.data
+        if ($event.process -eq 'plugin') {
+            if ($event.instance_id -ne $Request.instance_id) { continue }
+            if ($event.event -in 'authorization.revoked','input.cleared','attempt.finished') { break }
+            if ($event.event -eq 'authorization.granted') {
+                $authorized = $data.authorization_id -eq $Request.attempt_id -and $data.peer_instance_id -eq $core
+            }
+        }
+        if (!$authorized -or !$data.command_id -or $data.authorization_id -ne $Request.attempt_id) { continue }
+        $key = $data.command_id
+        if ($event.process -eq 'core' -and $event.instance_id -eq $core) {
+            if ($event.event -eq 'maneuver' -and $data.observation_id) {
+                $decisions[$key] = if (!$decisions.ContainsKey($key)) { $data }
+            } elseif ($event.event -eq 'control.request') {
+                $commands[$key] = if (!$commands.ContainsKey($key)) { $event }
+            }
+        } elseif ($event.process -eq 'plugin' -and $data.peer_instance_id -eq $core -and
+                  $event.event -in 'input.applied','input.rejected') {
+            $control = $commands[$key]
+            $commands[$key] = $null
+            if (!$control -or $event.event -eq 'input.rejected') { continue }
+            $decision = $decisions[$key]
+            $sample = if ($decision) { $samples[$decision.observation_id] }
+            [pscustomobject]@{
+                request_to_apply_us = $event.mono_us - $control.mono_us
+                observation_to_apply_us = if ($decision -and $sample.captured_us -ge $Request.attempt_id -and
+                    $sample.captured_us -eq $decision.captured_us -and $sample.frame_us -ge $sample.captured_us -and
+                    $sample.frame_us -le $decision.issued_us -and $decision.issued_us -le $control.mono_us -and
+                    ($null -eq $control.data.issued_us -or $control.data.issued_us -eq $decision.issued_us)) {
+                    $event.mono_us - $sample.captured_us
+                }
+            }
+        }
+    }
+}
+
 function Read-Attempt($File) {
     $rows = @(Get-Content -LiteralPath $File -Encoding UTF8 | ConvertFrom-Json)
     $summary = $rows[-1]
@@ -69,6 +120,7 @@ function Read-Attempt($File) {
     $request = $plugin | Where-Object event -eq 'attempt.requested' | Select-Object -First 1
     $finish = $plugin | Where-Object event -eq 'attempt.finished' | Select-Object -First 1
     $observations = $events | Where-Object { $_.event -eq 'observation' -and $_.process -eq 'core' }
+    $maneuvers = $events | Where-Object { $_.event -in 'plan','recovery','maneuver' }
     # Preserve unknown outcomes, even if a summary survives a damaged export.
     $complete = $summary.result -eq 'completed'
     $valid = $null -ne $request -and $null -ne $finish -and $finish.mono_us -ge $request.mono_us -and
@@ -116,15 +168,27 @@ function Read-Attempt($File) {
                     $parked.data.captured_us -le $parked.mono_us -and
                     $parked.mono_us - $obs.data.captured_us -lt $lifetimeUs
             }
-            # A view switch can precede target acquisition. From the grant onward every frame must agree.
-            if ($obs.data.target_id -or $obs.mono_us -ge $grant.mono_us) {
+            # Only a pre-grant view switch can hide a known target or profile.
+            $switching = !$obs.data.target_id -and $obs.mono_us -lt $grant.mono_us
+            if (!$switching) {
                 foreach ($key in 'job_id','target_id','world_version') {
                     if ($obs.data.$key -notmatch '^[1-9]\d*$') { $valid = $false }
                 }
                 if ($obs.mono_us -lt $grant.mono_us) { $targetBeforeGrant = $true }
             }
             foreach ($key in 'job_id','target_id','world_version','depot_id','rig_id') {
-                if ($obs.data.$key -and $obs.data.$key -ne $accepted.data.$key) { $valid = $false }
+                if (!$obs.data.$key -and ($switching -or !$accepted.data.$key)) { continue }
+                if ($obs.data.$key -ne $accepted.data.$key) { $valid = $false }
+            }
+        }
+        foreach ($decision in $maneuvers) {
+            if ($decision.data.invalid_maneuver_identity) { $valid = $false }
+            foreach ($key in 'authorization_id','target_id','world_version') {
+                $value = $decision.data.$key
+                $expected = if ($key -eq 'authorization_id') { $id } else { $accepted.data.$key }
+                if ($null -ne $value -and ($value -is [bool] -or $value -is [string] -or $value -ne $expected)) {
+                    $valid = $false
+                }
             }
         }
         foreach ($control in $events) {
@@ -142,24 +206,9 @@ function Read-Attempt($File) {
     $job = $request.data.job_id
     if (!$job) { $job = $observations.data.job_id | Where-Object { $_ } | Select-Object -First 1 }
     if ($complete -and $job -ne $accepted.data.job_id) { $valid = $false }
-    $maneuvers = $events | Where-Object event -eq 'maneuver'
     $plans = @($maneuvers | Where-Object { $_.data.plan_id } |
         Group-Object { $_.data.plan_id } | ForEach-Object { $_.Group[0].data.planning_us })
-    $commands = @{}
-    $latencies = foreach ($event in $events) {
-        $data = $event.data
-        if (!$data.command_id -or !$data.authorization_id) { continue }
-        $command = "$($data.authorization_id)/$($data.command_id)"
-        if ($event.event -eq 'control.request') {
-            $commands["$($event.instance_id)/$command"] = $event.mono_us
-        } elseif ($event.event -eq 'input.applied') {
-            $key = "$($data.peer_instance_id)/$command"
-            if ($commands.ContainsKey($key)) {
-                $event.mono_us - $commands[$key]
-                $commands.Remove($key)
-            }
-        }
-    }
+    $timings = Get-InputTimings $events $observations $request
     [pscustomobject]@{
         key = "$($summary.run_id)/$id"
         task = if ($job -and $request.instance_id) { "$($summary.run_id)/$($request.instance_id)/$job" } else { $null }
@@ -174,8 +223,10 @@ function Read-Attempt($File) {
         planning_us = $plans
         replans = if ($plans.Count) { $plans.Count - 1 } else { $null }
         max_retries = ($maneuvers.data | Measure-Object retries -Maximum).Maximum
+        max_overshoot_m = ($maneuvers.data.overshoot_m | Measure-Object -Maximum).Maximum
         vision_us = $observations.data.vision_us
-        request_to_apply_us = $latencies
+        request_to_apply_us = $timings.request_to_apply_us
+        observation_to_apply_us = $timings.observation_to_apply_us
         result = if ($valid) { $summary.result } else { 'unknown' }
         reason = $(if ($valid) { $summary.final_reason })
         gaps = $summary.gaps
@@ -215,8 +266,10 @@ function Get-Summary($Attempts) {
         planning_us = Get-Distribution $Attempts.planning_us
         replans = Get-Distribution $Attempts.replans
         max_retries = Get-Distribution $Attempts.max_retries
+        max_overshoot_m = Get-Distribution $Attempts.max_overshoot_m
         vision_us = Get-Distribution $Attempts.vision_us
         request_to_apply_us = Get-Distribution $Attempts.request_to_apply_us
+        observation_to_apply_us = Get-Distribution $Attempts.observation_to_apply_us
         failures = $failures
         gaps = ($Attempts | Measure-Object gaps -Sum).Sum
         duration_ms = Get-Distribution $Attempts.duration_ms

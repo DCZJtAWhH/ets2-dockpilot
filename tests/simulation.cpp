@@ -3,6 +3,8 @@
 #include "maneuver.hpp"
 #include "files.hpp"
 #include "maneuver_log.hpp"
+#include "parking.hpp"
+#include "evidence.hpp"
 #include <limits>
 
 using namespace dp;
@@ -55,7 +57,7 @@ struct Attempt {
         pin.angle += beta;
         scene.rig = {offset(pin, -v.hitch), trailer, beta};
     }
-    void step(Id intervalUs = 20000) {
+    Decision step(Id intervalUs = 20000) {
         const double dt = double(intervalUs) / 1e6;
         t.captured += intervalUs;
         t.serviceBrake = output.brake;
@@ -87,7 +89,7 @@ struct Attempt {
         rig.articulation = wrap(rig.truck.angle - rig.trailer.angle);
         if (std::abs(t.speedMps) > .02) CHECK(std::abs(rig.articulation) < v.hard);
         CHECK(clearance(scene, scene.rig) > stoppingDistance(scene.vehicle, t.speedMps, age));
-        auto decision = drive.next(42, guard.authorization(), ++seq, t, scene, age, display);
+        auto decision = drive.next(42, guard.authorization(), ++seq, t, scene, age, display, 0, t.captured);
         auto round = decision.command.status.resumeRound;
         if (round != display.round) display = {round, t.captured};
         if (decision.tracking) overshoot = std::max(overshoot, decision.tracking->overshoot);
@@ -97,11 +99,167 @@ struct Attempt {
         output = guard.tick(t.captured, t, {}, true, 42, decision.command, [&](ControlEvent e){ report(e); });
         if (std::abs(t.speedMps) > .02 && guard.authorization())
             CHECK(std::abs(output.steer - t.steer) * v.maxSteer <= dt * v.steerRate + 1e-6);
+        return decision;
     }
 };
 
 #include "placements.hpp"
+
+void refinementFeedback(bool overshoot) {
+    Attempt a;
+    a.place({.48, 0, 0}, 0);
+    auto next = [&] {
+        a.t.captured += 20000;
+        return a.drive.next(42, a.guard.authorization(), ++a.seq, a.t, a.scene, a.age, {}, 0, a.t.captured);
+    };
+    auto plan = next();
+    a.t.engineGear = -1;
+    auto move = next();
+    CHECK(move.tracking && move.command.direction == -1);
+    a.place({overshoot ? -.2 : .1, 0, 0}, 0);
+    if (overshoot) {
+        auto hold = next();
+        CHECK(std::string_view(hold.reason) == "OVERSHOOT" && hold.retries == 1);
+        CHECK(!hold.command.direction && hold.command.brake && !hold.command.stop);
+    }
+    auto aligned = next();
+    CHECK(std::string_view(aligned.reason) == "ALIGNED");
+    if (!overshoot) CHECK(aligned.tracking && aligned.tracking->progress > .3);
+    CHECK(a.drive.refine(a.scene, a.t, a.t.captured, aligned));
+    CHECK(aligned.plan == plan.plan + 1 && aligned.planStart.observation == a.t.captured);
+    CHECK(!aligned.tracking && !aligned.saturationUs);
+    auto correction = next();
+    CHECK(correction.command.direction == (overshoot ? 1 : -1) && correction.retries == aligned.retries);
+    CHECK(correction.plan == aligned.plan && correction.tracking && correction.tracking->progress == 0);
+}
+
 int main(int argc, char** argv) try {
+    if (argc > 1 && std::string_view(argv[1]) == "superseded") {
+        const bool replan = argc > 2 && std::string_view(argv[2]) == "replan";
+        const bool drift = argc > 2 && std::string_view(argv[2]) == "recovery";
+        Source source{drift ? 20u : replan ? 19u : 18u, 42, "core"};
+        Files sink(source);
+        std::atomic<bool> observed{};
+        Log log([&](std::string_view line) {
+            if (line.find(R"("event":"plan")") != line.npos ||
+                line.find(R"("event":"recovery")") != line.npos) observed = true;
+            return sink(line);
+        }, source);
+        ParkingSession session(log);
+        Attempt a;
+        Observation obs{a.t, 0};
+        obs.sample.geometry.build = {"1.62.0.65535"};
+        obs.view = 1;
+        obs.inspected = true;
+        obs.reason = "marker";
+        obs.profileVersion = 7;
+        a.scene.available = 2;
+        Response response{1, {-.6, -.3, 0., .3, .6}, .175};
+        Message request{.instance = 42, .attempt = monoUs()};
+        auto poll = [&] {
+            ++request.seq;
+            auto c = session.update(request);
+            if (replan && c.authorization)
+                log.record("control.request", c.status.reason.data(), request.attempt, {}, {},
+                           ControlData{c.authorization, c.seq, {c.steer, c.throttle, c.brake}, obs.sample, c});
+            return c;
+        };
+        auto observe = [&](Id id) {
+            auto now = obs.sample.captured = monoUs();
+            obs.rig = a.scene.rig;
+            ObservationData data{evidence(id, obs, Frame{now}, a.scene), 0};
+            session.observe(request.attempt, id, obs, now, a.scene, response, 1, data, {}, "INVALID_PROFILE");
+        };
+        CHECK(poll().status.phase == Phase::checking);
+        observe(1);
+        CHECK(poll().status.phase == Phase::ready);
+        request.authorization = request.attempt;
+        request.released = true;
+        CHECK(poll().status.phase == Phase::planning);
+        // A second hold within the sampling interval leaves details for the obstruction to recover.
+        if (replan) CHECK(poll().status.phase == Phase::planning);
+        observe(2);
+        // Withhold the next poll until a fresher pose supersedes the planning hold.
+        eventually([&] { return observed.load(); });
+        a.place({7.95, 0, 0}, 0);
+        if (replan || drift) {
+            observed = false;
+            if (drift) a.place({7.95, .6, 0}, 0);
+            else a.scene.reason = "blocked";
+            observe(3);
+            if (drift) {
+                // Let the worker process the deviation before replacing its hold, without polling.
+                eventually([&] { return observed.load(); });
+                observed = false;
+                a.place({7.95, 0, 0}, 0);
+            }
+            a.scene.reason = "clear";
+            observe(4);
+            eventually([&] { return observed.load(); });
+            CHECK(poll().status.phase == Phase::planning);
+            std::cout << request.seq;
+            return 0;
+        }
+        observe(3);
+        eventually([&] {
+            auto c = poll();
+            CHECK(!c.stop);
+            return c.direction == -1;
+        });
+        std::cout << request.seq;
+        return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "handover") {
+        Log log([](std::string_view) { return true; }, {17, 42, "core"});
+        ParkingSession session(log);
+        Guard guard;
+        Observation obs{};
+        auto& t = obs.sample;
+        t.available = (1u << channelCount) - 1;
+        t.job = t.connected = obs.view = 1;
+        t.paused = 0;
+        t.geometry.build = {"1.62.0.65535"};
+        obs.inspected = true;
+        obs.profileVersion = 7;
+        Scene scene;
+        scene.version = scene.targetId = 1;
+        scene.vehicle = {3.6, .4, 7, .6, .8, .12, .15, .85, 1.15, .1, {}, .35, .5};
+        Response response{1, {-.6, -.3, 0., .3, .6}, .175};
+        Message request{.instance = 42};
+        std::string reason;
+        auto input = [&](Command c, bool start = false) {
+            t.captured = monoUs();
+            return guard.tick(t.captured, t, {.start = start}, true, request.instance, c,
+                [&](ControlEvent e) { if (std::string_view(e.name) == "authorization.revoked") reason = e.reason; },
+                true);
+        };
+        auto observe = [&](Id id, bool blocked) {
+            t.captured = monoUs();
+            scene.reason = blocked ? "blocked" : "clear";
+            scene.available = blocked ? .2 : 2;
+            ObservationData data{};
+            session.observe(request.attempt, id, obs, t.captured, scene, response, 1, data, {}, "INVALID_PROFILE");
+        };
+        CHECK(input({}, true) == (Output{.brake = 1}));
+        request.attempt = guard.attempt();
+        ++request.seq;
+        CHECK(session.update(request).status.phase == Phase::checking);
+        t.serviceBrake = 1;
+        observe(1, false);
+        ++request.seq;
+        CHECK(input(session.update(request)) == (Output{.brake = 1}));
+        request.authorization = guard.authorization();
+        CHECK(request.authorization && request.authorization == request.attempt);
+        // New obstacle between the ready reply and delivery of the grant.
+        observe(2, true);
+        ++request.seq;
+        CHECK(input(session.update(request)) == (Output{.brake = 1}));
+        CHECK(!guard.authorization() && reason == "BLOCKED");
+        observe(3, false);
+        ++request.seq;
+        CHECK(session.update(request).stop);
+        return 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "saturation") {
         Attempt lost;
         for (int i = 0; i < 80; ++i) lost.step();
@@ -140,6 +298,7 @@ int main(int argc, char** argv) try {
         auto exhausted = late.drive.next(42, start, 1, late.t, late.scene, .062507, {});
         CHECK(exhausted.command.stop && std::string_view(exhausted.reason) == "EXPIRED");
         CHECK(!exhausted.remainingUs && !exhausted.plan);
+        CHECK(!exhausted.planStart.observation && !exhausted.planStart.captured);
         for (double age : {-1., .21, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
             Attempt invalid;
             auto rejected = invalid.drive.next(42, start, 1, invalid.t, invalid.scene, age, {});
@@ -271,6 +430,42 @@ int main(int argc, char** argv) try {
         return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "obstacle") {
+        Attempt late;
+        late.step();
+        late.scene.reason = "blocked";
+        late.step();
+        const auto firstBlock = late.t.captured;
+        auto replanning = late;
+        while (replanning.t.captured < firstBlock + 14960000) replanning.step();
+        replanning.scene.reason = "clear";
+        replanning.t.captured += 20000;
+        // Only 1 us remains for replanning. An exhausted wait cannot start another round.
+        auto timeout = replanning.drive.next(42, replanning.guard.authorization(), ++replanning.seq,
+                                             replanning.t, replanning.scene, .019999, {});
+        CHECK(timeout.command.stop && std::string_view(timeout.reason) == "BLOCKED_TIMEOUT");
+        while (late.t.captured < firstBlock + 11940000) late.step();
+        late.scene.reason = "clear";
+        while (late.t.captured < firstBlock + 14960000) {
+            late.step();
+            CHECK(late.guard.authorization() && late.output.brake == 1);
+        }
+        CHECK(late.display.shown == firstBlock + 11980000);
+        // A valid recovery request with 1 ms to spare must not survive late delivery.
+        auto timely = late;
+        timely.t.captured += 20000;
+        auto resume = timely.drive.next(42, timely.guard.authorization(), ++timely.seq,
+                                        timely.t, timely.scene, .019, timely.display);
+        CHECK(resume.command.direction == -1 && !resume.command.stop);
+        CHECK(resume.command.expires == firstBlock + 15000000);
+        CHECK(resume.planStart.captured > firstBlock && resume.planStart.captured < late.display.shown);
+        CHECK(resume.planStart.observation == resume.planStart.captured);
+        // The full notice elapsed on this frame, but its 20 ms age uses up the 15 s wait.
+        late.step();
+        CHECK(!late.guard.authorization() && late.output.brake == 1);
+        CHECK(!late.output.down && !late.output.throttle);
+        for (int i = 0; i < 10 && late.guard.attempt(); ++i) late.step();
+        CHECK(late.t.parked && !late.guard.attempt());
+
         Attempt neutral;
         for (int i = 0; i < 8 && !neutral.output.down; ++i) neutral.step();
         CHECK(neutral.output.down);
@@ -317,6 +512,8 @@ int main(int argc, char** argv) try {
         CHECK(moving.t.parked && std::abs(moving.scene.rig.trailer.x) < .3);
         return 0;
     }
+    refinementFeedback(false);
+    refinementFeedback(true);
     Attempt a;
     a.scene.obstacles = {{{0, 2.6, 0}, 5, .5}, {{0, -2.6, 0}, 5, .5}};
     a.scene.fixedCount = a.scene.obstacles.size();

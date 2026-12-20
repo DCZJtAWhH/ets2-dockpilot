@@ -4,21 +4,29 @@
 #include "tracking.hpp"
 
 namespace dp {
+struct PlanStart {
+    Id observation{}, captured{};
+    Rig rig{};
+};
+
 struct Decision {
     Command command;
     const char* reason{""};
     SearchStats search{};
     std::optional<Feedback> tracking{};
     Id plan{}, elapsedUs{}, changes{}, segment{}, retries{};
-    Id saturationUs{}, remainingUs{}, resumeUs{};
+    Id saturationUs{}, remainingUs{}, resumeUs{}, blockedSince{};
     double ageSeconds{};
+    PlanStart planStart{};
+    const char* recoveryReason{};
 };
 
 class Maneuver {
     using Clock = std::chrono::steady_clock;
-    static constexpr Id timeLimit = Command::parkingLimitUs, waitLimit = 15000000;
+    static constexpr Id timeLimit = Command::parkingLimitUs, waitLimit = Countdown::waitLimitUs;
     struct Tick {
         Command hold;
+        Id observation;
         const Telemetry& t;
         const Scene& scene;
         double age, dt;
@@ -37,6 +45,7 @@ class Maneuver {
     Id current{}, last{}, target{}, resumeRound{}, blocked{}, plan{}, elapsed{};
     std::vector<Box> obstruction;
     Route route;
+    PlanStart planStart;
     size_t segment{};
     bool prepared{}, braking{}, plannedLastTick{};
     Tracking tracking;
@@ -45,6 +54,15 @@ class Maneuver {
     Id progressAt{}, saturated{};
     const char* recovery{};
     double progress{}, bestError{INFINITY};
+
+    void describePlan(Decision& result) const {
+        result.plan = plan;
+        result.planStart = planStart;
+        result.elapsedUs = elapsed;
+        result.search = route.stats;
+        result.changes = route.changes;
+        result.segment = segment;
+    }
 
     bool predictedSafe(const Tick& tick, const Command& cmd, bool stopping = false) const {
         const auto& v = tick.scene.vehicle;
@@ -91,25 +109,33 @@ class Maneuver {
 
     void startSegment() {
         tracking = {};
+        feedback.reset();
         progressAt = saturated = 0;
         braking = false;
     }
 
-    Decision makePlan(const Tick& tick, Id remaining) {
+    void startPlan(Id observation, const Telemetry& t, const Scene& scene) {
+        ++plan;
+        planStart = {observation, t.captured, scene.rig};
+        segment = 0;
+        startSegment();
+    }
+
+    Decision makePlan(const Tick& tick, Id remaining, Id waitRemaining) {
         const auto& scene = tick.scene;
         const bool pull = std::abs(scene.rig.articulation) >= scene.vehicle.recoverable ||
             (recovery && std::string_view(recovery) == "PULL_REQUIRED");
         const auto start = Clock::now();
-        const auto deadline = std::min(start + std::chrono::seconds(4),
-                                       tick.started + std::chrono::microseconds(remaining));
-        if (start >= deadline) return tick.finish("EXPIRED");
-        ++plan;
-        segment = 0;
-        startSegment();
+        const auto budget = tick.started + std::chrono::microseconds(std::min(remaining, waitRemaining));
+        const auto deadline = std::min(start + std::chrono::seconds(4), budget);
+        const auto timeout = waitRemaining < remaining ? "BLOCKED_TIMEOUT" : "EXPIRED";
+        if (start >= budget) return tick.finish(timeout);
+        startPlan(tick.observation, tick.t, scene);
         route = search.plan(scene, tick.age, response.angle(tick.t.steer), deadline, pull);
         const auto end = Clock::now();
         elapsed = std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
         plannedLastTick = true;
+        if (end >= budget) return tick.finish(timeout);
         if (route.segments.empty() || end >= deadline) {
             if (blocked) return wait(tick);
             return tick.finish(end >= deadline ? "PLAN_TIMEOUT" : "NO_SAFE_PLAN");
@@ -182,7 +208,7 @@ class Maneuver {
         });
     }
 
-    Decision decide(const Tick& tick, Id remaining) {
+    Decision decide(const Tick& tick, Id remaining, Id ageUs) {
         const auto& scene = tick.scene;
         const auto& t = tick.t;
         if (!remaining) return tick.finish("EXPIRED");
@@ -196,16 +222,22 @@ class Maneuver {
         if (!target || (scene.reason != "clear" && scene.reason != "blocked")) return tick.finish("UNCONFIRMED");
         if (!response.validFor(scene)) return tick.finish("INVALID_PROFILE");
         if (!(std::abs(scene.rig.articulation) < scene.vehicle.hard)) return tick.finish("FOLD_LIMIT");
-        if (blocked && t.captured - blocked >= waitLimit) return tick.finish("BLOCKED");
+        Id waitRemaining = remaining;
+        if (blocked) {
+            const auto waiting = t.captured - blocked;
+            if (waiting >= waitLimit || ageUs >= waitLimit - waiting) return tick.finish("BLOCKED_TIMEOUT");
+            waitRemaining = waitLimit - waiting - ageUs;
+        }
         const bool safe = scene.reason == "clear" &&
             clearance(scene, scene.rig) > stoppingDistance(scene.vehicle, t.speedMps, tick.age);
-        if (!last && (!safe || !tick.stopped())) return tick.finish("NOT_READY");
+        // A confirmed grant may already be waiting on an obstruction during brake handover.
+        if (!last && (!tick.stopped() || (!safe && !blocked))) return tick.finish("NOT_READY");
         if (!safe || (blocked && (!tick.stopped() || (!prepared && stillBlocked(scene))))) return wait(tick);
 
         if (route.segments.empty() || (blocked && !prepared)) {
             if (!tick.stopped()) return brake(tick, "UNCONFIRMED");
             if (atTarget(scene.rig, scene.target)) return tick.finish("ALIGNED");
-            return makePlan(tick, remaining);
+            return makePlan(tick, remaining, waitRemaining);
         }
         if (prepared && !profile(route, scene, tick.age)) return wait(tick);
         if (blocked) {
@@ -213,17 +245,19 @@ class Maneuver {
             // Require a new, safe scene captured after the full visible notice.
             // Never advance tracking while a display acknowledgement is pending.
             if (tick.countdown.remaining(resumeRound, t.captured)) return {tick.hold, "RESUMING"};
-            blocked = 0;
         }
         prepared = false;
-        return follow(tick);
+        auto decision = follow(tick);
+        // The final sweep may have found a new obstruction and cancelled this round.
+        if (decision.command.direction && resumeRound) blocked = 0;
+        return decision;
     }
 
 public:
     explicit Maneuver(Response limits, Search precomputed = {}) : search(std::move(precomputed)), response(limits) {}
     // ParkingSession may ask for one longitudinal correction after waiting
     // for a game prompt. Profile and follow it through the usual sweep checks.
-    bool refine(const Scene& scene, const Telemetry& t) {
+    bool refine(const Scene& scene, const Telemetry& t, Id observation, Decision& result) {
         const auto error = poseError(scene.rig.trailer, scene.target);
         const double length = std::abs(error.x);
         if (scene.reason != "clear" || !atTarget(scene.rig, scene.target) || length < .08 ||
@@ -231,19 +265,22 @@ public:
             std::abs(t.speedMps) > .02 || std::abs(t.steer) > .02) return false;
         auto end = advanceRig(scene.vehicle, scene.rig, -error.x, 0);
         if (!atTarget(end, scene.target)) return false;
-        startSegment();
-        ++plan;
-        elapsed = segment = 0;
+        startPlan(observation, t, scene);
+        elapsed = 0;
         prepared = true;
         route = {};
         route.stats.length = length;
         route.stats.minimum = INFINITY;
         route.segments.push_back({error.x > 0 ? -1 : 1, {{scene.rig}, {end, length}}});
+        recovery = nullptr;
+        describePlan(result);
+        result.tracking.reset();
+        result.saturationUs = 0;
         return true;
     }
 
     Decision next(Id instance, Id authorization, Id seq, const Telemetry& t, const Scene& scene, double age,
-                  Countdown countdown, Id lastObstruction = 0) {
+                  Countdown countdown, Id lastObstruction = 0, Id observation = 0) {
         if (!authorization) return {};
         const auto started = Clock::now();
         if (current != authorization) {
@@ -254,30 +291,31 @@ public:
         if (lastObstruction) obstructed(lastObstruction);
         const auto now = t.captured;
         const bool validAge = age >= 0 && age <= .2;
-        Id remaining{};
+        Id remaining{}, ageUs{};
         if (validAge && now >= authorization && now - authorization < timeLimit) {
             // Round fractional microseconds up, but preserve whole microseconds
             // that passed through double(us) / 1e6 in the observation worker.
-            auto ageUs = static_cast<Id>(age * 1e6);
+            ageUs = static_cast<Id>(age * 1e6);
             if (double(ageUs) / 1e6 < age) ++ageUs;
             const auto atCapture = timeLimit - (now - authorization);
             if (atCapture > ageUs) remaining = atCapture - ageUs;
         }
         Command hold{instance, authorization, seq, now, now + Command::lifetimeUs, 0, 0, 0, 1};
         feedback.reset();
-        Tick tick{hold, t, scene, age, std::min(.16, double(now - last) / 1e6), countdown, started};
-        auto result = validAge ? decide(tick, remaining) : tick.finish("STALE_TELEMETRY");
-        if (result.command.direction) result.command.expires = Command::motionExpiry(authorization, now);
+        Tick tick{hold, observation, t, scene, age, std::min(.16, double(now - last) / 1e6), countdown, started};
+        const auto waitUntil = blocked ? blocked + waitLimit : 0;
+        const bool recovering = recovery != nullptr;
+        auto result = validAge ? decide(tick, remaining, ageUs) : tick.finish("STALE_TELEMETRY");
+        if (!recovering) result.recoveryReason = recovery;
+        if (result.command.direction)
+            result.command.expires = Command::motionExpiry(authorization, now, waitUntil);
         last = now;
-        result.plan = plan;
-        result.elapsedUs = elapsed;
-        result.search = route.stats;
-        result.changes = route.segments.empty() ? 0 : route.segments.size() - 1;
-        result.segment = segment;
+        describePlan(result);
         result.retries = retries;
         result.tracking = feedback;
         result.saturationUs = saturated && now >= saturated ? now - saturated : 0;
         result.remainingUs = remaining;
+        result.blockedSince = blocked;
         result.command.status.resumeRound = resumeRound;
         if (blocked && resumeRound) result.resumeUs = countdown.remaining(resumeRound, now);
         result.ageSeconds = age;

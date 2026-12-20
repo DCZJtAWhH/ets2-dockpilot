@@ -12,6 +12,8 @@ struct Drive {
     bool focus{true}, parking{};
     std::vector<std::string> events, reasons;
     Id applied{}, feedback{};
+    Id rejected{};
+    std::string rejectionReason;
     Drive() {
         t.available = (1u << channelCount) - 1;
         t.paused = 0;
@@ -25,9 +27,20 @@ struct Drive {
                 reasons.push_back(e.reason);
                 if (events.back() == "input.applied") applied = e.seq;
                 if (events.back() == "input.feedback") feedback = e.seq;
+                if (events.back() == "input.rejected") {
+                    rejected = e.seq;
+                    rejectionReason = e.reason;
+                }
             }, parking, true, visibleRound);
         now += 20000;
         return out;
+    }
+    void checkRejection(Id command, std::string_view reason) const {
+        CHECK(std::ranges::count(events, "input.rejected") == 1);
+        CHECK(rejected == command && rejectionReason == reason);
+        CHECK(applied != command);
+        CHECK(events.back() == "attempt.finished" && reasons.back() == reason);
+        CHECK(!guard.authorization() && !guard.attempt());
     }
     Command request(int direction = 1) {
         return {instance, guard.authorization(), ++seq, now, now + 160000, direction, .18f, .2f};
@@ -48,12 +61,17 @@ int main() try {
     CHECK(!pending.guard.authorization());
     pending.t.serviceBrake = 1;
     CHECK(pending.tick(pending.hold(Phase::checking)) == (Output{.brake = 1}));
+    auto premature = pending;
+    auto adjust = premature.request();
+    adjust.status.phase = Phase::adjusting;
+    CHECK(premature.tick(adjust) == Output{});
+    premature.checkRejection(adjust.seq, "INVALID_COMMAND");
+
     auto refusal = pending.hold(Phase::rejected);
     strcpy_s(refusal.status.reason.data(), refusal.status.reason.size(), "INVALID_PROFILE");
     auto refused = pending;
     CHECK(refused.tick(refusal) == Output{});
-    CHECK(!refused.guard.authorization() && !refused.guard.attempt());
-    CHECK(refused.reasons.back() == "INVALID_PROFILE");
+    refused.checkRejection(refusal.seq, "INVALID_PROFILE");
     CHECK(refused.tick() == Output{});
     CHECK(std::ranges::count(refused.events, "authorization.granted") == 0);
     for (int hazard = 0; hazard != 3; ++hazard) {
@@ -143,7 +161,11 @@ int main() try {
     }
     auto unknownLimits = pending;
     CHECK(unknownLimits.tick(unknownLimits.hold(Phase::ready)) == Output{});
-    CHECK(!unknownLimits.guard.authorization());
+    unknownLimits.checkRejection(unknownLimits.seq, "INVALID_PROFILE");
+    auto folded = pending;
+    folded.t.trailer.turns = .17;
+    CHECK(folded.tick(ready) == Output{});
+    folded.checkRejection(ready.seq, "FOLD_LIMIT");
 
     auto sameSample = authorized;
     sameSample.t.speedMps = .1;
@@ -163,6 +185,59 @@ int main() try {
     auto recognized = authorized;
     recognized.t.speedMps = .1;
     CHECK(recognized.tick().throttle == .2f);
+
+    // A faster callback can be the only one between two vision updates.
+    auto surge = recognized;
+    surge.now -= 10000;
+    surge.t.speedMps = .2;
+    auto trimmed = surge.tick();
+    CHECK(trimmed.throttle > 0 && trimmed.throttle < driveCommand.throttle);
+    CHECK(trimmed == (Output{driveCommand.steer, trimmed.throttle, 0}));
+    CHECK(surge.applied == driveCommand.seq);
+    CHECK(surge.tick() == trimmed);
+    surge.t.speedMps = .35;
+    auto slowed = surge.tick();
+    CHECK(slowed.brake > 0 && slowed == (Output{driveCommand.steer, 0, slowed.brake}));
+    surge.t.speedMps = .18;
+    CHECK(surge.tick() == slowed);
+    surge.t.speedMps = 0;
+    CHECK(surge.tick() == slowed);
+    surge.now = driveCommand.expires;
+    CHECK(surge.tick() == (Output{.brake = 1}));
+    CHECK(!surge.guard.authorization());
+
+    auto reverse = recognized;
+    reverse.t.engineGear = -1;
+    reverse.t.speedMps = -.2;
+    auto backing = reverse.request(-1);
+    backing.status.phase = Phase::reversing;
+    backing.throttle = 0;
+    backing.brake = .1f;
+    auto original = reverse.tick(backing);
+    CHECK(original == (Output{backing.steer, 0, backing.brake}));
+    reverse.t.speedMps = -.3;
+    CHECK(reverse.tick({}, false) == original); // Repeated sample.
+    --reverse.t.captured;
+    CHECK(reverse.tick({}, false) == original); // Late sample.
+    auto firmer = reverse.tick();
+    CHECK(firmer.brake > original.brake && firmer == (Output{backing.steer, 0, firmer.brake}));
+    reverse.t.speedMps = -.5;
+    reverse.now -= 10000;
+    CHECK(reverse.tick() == firmer); // Only 10 ms since the last correction.
+    reverse.now -= 10000;
+    CHECK(reverse.tick().brake > firmer.brake);
+    auto paused = reverse;
+    paused.t.paused = 1;
+    CHECK(paused.tick() == Output{} && !paused.guard.authorization());
+    auto neutral = reverse;
+    neutral.t.engineGear = 0;
+    CHECK(neutral.tick() == (Output{.brake = 1}));
+    neutral.t.engineGear = -1;
+    CHECK(neutral.tick() == (Output{backing.steer, 0, 1}));
+    auto fresh = reverse.request(-1);
+    fresh.status.phase = Phase::reversing;
+    CHECK(reverse.tick(fresh) == (Output{fresh.steer, fresh.throttle, 0}));
+
     // A later reply cannot turn an old aligned sample into new evidence.
     for (Id sample : {Id{}, recognized.t.captured - 1, recognized.t.captured, recognized.now + 1}) {
         auto delayed = recognized;
@@ -254,15 +329,23 @@ int main() try {
 
     auto noBrake = pending;
     noBrake.t.serviceBrake = 0;
-    for (unsigned i = 0; i != 25; ++i) {
+    while (noBrake.now < noBrake.guard.attempt() + 500000) {
         auto response = noBrake.hold(Phase::ready);
         response.status = ready.status;
-        auto applied = noBrake.tick(response);
-        CHECK(!applied.throttle && !noBrake.guard.authorization());
-        if (!noBrake.guard.attempt()) break;
+        CHECK(noBrake.tick(response) == (Output{.brake = 1}));
+        CHECK(!noBrake.guard.authorization());
     }
+    auto silent = noBrake;
+    CHECK(silent.tick() == Output{});
+    CHECK(silent.events.back() == "attempt.finished" && silent.reasons.back() == "NO_RESPONSE");
+    CHECK(std::ranges::count(silent.events, "input.rejected") == 0);
+    auto lateReady = noBrake.hold(Phase::ready);
+    lateReady.status = ready.status;
+    CHECK(noBrake.tick(lateReady) == Output{});
     CHECK(std::ranges::count(noBrake.events, "takeover.requested") == 1);
-    CHECK(noBrake.events.back() == "attempt.finished" && noBrake.reasons.back() == "NO_RESPONSE");
+    noBrake.checkRejection(lateReady.seq, "NO_RESPONSE");
+    CHECK(noBrake.tick() == Output{});
+    CHECK(noBrake.events.back() == "input.feedback" && noBrake.feedback == noBrake.applied);
 
     Drive d;
     auto output = d.tick();

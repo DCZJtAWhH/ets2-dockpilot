@@ -1,4 +1,5 @@
 #pragma once
+#include "control.hpp"
 #include "motion.hpp"
 #include <algorithm>
 #include <stdexcept>
@@ -212,7 +213,7 @@ public:
         started = true;
         double speedError = result.referenceSpeed - segment.direction * t.speedMps;
         // Calibrated steady-state throttle, plus conditional integration.
-        double demand = response.throttle(result.referenceSpeed) + 1.4 * speedError + integral;
+        double demand = response.throttle(result.referenceSpeed) + speedGain * speedError + integral;
         if (std::abs(demand) < 1. || demand * speedError < 0)
             integral = std::clamp(integral + .35 * speedError * dt, -.12, .12);
         result.throttle = float(std::clamp(demand, 0., 1.));

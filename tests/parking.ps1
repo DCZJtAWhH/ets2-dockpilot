@@ -1,6 +1,22 @@
 param([string]$Bin)
 $ErrorActionPreference = 'Stop'
 Set-Location $Bin
+$checks = & .\host.exe parking_preconditions
+if ($LASTEXITCODE -ne 0) { throw 'Preflight diagnostics failed' }
+$env:LOCALAPPDATA = Join-Path $Bin $checks
+$checkRun = (Get-ChildItem "$env:LOCALAPPDATA\DockPilot\logs" -Directory | Select-Object -First 1).Name
+$all = & .\dockpilot-diag.exe export $checkRun | ConvertFrom-Json
+$requests = @($all | Where-Object event -eq 'attempt.requested')
+$expected = 'MOVING','TRAILER_DISCONNECTED','STALE_TELEMETRY','NO_JOB'
+if ($requests.Count -ne $expected.Count) { throw 'Missing rejected attempt' }
+foreach ($i in 0..($requests.Count - 1)) {
+    $refusal = & .\dockpilot-diag.exe export $checkRun $requests[$i].attempt_id | ConvertFrom-Json
+    if ($LASTEXITCODE -or $refusal[-1].result -ne 'rejected' -or $refusal[-1].gaps -or
+        $refusal[-1].final_reason -ne $expected[$i] -or $refusal[-1].first_anomaly -ne $expected[$i] -or
+        ($refusal | Where-Object { $_.data.authorization_id -or $_.event -eq 'input.applied' })) {
+        throw "Incorrect refusal evidence for $($expected[$i])"
+    }
+}
 $folder = & .\host.exe parking_catalog
 if ($LASTEXITCODE -ne 0) { throw 'Closed loop attempt failed' }
 $env:LOCALAPPDATA = Join-Path $Bin $folder
@@ -79,6 +95,57 @@ function Test-AttemptResult($change, $expected = 'unknown') {
     } catch { "report-$change threw $($_.Exception.Message)" }
 }
 $failures = @()
+# A single conflicting decision invalidates a completion, even among matching decisions.
+foreach ($change in 'target_id','world_version','authorization_id','zeroAuthorization','negativeBay',
+    'fractionalWorld','flagBay','legacy','planTarget','planMalformed') {
+    $event = if ($change -like 'plan*') { 'plan' } else { 'maneuver' }
+    $modified = $false
+    $lines | ForEach-Object {
+        $row = $_ | ConvertFrom-Json
+        if ($modified -or $row.attempt_id -ne $id -or $row.event -ne $event -or
+            !$row.data.target_id -or !$row.data.world_version -or !$row.data.authorization_id) { $_; return }
+        switch ($change) {
+            'legacy' {
+                $row.data.PSObject.Properties.Remove('target_id')
+                $row.data.world_version = $null
+                $row.data.authorization_id = $null
+            }
+            'zeroAuthorization' { $row.data.authorization_id = 0 }
+            'negativeBay' { $row.data.target_id = -1 }
+            'fractionalWorld' { $row.data.world_version += .5 }
+            'flagBay' { $row.data.target_id = $true }
+            'planTarget' { ++$row.data.target_id }
+            'planMalformed' { $row.data.world_version = -1 }
+            default { ++$row.data.$change }
+        }
+        $modified = $true
+        $row | ConvertTo-Json -Depth 4 -Compress
+    } | Set-Content -LiteralPath (Join-Path $copy.FullName $core.Name) -Encoding Ascii
+    if (!$modified) { throw "Missing authorized $event with a known target" }
+    $expected = if ($change -eq 'legacy') { 'completed' } else { 'unknown' }
+    $failures += @(Test-AttemptResult "$event-$change" $expected)
+}
+# On a view change, a pre-grant observation can have a known job and profile but no bay.
+foreach ($change in 'same','job_id','world_version','depot_id','rig_id') {
+    $inserted = $false
+    $lines | ForEach-Object {
+        $row = $_ | ConvertFrom-Json
+        if (!$inserted -and $row.attempt_id -eq $id -and $row.event -eq 'observation' -and
+            $row.data.target_id -and $row.mono_us -lt $grant.mono_us) {
+            $view = $_ | ConvertFrom-Json
+            $view.data.target_id = $null
+            $view.data.visual_reason = 'view_changed'
+            if ($change -ne 'same') { $view.data.$change = 999 }
+            $view | ConvertTo-Json -Depth 4 -Compress
+            $inserted = $true
+        }
+        if ($inserted) { ++$row.seq }
+        $row | ConvertTo-Json -Depth 4 -Compress
+    } | Set-Content -LiteralPath (Join-Path $copy.FullName $core.Name) -Encoding Ascii
+    if (!$inserted) { throw 'No pre-grant target observation' }
+    $expected = if ($change -eq 'same') { 'completed' } else { 'unknown' }
+    $failures += @(Test-AttemptResult "view-$change" $expected)
+}
 $motion = @($trace | Where-Object event -eq 'input.motion')
 foreach ($change in 'motionTime','shiftedTime','zeroTime','negativeTime','fractionTime','flagTime','sparseTime',
     'issuedBefore','issuedEqual') {

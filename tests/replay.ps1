@@ -10,9 +10,8 @@ $frames = foreach ($file in $recordings) {
     & "$site\dockpilot-replay.exe" replay $file.BaseName | ConvertFrom-Json
     if ($LASTEXITCODE) { throw 'catalog replay failed' }
 }
-if (!($frames | Where-Object { $_.world_version -eq 5 -and $_.world_reason -eq 'clear' })) {
-    throw 'replay did not load the recorded depot'
-}
+$clear = $frames | Where-Object { $_.world_version -eq 5 -and $_.world_reason -eq 'clear' } | Select-Object -First 1
+if (!$clear) { throw 'replay did not load the recorded depot' }
 $run = Get-ChildItem "$env:LOCALAPPDATA\DockPilot\logs" -Directory | Select-Object -First 1
 $trace = & .\dockpilot-diag.exe export $run.Name | ConvertFrom-Json
 $blocked = $trace | Where-Object { $_.event -eq 'observation' -and $_.attempt_id -and
@@ -24,6 +23,111 @@ if (!$replayed -or $replayed.world_reason -ne 'blocked' -or $replayed.available_
     $replayed.required_m -ne $blocked.data.required_m) {
     throw 'replay changed stopping clearance or failed to reproduce the intrusion'
 }
+$depot = "$site\calibration\5"
+$cache = "$depot\1.dps"
+$decisions = @(& "$site\dockpilot-replay.exe" decisions $replayed.recording_id | ConvertFrom-Json)
+$plan = $trace | Where-Object { $_.event -eq 'maneuver' -and $_.data.path_m -gt 0 } | Select-Object -First 1
+$planned = $decisions | Where-Object observation_id -eq $plan.data.observation_id
+if ($LASTEXITCODE -or !$plan -or !$planned -or $planned.run_id -ne $run.Name -or
+    $planned.attempt_id -ne $plan.attempt_id -or $planned.recording_id -ne $replayed.recording_id -or
+    $planned.decision -ne 'planning' -or $planned.plan_id -ne $plan.data.plan_id -or
+    $planned.path_m -ne $plan.data.path_m -or $planned.original_command_id -ne $plan.data.command_id -or
+    (Test-Path $cache)) {
+    throw 'decision replay did not reproduce the first route at its original observation'
+}
+# The intrusion can arrive on a repeated telemetry sample. Its first
+# observation and the worker's first decision need not share an ID.
+$held = $trace | Where-Object { $_.event -eq 'maneuver' -and $_.reason_code -eq 'BLOCKED' } | Select-Object -First 1
+$wait = $decisions | Where-Object observation_id -eq $held.data.observation_id
+if (!$wait -or $wait.decision -ne 'waiting' -or $wait.reason_code -ne 'BLOCKED' -or
+    $wait.original_command_id -ne $held.data.command_id -or $wait.world_reason -ne 'blocked' -or
+    $wait.original_reason_code -ne 'BLOCKED' -or $wait.countdown -ne 'unknown') {
+    throw 'replay missed the wait for an intrusion or assumed a visible countdown'
+}
+$plugin = Get-ChildItem -LiteralPath $run.FullName -Filter 'plugin-*.jsonl' | Select-Object -First 1
+$log = Get-Content -LiteralPath $plugin.FullName
+function Assert-UnknownDecisions([string]$reason) {
+    $unknown = @(& "$site\dockpilot-replay.exe" decisions $replayed.recording_id | ConvertFrom-Json)
+    if ($LASTEXITCODE -or $unknown.Count -ne $decisions.Count -or
+        ($unknown | Where-Object { $_.decision -ne 'unknown' -or $_.authorization -ne 'unknown' -or $_.plan_id })) {
+        throw "decision replay trusted $reason"
+    }
+}
+foreach ($event in 'authorization.granted','authorization.revoked') {
+    $log -notmatch $event | Set-Content -LiteralPath $plugin.FullName -Encoding Ascii
+    Assert-UnknownDecisions "missing $event"
+    $log + ($log -match $event) | Set-Content -LiteralPath $plugin.FullName -Encoding Ascii
+    Assert-UnknownDecisions "duplicate $event"
+}
+$log | Set-Content -LiteralPath $plugin.FullName -Encoding Ascii
+$core = Get-ChildItem -LiteralPath $run.FullName -Filter 'core-*.jsonl' | Select-Object -First 1
+$events = Get-Content -LiteralPath $core.FullName
+function Assert-UnknownPlan([string]$field, [string]$value) {
+    $events | ForEach-Object {
+        if ($_ -match '"event":"maneuver"' -and $_ -match ('"command_id":' + $plan.data.command_id + ',')) {
+            $_ -replace ('"' + $field + '":[^,]+'), ('"' + $field + '":' + $value)
+        } else { $_ }
+    } | Set-Content -LiteralPath $core.FullName -Encoding Ascii
+    $rows = @(& "$site\dockpilot-replay.exe" decisions $replayed.recording_id | ConvertFrom-Json)
+    $changed = $rows | Where-Object observation_id -eq $plan.data.observation_id
+    $other = $rows | Where-Object observation_id -eq $held.data.observation_id
+    if ($LASTEXITCODE -or !$changed -or $changed.decision -ne 'unknown' -or $changed.authorization -ne 'unknown' -or
+        $changed.plan_id -or $other.decision -ne 'waiting' -or $other.authorization -ne 'recorded') {
+        throw "decision replay did not isolate maneuver $field=$value"
+    }
+}
+foreach ($field in 'target_id','world_version','authorization_id') {
+    Assert-UnknownPlan $field '999'
+    Assert-UnknownPlan $field 'null'
+}
+# A hold at a direction change can retain plan 1, zero direction and an empty reason.
+Assert-UnknownPlan 'segment' '1'
+Assert-UnknownPlan 'segment' 'null'
+Assert-UnknownPlan 'progress_m' '0'
+Assert-UnknownPlan 'reference_mps' '0'
+$events -replace '"path_m":[0-9.]+', '"path_m":123' | Set-Content -LiteralPath $core.FullName -Encoding Ascii
+$changed = & "$site\dockpilot-replay.exe" decisions $replayed.recording_id | ConvertFrom-Json |
+    Where-Object observation_id -eq $plan.data.observation_id
+if ($LASTEXITCODE -or !$changed -or $changed.original_path_m -ne 123 -or $changed.path_m -ne $plan.data.path_m) {
+    throw 'replay should recompute the route independently from the logged path length'
+}
+$events + ($events -match '"event":"maneuver"') | Set-Content -LiteralPath $core.FullName -Encoding Ascii
+Assert-UnknownDecisions 'duplicate maneuvers'
+foreach ($fault in 'job','time','stop','missing age') {
+    $events | ForEach-Object {
+        if ($fault -eq 'job') { $_ -replace '"job_id":\d+', '"job_id":0' }
+        elseif ($fault -eq 'time' -and $_ -match '"event":"maneuver"') { $_ -replace '"mono_us":\d+', '"mono_us":1' }
+        elseif ($fault -eq 'stop') { $_ -replace '"stop":false', '"stop":true' }
+        elseif ($fault -eq 'missing age') { $_ -replace '"age_us":[0-9.]+', '"age_us":null' }
+        else { $_ }
+    } | Set-Content -LiteralPath $core.FullName -Encoding Ascii
+    Assert-UnknownDecisions "conflicting $fault evidence"
+}
+$events | Set-Content -LiteralPath $core.FullName -Encoding Ascii
+& "$site\dockpilot-replay.exe" precompute $replayed.recording_id $replayed.observation_id
+if (!$LASTEXITCODE -or (Get-ChildItem $depot -Include *.dps,*.tmp -Recurse)) {
+    throw 'precomputed a blocked observation or left partial files'
+}
+$profile = "$depot\profile.txt"
+$settings = Get-Content -LiteralPath $profile -Raw
+Set-Content -LiteralPath $profile -Encoding Ascii -Value ($settings -replace '^0 ', '12 ')
+& "$site\dockpilot-replay.exe" precompute $clear.recording_id $clear.observation_id
+if (!$LASTEXITCODE -or (Test-Path $cache)) { throw 'accepted a different calibration origin' }
+Set-Content -LiteralPath $profile -Encoding Ascii -Value $settings
+& "$site\dockpilot-replay.exe" precompute $clear.recording_id 999999
+if (!$LASTEXITCODE -or (Test-Path $cache)) { throw 'used another observation when evidence was missing' }
+& "$site\dockpilot-replay.exe" precompute $clear.recording_id $clear.observation_id
+if ($LASTEXITCODE -or !(Test-Path -LiteralPath $cache) -or !(Get-Item -LiteralPath $cache).Length) {
+    throw 'cannot precompute the recorded target in the matching depot'
+}
+Set-Content -LiteralPath $cache -Encoding Ascii -Value 'keep'
+$ErrorActionPreference = 'Continue'
+$refusal = & "$site\dockpilot-replay.exe" precompute $clear.recording_id $clear.observation_id 2>&1
+$ErrorActionPreference = 'Stop'
+if (!$LASTEXITCODE -or (Get-Content -LiteralPath $cache) -ne 'keep' -or (Get-ChildItem $depot -Filter '*.tmp')) {
+    throw 'overwrote an existing cache or left partial files'
+}
+if ("$refusal" -notmatch 'cache') { throw 'reported a recording error for an existing cache' }
 $next = $trace | Where-Object { $_.event -eq 'observation' -and $_.data.world_version -eq 1 -and
     $_.data.frame_us } | Select-Object -First 1
 if (!$next -or $next.data.observation_id -le 1 -or $recordings.Count -lt 2) {
@@ -52,6 +156,89 @@ foreach ($scenario in 'parking_slow_frame','parking_slow_start') {
         throw "a telemetry gap in $scenario did not suspend recording before exit"
     }
 }
+$again = & .\host.exe parking_attempts
+if ($LASTEXITCODE) { throw 'failed to restart parking after takeover' }
+$env:LOCALAPPDATA = Join-Path $Bin $again
+$run = Get-ChildItem "$env:LOCALAPPDATA\DockPilot\logs" -Directory | Select-Object -First 1
+$trace = & .\dockpilot-diag.exe export $run.Name | ConvertFrom-Json
+$starts = @($trace | Where-Object event -eq 'attempt.requested')
+$observed = @($trace | Where-Object event -eq 'observation')
+$first = $observed | Where-Object attempt_id -eq $starts[0].attempt_id | Select-Object -First 1
+$second = $observed | Where-Object attempt_id -eq $starts[1].attempt_id | Select-Object -First 1
+$manual = $observed | Where-Object { !$_.attempt_id -and $_.mono_us -gt $first.mono_us -and
+    $_.mono_us -lt $second.mono_us } | Select-Object -First 1
+if ($LASTEXITCODE -or $starts.Count -ne 2 -or !$first.recording_id -or !$second.recording_id -or
+    !$manual.recording_id -or $first.recording_id -eq $second.recording_id -or
+    $manual.recording_id -in $first.recording_id,$second.recording_id) {
+    throw 'recordings mixed two attempts or the manual adjustment between them'
+}
+$firstFrames = @(& .\dockpilot-replay.exe replay-attempt $run.Name $first.attempt_id | ConvertFrom-Json)
+if ($LASTEXITCODE -or !$firstFrames.Count -or
+    !($firstFrames | Where-Object world_reason -eq 'blocked') -or
+    ($firstFrames | Where-Object { $_.run_id -ne $run.Name -or $_.attempt_id -ne $first.attempt_id -or
+        $_.recording_id -ne $first.recording_id -or $_.observation_id -ge $manual.data.observation_id })) {
+    throw 'expected only the first interrupted parking attempt'
+}
+$folder = Join-Path $env:LOCALAPPDATA 'DockPilot\recordings'
+$firstPath = Join-Path $folder "$($first.recording_id).dpr"
+# A partial ownership header cannot identify an attempt. A different game run
+# may reuse its monotonic attempt number.
+$bytes = [IO.File]::ReadAllBytes($firstPath)
+[IO.File]::WriteAllBytes("$folder\900.dpr", $bytes[0..38])
+[BitConverter]::GetBytes([uint64]123).CopyTo($bytes, 24)
+[IO.File]::WriteAllBytes("$folder\901.dpr", $bytes)
+& .\dockpilot-replay.exe clear-attempt $run.Name $first.attempt_id
+if ($LASTEXITCODE -or (Test-Path -LiteralPath $firstPath) -or !(Test-Path "$folder\900.dpr") -or
+    !(Test-Path "$folder\901.dpr") -or !(Test-Path "$folder\$($manual.recording_id).dpr")) {
+    throw 'attempt clearing must preserve partial headers, manual samples and other runs'
+}
+$secondFrames = @(& .\dockpilot-replay.exe replay-attempt $run.Name $second.attempt_id | ConvertFrom-Json)
+if ($LASTEXITCODE -or !($secondFrames | Where-Object frame_us) -or
+    ($secondFrames | Where-Object { $_.recording_id -ne $second.recording_id -or
+        ($_.frame_us -and $_.frame_us -lt $second.attempt_id) -or
+        ($_.captured_us -and $_.captured_us -lt $second.attempt_id) -or
+        $_.observation_id -le $manual.data.observation_id })) {
+    throw 'second attempt was not independently replayable'
+}
+$slow = & .\host.exe parking_slow_disk
+if ($LASTEXITCODE) { throw 'slow recording disk interrupted driving or takeover' }
+$env:LOCALAPPDATA = Join-Path $Bin $slow
+$run = Get-ChildItem "$env:LOCALAPPDATA\DockPilot\logs" -Directory | Select-Object -First 1
+$trace = & .\dockpilot-diag.exe export $run.Name | ConvertFrom-Json
+$backlog = @($trace | Where-Object reason_code -eq 'RECORDING_BACKLOG')
+$exit = $trace | Where-Object event -eq 'takeover.player'
+if ($LASTEXITCODE -or $backlog.Count -ne 1 -or !$backlog[0].recording_id -or !$exit.attempt_id -or
+    $backlog[0].attempt_id -ne $exit.attempt_id -or $backlog[0].mono_us -ge $exit.mono_us) {
+    throw 'missing recording backlog evidence before player takeover'
+}
+$prefix = @(& .\dockpilot-replay.exe replay $backlog[0].recording_id | ConvertFrom-Json)
+if ($LASTEXITCODE -or !$prefix.Count -or $prefix[-1].frame_us -ge $backlog[0].mono_us -or
+    $prefix[-1].observation_id + 1 -ne $backlog[0].data.observation_id) {
+    throw 'expected a replayable recording ending before the backlog'
+}
+$failed = & .\host.exe parking_record_failure
+if ($LASTEXITCODE) { throw 'recording failure interrupted driving or takeover' }
+$env:LOCALAPPDATA = Join-Path $Bin $failed
+$run = Get-ChildItem "$env:LOCALAPPDATA\DockPilot\logs" -Directory | Select-Object -First 1
+$trace = & .\dockpilot-diag.exe export $run.Name | ConvertFrom-Json
+$failure = @($trace | Where-Object event -eq 'recording.failed')
+if ($LASTEXITCODE -or $failure.Count -ne 1 -or !$failure[0].recording_id -or
+    $failure[0].reason_code -ne 'WRITE_FAILED' -or $failure[0].data.observation_id -ne 1 -or
+    $trace[-1].unknown_attempts -ne 0 -or !($trace | Where-Object event -eq 'takeover.player') -or
+    ($trace | Where-Object { $_.data.world_reason -eq 'blocked' -and $_.recording_id })) {
+    throw 'failed recording must identify the first missing observation without creating an attempt'
+}
+# Only the recording failure survived, outside any driving attempt.
+$only = $failure[0]
+$only.attempt_id = $null
+$only.run_id = '123'
+$only.seq = 1
+$folder = New-Item -ItemType Directory -Path "$env:LOCALAPPDATA\DockPilot\logs\123"
+$only | ConvertTo-Json -Depth 4 -Compress | Set-Content -Encoding Ascii "$folder\core-$($only.instance_id)-0.jsonl"
+$trace = & .\dockpilot-diag.exe export 123 | ConvertFrom-Json
+if ($LASTEXITCODE -or $trace[0].recording_id -ne $only.recording_id -or $trace[-1].unknown_attempts -ne 0) {
+    throw 'standalone recording failure was counted as a driving attempt'
+}
 $root = & .\host.exe record
 if ($LASTEXITCODE) { throw 'record host failed' }
 $env:LOCALAPPDATA = Join-Path $Bin $root
@@ -63,6 +250,10 @@ if ($LASTEXITCODE -or $data[0].speed_mps -ne -2.5 -or $data[0].truck_y_m -ne -21
     $data[0].sim_time -ne 42000 -or $data[0].visual_reason -ne 'no_frame' -or
     $data[0].destination_city -ne 'city' -or $data[0].destination_company -ne 'company') {
     throw 'did not reproduce the SDK sample'
+}
+& .\dockpilot-replay.exe precompute $attempt.BaseName $data[0].observation_id
+if (!$LASTEXITCODE -or (Get-ChildItem $env:LOCALAPPDATA -Filter '*.dps' -Recurse)) {
+    throw 'precomputed without a recorded image or verified target'
 }
 $run = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'DockPilot\logs') -Directory | Select-Object -First 1
 $timeline = & .\dockpilot-diag.exe export $run.Name $attempt.BaseName

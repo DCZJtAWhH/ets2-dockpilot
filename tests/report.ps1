@@ -17,7 +17,8 @@ $report = & $tool -Exports $exports | ConvertFrom-Json
 $group = $report.groups[0]
 if ($report.groups.Count -ne 1 -or $group.attempts -ne 1 -or $group.rejected -ne 1 -or
     $group.failures.M1_DISABLED -ne 1 -or $group.game_build -ne '1.62.0.65535' -or
-    $group.gaps -ne 0 -or $group.duration_ms.count -ne 1 -or $null -ne $group.rig_id -or $null -ne $group.replans) {
+    $group.gaps -ne 0 -or $group.duration_ms.count -ne 1 -or $null -ne $group.rig_id -or $null -ne $group.replans -or
+    $null -ne $group.max_overshoot_m) {
     throw 'real rejected attempt was lost, duplicated or misclassified'
 }
 
@@ -37,11 +38,17 @@ function Write-Attempt([int]$Id, $Result, $Reason, $Depot, $Debug = $false, $Gap
         New-Event attempt.requested 1000 @{debug_recording=$Debug}
         New-Event observation 1100 @{job_id=$Job;target_id=1;depot_id=$Depot;rig_id=77;world_version=5;vision_us=2500} core
         if ($Result -ne 'rejected') {
-            New-Event authorization.granted 1200
-            New-Event control.request 1300 @{command_id=6;authorization_id=$Id} core
+            New-Event authorization.granted 1200 @{authorization_id=$Id}
+            New-Event observation 1240 @{observation_id=7;captured_us=1220;frame_us=1230;job_id=$Job
+                target_id=1;world_version=5;depot_id=$Depot;rig_id=77} core
+            New-Event maneuver 1270 @{command_id=6;authorization_id=$Id;observation_id=7;captured_us=1220
+                issued_us=1260;plan_id=4;planning_us=320;retries=2;overshoot_m=0} core
+            New-Event control.request 1300 @{command_id=6;authorization_id=$Id;captured_us=1250} core
+            if ($Reason -eq 'CORE_LOST') { New-Event authorization.revoked 2100 @{authorization_id=$Id} }
             New-Event input.applied 2600 @{command_id=6;peer_instance_id='1';authorization_id=$Id}
-            New-Event maneuver 2800 @{plan_id=4;planning_us=320;retries=2} core
-            New-Event maneuver 2900 @{plan_id=4;planning_us=320;retries=2} core
+            New-Event input.applied 2700 @{command_id=6;peer_instance_id='1';authorization_id=$Id}
+            New-Event maneuver 2900 @{plan_id=4;planning_us=320;retries=2
+                overshoot_m=if ($Reason -eq 'EXPIRED') { .12 }} core
         }
         if ($Result -eq 'completed') {
             New-Event input.motion 2950 @{command_id=6;captured_us=2920;connected=$true;parking_brake=$false
@@ -76,6 +83,71 @@ if ($report.groups.Count -ne 4 -or $group.rig_id -ne 77 -or $group.world_version
     ($report.groups | Where-Object depot_id -eq 20).unknown -ne 1 -or
     ($report.groups | Where-Object debug_recording -eq $true).success_rate -ne 1) {
     throw 'diagnostic dimensions, missing evidence, or timing distribution lost'
+}
+if ($group.observation_to_apply_us.count -ne 2 -or $group.observation_to_apply_us.p95 -ne 1380 -or
+    $group.observation_to_apply_us.max -ne 1380) {
+    throw 'Expected latency from the observation used by the maneuver to the first input submission'
+}
+if ($group.max_overshoot_m.count -ne 2 -or $group.max_overshoot_m.p50 -ne 0 -or $group.max_overshoot_m.max -ne .12) {
+    throw 'Expected the largest measured segment overshoot per attempt, including zero'
+}
+$path = "$exports/3.jsonl"
+$original = Get-Content $path
+foreach ($change in 'depot_id','rig_id','legacy','viewChange') {
+    $expected = if ($change -in 'legacy','viewChange') { 'completed' } else { 'unknown' }
+    $original | ConvertFrom-Json | ForEach-Object {
+        if ($_.event -eq 'observation') {
+            if ($change -eq 'legacy') {
+                $_.data.PSObject.Properties.Remove('depot_id')
+                $_.data.PSObject.Properties.Remove('rig_id')
+            } elseif ($change -eq 'viewChange' -and $_.mono_us -eq 1100) {
+                $_ | ConvertTo-Json -Compress
+                $_.mono_us = $_.seq = 1150
+                $_.data = @{visual_reason='view_changed'}
+            } elseif ($change -in 'depot_id','rig_id' -and $_.data.observation_id -eq 7) {
+                $_.data.PSObject.Properties.Remove($change)
+            }
+        }
+        $_ | ConvertTo-Json -Compress
+    } | Set-Content $path -Encoding Ascii
+    $group = (& $tool -Exports $exports | ConvertFrom-Json).groups | Where-Object debug_recording -eq $true
+    if ($group.$expected -ne 1) { throw "Expected $expected for target profile change ($change)" }
+}
+$original | Set-Content $path -Encoding Ascii
+Write-Attempt 5 incomplete CORE_LOST 30
+$protection = (& $tool -Exports $exports | ConvertFrom-Json).groups | Where-Object depot_id -eq 30
+if ($null -ne $protection.request_to_apply_us -or $null -ne $protection.observation_to_apply_us) {
+    throw 'Protective braking after revocation counted as command submission'
+}
+Write-Attempt 6 incomplete BLOCKED 40
+$original = Get-Content "$exports/6.jsonl"
+foreach ($change in 'wrongPeer','missingObservation','ambiguousObservation','wrongCapture','lateFrame',
+    'duplicateDecision','differentIssueTime','rejected','duplicateRequest','priorAttempt') {
+    $original | ConvertFrom-Json | ForEach-Object {
+        if (($change -eq 'duplicateDecision' -and $_.event -eq 'maneuver' -and $_.data.command_id) -or
+            ($change -eq 'duplicateRequest' -and $_.event -eq 'control.request') -or
+            ($change -eq 'ambiguousObservation' -and $_.event -eq 'observation' -and $_.data.observation_id -eq 7)) {
+            $_ | ConvertTo-Json -Compress
+            ++$_.seq
+        }
+        if ($change -eq 'priorAttempt' -and $_.data.observation_id -eq 7) { $_.data.captured_us = 1 }
+        if ($change -eq 'differentIssueTime' -and $_.event -eq 'control.request') { $_.data | Add-Member issued_us 1299 }
+        if ($change -eq 'rejected' -and $_.event -eq 'input.applied' -and $_.mono_us -eq 2600) {
+            $_.event = 'input.rejected'
+        }
+        if ($_.event -eq 'observation' -and $_.data.observation_id -eq 7) {
+            if ($change -eq 'missingObservation') { return }
+            if ($change -eq 'wrongCapture') { ++$_.data.captured_us }
+            if ($change -eq 'lateFrame') { $_.data.frame_us = 1261 }
+        }
+        if ($change -eq 'wrongPeer' -and $_.event -eq 'authorization.granted') { $_.data.peer_instance_id = '2' }
+        $_ | ConvertTo-Json -Compress
+    } | Set-Content "$exports/6.jsonl" -Encoding Ascii
+    $timing = (& $tool -Exports $exports | ConvertFrom-Json).groups | Where-Object depot_id -eq 40
+    $expectRequest = $change -notin 'wrongPeer','rejected','duplicateRequest'
+    if ($null -ne $timing.observation_to_apply_us -or ($timing.request_to_apply_us.count -eq 1) -ne $expectRequest) {
+        throw "Misattributed latency with incomplete evidence ($change)"
+    }
 }
 
 $csv = "$exports/frames.csv"

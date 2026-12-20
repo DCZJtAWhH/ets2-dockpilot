@@ -41,15 +41,19 @@ class ParkingSession {
     struct Attempt {
         Id id{}, instance{}, grant{}, target{}, world{}, observation{}, captured{}, controlled{};
         Id logged{}, plan{}, segment{};
-        Id obstruction{};
+        Id obstruction{}, waitUntil{};
         Countdown countdown{};
         Phase phase{};
         std::string_view lastReason{};
-        bool released{};
+        bool offered{}, released{};
         Status status{};
         std::optional<Work> pending;
         struct Result { Decision decision; Work work; };
         std::optional<Result> result;
+        void blocked(Id capturedAt) {
+            const auto deadline = capturedAt + Countdown::waitLimitUs;
+            if (!waitUntil || deadline < waitUntil) waitUntil = deadline;
+        }
     } active;
     Log& log;
     std::mutex mutex;
@@ -102,12 +106,12 @@ class ParkingSession {
                 drive.emplace(work.response, std::move(search));
             }
             auto decision = drive->next(work.instance, attempt, 0, work.sample, work.scene,
-                                        double(monoUs() - work.captured) / 1e6, countdown, obstruction);
+                                        double(monoUs() - work.captured) / 1e6, countdown, obstruction, work.observation);
             if (std::string_view(decision.reason) == "ALIGNED") {
                 if (!aligned) aligned = work.captured;
                 decision.command.stop = false;
                 if (work.captured - aligned >= 750000) {
-                    if (!adjusted && drive->refine(work.scene, work.sample)) {
+                    if (!adjusted && drive->refine(work.scene, work.sample, work.observation, decision)) {
                         decision.reason = "REFINING";
                         adjusted = true;
                     } else {
@@ -116,8 +120,22 @@ class ParkingSession {
                     }
                 }
             } else aligned = 0;
+            // Prepare evidence before taking the pipe lock. No command has been issued.
+            ObservationData evidence;
+            if (decision.recoveryReason || (decision.plan && decision.planStart.observation == work.observation))
+                evidence = maneuverData(work.observation, decision, work.sample, work.scene);
             lock.lock();
             if (active.grant != attempt || active.instance != work.instance || stopping()) continue;
+            // A newer frame can supersede this hold before the pipe polls the result.
+            if (!evidence.fields.empty()) {
+                if (!work.evidence.fields.empty())
+                    log.record("observation", "", attempt, {}, std::exchange(work.evidence, {}));
+                if (decision.recoveryReason)
+                    log.record("recovery", decision.recoveryReason, attempt, {}, std::move(evidence));
+                else
+                    log.record("plan", decision.reason, attempt, {}, std::move(evidence));
+            }
+            if (decision.blockedSince) active.blocked(decision.blockedSince);
             if (decision.command.stop) {
                 stop(decision.reason);
             } else if (active.observation != work.observation) {
@@ -164,24 +182,30 @@ public:
             active.status.phase = Phase::checking;
             changed.notify_one();
         }
-        if (!id) return {};
+        if (!id || request.instance != active.instance) return {};
         auto now = monoUs();
         auto& status = active.status;
         if (offline) stop("OBSERVER_ERROR");
         if (now - id >= 4000000 && !active.target) stop("VIEW_LOST");
         if (request.authorization && !active.grant) {
-            if (request.authorization != id || status.phase != Phase::ready) return {};
+            if (request.authorization != id || !active.offered) return {};
+            // A rejection may cross a grant in flight. Return only a stop
+            // with the original cause, so Guard can revoke immediately.
             active.grant = id;
-            status.phase = Phase::planning;
+            status.phase = failed() ? Phase::incomplete : Phase::planning;
         }
         if (request.authorization != active.grant) return {};
         active.released = request.released;
         active.countdown = request.countdown;
         if (now - id >= Command::parkingLimitUs) stop("EXPIRED");
+        // The driver may still be holding the brake, or a search may be running.
+        if (active.waitUntil && now >= active.waitUntil) stop("BLOCKED_TIMEOUT");
+        if (status.phase == Phase::accepted) active.waitUntil = 0;
         if (active.captured && now - active.captured >= Command::lifetimeUs) stop("VIEW_LOST");
         Command command{request.instance, active.grant, request.seq, now, now + Command::lifetimeUs, 0, 0, 0, 1};
         command.stop = active.grant && stopping();
         command.status = status;
+        if (status.phase == Phase::ready) active.offered = true;
         if (active.result) {
             auto [d, work] = std::move(*active.result);
             active.result.reset();
@@ -189,7 +213,7 @@ public:
             command.steer = d.command.steer;
             command.throttle = d.command.throttle;
             command.brake = d.command.brake;
-            if (command.direction) command.expires = Command::motionExpiry(id, active.captured);
+            if (command.direction) command.expires = Command::motionExpiry(id, active.captured, active.waitUntil);
             if (active.phase != status.phase || d.plan != active.plan || active.lastReason != d.reason ||
                 d.segment != active.segment || now - active.logged >= 500000) {
                 active.logged = now;
@@ -206,6 +230,7 @@ public:
                 if (command.direction && (active.observation != work.observation || stopping() ||
                                           command.expires <= monoUs())) return {};
             }
+            if (command.direction && !d.blockedSince) active.waitUntil = 0;
         } else if (status.phase == Phase::adjusting || status.phase == Phase::reversing) {
             return {}; // No new observation. Guard still enforces the original expiry.
         }
@@ -214,8 +239,8 @@ public:
 
     // Vision owner. Only a new image and its aligned telemetry may release a hold.
     void observe(Id id, Id seq, const Observation& obs, Id frame, Scene scene,
-                 const std::optional<Response>& response, unsigned view, ObservationData evidence,
-                 const fs::path& folder, const char* failure) {
+                 const std::optional<Response>& response, unsigned view, ObservationData& evidence,
+                 const fs::path& folder, const char* failure, bool logNow = false) {
         std::lock_guard lock(mutex);
         if (!id || id != active.id || failed()) return;
         if (active.target && active.world != scene.version) return stop("TARGET_CHANGED");
@@ -247,6 +272,7 @@ public:
         if (!active.grant) {
             if (obs.accepted) return stop("ALREADY_ACCEPTED");
             if (obs.prompt == "acceptance") return stop("OLD_PROMPT");
+            if (scene.reason == "blocked") return stop("BLOCKED");
             if (scene.reason != "clear" || obs.prompt != "none" || std::abs(t.speedMps) > .02)
                 return stop("NOT_READY");
             const auto& v = scene.vehicle;
@@ -272,6 +298,12 @@ public:
         }
         if (status.phase == Phase::accepted || obs.prompt != "none") return stop("UNCONFIRMED");
         if (scene.reason == "blocked") {
+            // A clear frame can replace this wait before either the worker or the pipe sees it.
+            if (!active.waitUntil && !evidence.fields.empty()) {
+                evidence.change = ObservationData::Change::blocked;
+                log.record("observation", "BLOCKED", id, {}, std::exchange(evidence, {}));
+            }
+            active.blocked(t.captured);
             if (!active.obstruction) active.obstruction = t.captured;
             active.pending.reset();
             status.phase = Phase::waiting;
@@ -281,7 +313,7 @@ public:
         if (!active.released || active.controlled >= t.captured) return;
         active.controlled = t.captured;
         active.pending.emplace(Work{active.instance, id, seq, captured, t, std::move(scene),
-                                    *response, std::move(evidence), folder});
+                                    *response, logNow ? ObservationData{} : std::move(evidence), folder});
         changed.notify_one();
     }
 };

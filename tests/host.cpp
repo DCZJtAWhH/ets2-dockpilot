@@ -1,4 +1,5 @@
 #include "check.hpp"
+#include "hint.hpp"
 #include "parking_signals.hpp"
 #include "control.hpp"
 #include <scssdk_telemetry.h>
@@ -9,6 +10,7 @@
 #include <bit>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <vector>
 #include <opencv2/imgcodecs.hpp>
 namespace fs = std::filesystem;
@@ -166,13 +168,15 @@ SCSAPI_RESULT registerDevice(const scs_input_device_t* info) {
     return SCS_RESULT_ok;
 }
 
-dp::Output poll() {
+dp::Output poll(std::initializer_list<const char*> keySamples = {}) {
     viewPulse = 0;
     dp::Output out;
     scs_input_event_t event{};
     auto flags = SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame;
     unsigned corrections = 0;
+    auto keys = keySamples.begin();
     for (unsigned i = 0; ; ++i) {
+        if (keys != keySamples.end()) CHECK(SetEnvironmentVariableA("SIM_KEYS", *keys++));
         auto result = device.input_event_callback(&event, flags, device.callback_context);
         flags = 0;
         if (result == SCS_RESULT_not_found) {
@@ -207,7 +211,7 @@ dp::Output poll() {
     }
 }
 
-void telemetry(dp::Output feedback, int gear, float speed, bool parked) {
+void telemetry(dp::Output feedback, int gear, float speed, bool parked, bool coupled = true) {
     scs_telemetry_frame_start_t info{};
     info.simulation_time = GetTickCount64() * 1000;
     emit(SCS_TELEMETRY_EVENT_frame_start, &info);
@@ -215,6 +219,7 @@ void telemetry(dp::Output feedback, int gear, float speed, bool parked) {
         scs_value_t value{};
         value.type = input.type;
         if (parking && input.type == SCS_VALUE_TYPE_bool) value.value_bool.value = true;
+        if (parking && name == SCS_TELEMETRY_TRAILER_CHANNEL_connected) value.value_bool.value = coupled;
         if (parking && input.type == SCS_VALUE_TYPE_dplacement) {
             value.value_dplacement.position = {trailerX + (name.starts_with("truck") ? 9. : 5.), 0, 0};
             value.value_dplacement.orientation.heading = -.25f;
@@ -253,6 +258,12 @@ void interruption(const fs::path& root, bool duplicate) {
     auto out = pullAway();
     auto pid = children().at(0);
     if (!duplicate) {
+        // Build up feedback between normal diagnostic samples before the fault.
+        for (int n = 0; n < 12; ++n) {
+            Sleep(20);
+            out = sample("Z", out, 1, .5f);
+            CHECK(out.throttle > 0);
+        }
         HANDLE process = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
         CHECK(process && TerminateProcess(process, 42));
         CloseHandle(process);
@@ -309,13 +320,81 @@ void exercise() {
     CHECK(messages.find("safety.parked") != std::string::npos);
 }
 
-void midFrameInterruption(bool delay) {
+void partialInput(bool restart) {
+    CHECK(sample("") == dp::Output{});
+    auto hold = sample("Z");
+    CHECK(hold.brake == 1);
+    scs_input_event_t event{};
+    eventually([&] {
+        telemetry(hold, 1, 0, false);
+        CHECK(device.input_event_callback(&event, SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame,
+                                          device.callback_context) == SCS_RESULT_ok);
+        CHECK(event.input_index == 0);
+        if (event.value_float.value > 0) return true;
+        for (unsigned i = 1; i < device.input_count; ++i) {
+            CHECK(device.input_event_callback(&event, 0, device.callback_context) == SCS_RESULT_ok);
+            CHECK(event.input_index == i);
+        }
+        return false;
+    });
+    if (restart) {
+        // Start the next frame before the SDK has polled throttle.
+        CHECK(poll() == hold);
+        CHECK(sample("X") == dp::Output{});
+        return;
+    }
+    // Take over before the SDK can poll throttle, with fresh brake feedback.
+    CHECK(SetEnvironmentVariableA("SIM_KEYS", "X"));
+    telemetry(hold, 1, 0, false);
+    CHECK(device.input_event_callback(&event, 0, device.callback_context) == SCS_RESULT_ok);
+    CHECK(event.input_index == 0 && !event.value_float.value);
+    CHECK(sample("X") == dp::Output{});
+}
+
+void midFrameHandover() {
+    const dp::Output hold{.brake = 1};
+    auto start = [&](const char* brakes) {
+        CHECK(sample(brakes) == dp::Output{});
+        CHECK(sample((std::string("Z") + brakes).c_str(), hold) == hold);
+        messages.clear();
+    };
+    auto takeover = [](dp::Output out) {
+        CHECK(out == dp::Output{});
+        CHECK(messages.find("authorization.revoked BRAKE") != std::string::npos);
+        CHECK(messages.find("takeover.player BRAKE") != std::string::npos);
+    };
+    start("S");
+    takeover(poll({"ZS", "Z", "ZS"}));
+
+    start("S\x28"); // S and the down arrow.
+    takeover(poll({"ZS\x28", "ZS", "ZS\x28"}));
+
+    start("S");
+    CHECK(poll({"ZS", "Z"}) == hold);
+    takeover(sample("ZS", hold));
+
+    start("S");
+    CHECK(poll({"ZS", "Z"}) == hold);
+    CHECK(messages.find("brake.released") == std::string::npos);
+    CHECK(poll() == hold); // No telemetry from after release yet.
+    eventually([&] { return sample("Z", hold).throttle > 0; });
+    auto release = messages.find("brake.released");
+    CHECK(release != std::string::npos && release == messages.rfind("brake.released"));
+    CHECK(sample("X") == dp::Output{});
+}
+
+void midFrameInterruption(bool delay, bool restart = false) {
     auto moving = pullAway();
     telemetry(moving, 1, .5f, false);
     scs_input_event_t event{};
     CHECK(device.input_event_callback(&event, SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame,
                                       device.callback_context) == SCS_RESULT_ok);
     CHECK(event.input_index == 0 && event.value_float.value > 0);
+    if (restart) {
+        CHECK(poll() == dp::Output{.brake = 1});
+        CHECK(sample("X") == dp::Output{});
+        return;
+    }
     if (delay) Sleep(170);
     else CHECK(SetEnvironmentVariableA("SIM_KEYS", "X"));
     for (unsigned i = 0; i < 6; ++i) {
@@ -366,6 +445,88 @@ void catalog(const fs::path& root, std::string_view scenario) {
         list << i << " 7 " << i + 100 << " 21 " << build << " city company truck trailer keyboard 400 300 1 "
              << x << " 0 20\n";
     }
+}
+
+void rejectedStarts() {
+    auto reject = [](std::wstring_view detail, float speed, bool coupled, bool stale) {
+        CHECK(sample("") == dp::Output{});
+        telemetry({}, 1, speed, false, coupled);
+        if (stale) Sleep(170);
+        CHECK(SetEnvironmentVariableA("SIM_KEYS", "Z"));
+        CHECK(poll() == dp::Output{});
+        eventually([&] { return hint().find(detail) != std::wstring::npos; });
+        CHECK(hint().find(L"未启动") != std::wstring::npos);
+        CHECK(hint().find(L"玩家驾驶") != std::wstring::npos);
+    };
+    reject(L"请先停稳", .5f, true, false);
+    reject(L"挂车未连接", 0, false, false);
+    reject(L"遥测中断", 0, true, true);
+    scs_named_value_t empty{};
+    scs_telemetry_configuration_t config{SCS_TELEMETRY_CONFIG_job, &empty};
+    emit(SCS_TELEMETRY_EVENT_configuration, &config);
+    reject(L"没有货运任务", 0, true, false);
+    CHECK(messages.find("authorization.granted") == std::string::npos);
+}
+
+void blockedDuringHandover(ParkingSignals& signals, bool release) {
+    CHECK(sample("S") == dp::Output{});
+    auto out = sample("ZS", {.brake = 1});
+    eventually([&] {
+        out = sample("ZS", out);
+        CHECK(out == (dp::Output{.brake = 1}));
+        return messages.find("authorization.granted") != std::string::npos;
+    });
+    auto hold = [&](const char* keys) {
+        for (int i = 0; i < 8; ++i) {
+            Sleep(20);
+            out = sample(keys, out);
+            CHECK(out == (dp::Output{.brake = 1}));
+        }
+    };
+    hold("ZS"); // Allow the grant to cross the pipe before blocking the scene.
+    // The driver has not released the original brake. No tracking work is queued.
+    const auto start = GetTickCount64();
+    signals.blocked.set();
+    eventually([&] {
+        out = sample("ZS", out);
+        CHECK(out == (dp::Output{.brake = 1}));
+        auto prompt = hint();
+        return prompt.find(L"遇阻等待") != std::wstring::npos &&
+               prompt.find(L"松开行车制动后复核") != std::wstring::npos;
+    });
+    if (release) {
+        auto wait = [&](std::wstring_view prompt) {
+            eventually([&] {
+                out = sample("Z", out);
+                CHECK(out == (dp::Output{.brake = 1}));
+                return hint().find(prompt) != std::wstring::npos;
+            });
+        };
+        wait(L"遇阻等待");
+        // Keep the obstruction visible through new observations after brake release.
+        hold("Z");
+        signals.blocked.set(false);
+        wait(L"3 秒后继续");
+        const auto displayed = GetTickCount64();
+        int gear = 1;
+        eventually([&] {
+            if (out.down) --gear;
+            out = sample("Z", out, gear);
+            if (GetTickCount64() - displayed < 3000) CHECK(out == (dp::Output{.brake = 1}));
+            return out.throttle > 0;
+        });
+        CHECK(gear == -1 && sample("X", out, gear) == dp::Output{});
+        return;
+    }
+    while (!out.park && GetTickCount64() - start < 16000) {
+        Sleep(20);
+        out = sample("ZS", out);
+        CHECK(out.brake == 1 && !out.throttle && !out.up && !out.down);
+    }
+    CHECK(out.park && GetTickCount64() - start >= 14900);
+    CHECK(sample("ZS", out, 1, 0, true) == dp::Output{});
+    CHECK(messages.find("attempt.finished BLOCKED_TIMEOUT") != std::string::npos);
+    eventually([] { return hint().find(L"遇阻等待超时") != std::wstring::npos; });
 }
 
 dp::Output startReverse() {
@@ -569,6 +730,7 @@ int main(int argc, char** argv) try {
     wchar_t record[2]{};
     bool slowFrame = scenario == "parking_slow_frame" || scenario == "parking_slow_start";
     bool recording = scenario == "record" || scenario == "parking_record" || slowFrame ||
+        scenario == "parking_slow_disk" || scenario == "parking_record_failure" || scenario == "parking_attempts" ||
         scenario == "parking_low_rate" || (scenario == "exercise" &&
         GetEnvironmentVariableW(L"DOCKPILOT_TEST_RECORD", record, 2) == 1 && record[0] == '1');
     CHECK(SetEnvironmentVariableW(L"DOCKPILOT_RECORD", recording ? L"1" : L"0"));
@@ -578,9 +740,11 @@ int main(int argc, char** argv) try {
     if (scenario == "parking_catalog" || scenario == "parking_preload" || scenario == "parking_unwritable" ||
         scenario == "parking_record" || scenario == "parking_changed" || scenario == "parking_build") catalog(root, scenario);
     else if (simulatedView) calibrated(root / "DockPilot" / "profile");
+    if (scenario == "parking_record_failure") std::ofstream(root / "DockPilot" / "recordings") << "blocked";
     if (scenario == "parking_unverified") simulatedView = false;
+    bool partialPoll = scenario == "partial_input" || scenario == "restart_input";
     bool simulation = parking || scenario == "takeover" || scenario == "exercise" ||
-                      scenario == "duplicate" || scenario == "interruption";
+                      scenario == "duplicate" || scenario == "interruption" || partialPoll;
     fs::copy_file(simulation ? "simulated.dll" : "dockpilot.dll", plugin);
     bool faulty = scenario == "timeout" || scenario == "disconnect" || scenario == "version";
     CHECK(SetEnvironmentVariableA("PEER_FAULT", scenario.c_str()));
@@ -694,6 +858,39 @@ int main(int argc, char** argv) try {
                 });
                 CHECK(sample("X", out) == dp::Output{});
                 CHECK(messages.find("takeover.player EXIT") != std::string::npos);
+            } else if (scenario == "parking_attempts") {
+                exitOnIntrusion(signals, startReverse());
+                trailerX = -10;
+                for (int i = 0; i < 6; ++i) {
+                    Sleep(20);
+                    CHECK(sample("") == dp::Output{});
+                }
+                // The capture queue still contains images from manual driving.
+                signals.delayed.set();
+                auto out = sample("Z", {}, -1);
+                for (int i = 0; i < 3; ++i) {
+                    Sleep(20);
+                    out = sample("Z", out, -1);
+                }
+                signals.delayed.set(false);
+                eventually([&] {
+                    out = sample("Z", out, -1);
+                    return out.throttle > 0;
+                });
+                CHECK(sample("X", out, -1) == dp::Output{});
+            } else if (scenario == "parking_record_failure") {
+                exitOnIntrusion(signals, startReverse());
+            } else if (scenario == "parking_slow_disk") {
+                auto out = startReverse();
+                ImageSignal slowDisk{children().at(0), L"slow-disk"};
+                slowDisk.set();
+                eventually([&] {
+                    out = sample("Z", out, -1);
+                    CHECK(out.throttle && !out.brake);
+                    return readLogs(root, "core-").find("RECORDING_BACKLOG") != std::string::npos;
+                });
+                exitOnIntrusion(signals, out);
+                slowDisk.set(false);
             } else if (scenario == "parking_record" || scenario == "parking_low_rate" || scenario == "parking_changed") {
                 auto out = startReverse();
                 if (scenario == "parking_changed") {
@@ -724,6 +921,9 @@ int main(int argc, char** argv) try {
                 }
             } else if (scenario == "parking_preload") preload(root);
             else if (scenario == "parking_camera") camera(signals);
+            else if (scenario == "parking_handover_timeout" || scenario == "parking_handover_resume")
+                blockedDuringHandover(signals, scenario == "parking_handover_resume");
+            else if (scenario == "parking_preconditions") rejectedStarts();
             else if (scenario == "parking_old") stalePrompt(signals);
             else if (scenario == "parking_blind" || scenario == "parking_blocked" ||
                      scenario == "parking_contact" || scenario == "parking_intrusion")
@@ -773,6 +973,7 @@ int main(int argc, char** argv) try {
         emit(SCS_TELEMETRY_EVENT_started);
         if (scenario != "takeover") {
             if (scenario == "exercise") exercise();
+            else if (partialPoll) partialInput(scenario == "restart_input");
             else interruption(root, scenario == "duplicate");
             inputShutdown();
             shutdown();
@@ -816,8 +1017,10 @@ int main(int argc, char** argv) try {
         CHECK(partial.input_index == 0 && !partial.value_float.value);
         CHECK(poll() == dp::Output{});
         CHECK(sample("Z") == dp::Output{});
+        midFrameHandover();
         midFrameInterruption(false);
         midFrameInterruption(true);
+        midFrameInterruption(false, true);
         const std::pair<const char*, const char*> actions[]{
             {"A", "STEERING"}, {"D", "STEERING"}, {"W", "THROTTLE"}, {"\x10", "SHIFT"},
             {" ", "PARK"}, {"S", "BRAKE"}, {"X", "EXIT"}
@@ -840,6 +1043,7 @@ int main(int argc, char** argv) try {
         shutdown();
         FreeLibrary(dll);
         eventually([] { return children().empty(); });
+        eventually([&] { return readLogs(root, "plugin-").find("plugin.stopped") != std::string::npos; });
         std::cout << root.filename().string() << "\n";
         return 0;
     }

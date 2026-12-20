@@ -3,8 +3,7 @@
 #include "maneuver.hpp"
 
 namespace dp {
-inline void recordManeuver(Log& log, Id attempt, Id observation, const Decision& d,
-                           const Telemetry& t, const Scene& scene) {
+inline ObservationData maneuverData(Id observation, const Decision& d, const Telemetry& t, const Scene& scene) {
     std::string fields;
     fields.reserve(1800);
     auto add = [&](std::string_view key, auto value, bool known = true) {
@@ -33,6 +32,12 @@ inline void recordManeuver(Log& log, Id attempt, Id observation, const Decision&
     bool planned = d.plan != 0;
     bool path = planned && s.length > 0;
     add("plan_id", d.plan, planned);
+    const auto& start = d.planStart;
+    add("plan_observation_id", start.observation, start.observation != 0);
+    add("plan_captured_us", start.captured, start.captured != 0);
+    pose("plan_truck", start.rig.truck, planned);
+    pose("plan_trailer", start.rig.trailer, planned);
+    add("plan_articulation_rad", start.rig.articulation, planned);
     add("search_stage", s.stage, planned && s.stage != 0);
     add("planning_us", d.elapsedUs, planned);
     add("nodes", s.nodes, planned);
@@ -91,6 +96,11 @@ inline void recordManeuver(Log& log, Id attempt, Id observation, const Decision&
     add("target_brake", c.brake, c.seq != 0);
     add("direction", c.direction, c.seq != 0);
     add("stop", c.stop, c.seq != 0);
-    log.record("maneuver", d.reason, attempt, {}, {std::move(fields), t.sim});
+    return {std::move(fields), t.sim};
+}
+
+inline void recordManeuver(Log& log, Id attempt, Id observation, const Decision& d,
+                           const Telemetry& t, const Scene& scene) {
+    log.record("maneuver", d.reason, attempt, {}, maneuverData(observation, d, t, scene));
 }
 }

@@ -5,6 +5,7 @@ $root = Join-Path $Build ("package-test-" + [guid]::NewGuid())
 $game = Join-Path $root 'Steam Library\Euro Truck Simulator 2'
 $bin = Join-Path $game 'bin\win_x64'
 $plugins = Join-Path $bin 'plugins'
+New-Item -Path $root -ItemType Directory | Out-Null
 New-Item -Path $bin -ItemType Directory | Out-Null
 New-Item -Path "$bin\eurotrucks2.exe" -ItemType File | Out-Null
 
@@ -21,7 +22,54 @@ $contents = Get-ChildItem -LiteralPath $package -File -Recurse -Force |
 $diff = Compare-Object $expected $contents
 if ($diff) { throw "Unexpected or missing package files: $($diff.InputObject)" }
 $setup = Join-Path $package 'setup.ps1'
-& $setup -Game $game -Action Install
+
+function Invoke-TestSetup([string]$Action, [switch]$Running) {
+    if ((Split-Path (Resolve-Path -LiteralPath $root).Path -Parent) -ne $Build -or
+        (Resolve-Path -LiteralPath $game).Path -ne "$root\Steam Library\Euro Truck Simulator 2") {
+        throw 'Expected the temporary game directory'
+    }
+    $exe = Get-Item -LiteralPath "$game\bin\win_x64\eurotrucks2.exe"
+    foreach ($path in $root,"$root\Steam Library",$game,"$game\bin",$bin,$exe.FullName) {
+        if ((Get-Item -LiteralPath $path).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Redirected test path: $path"
+        }
+    }
+    if ($exe.PSIsContainer -or $exe.Length -ne 0) {
+        throw 'Expected the empty test executable in the temporary installation'
+    }
+    # Only the packaged setup invoked below sees this simulated process.
+    function Get-Process {
+        [CmdletBinding()]
+        param([string]$Name)
+        if ($Name -ne 'eurotrucks2') { throw "Unexpected process query: $Name" }
+        if ($Running) { [pscustomobject]@{ ProcessName = $Name; Path = $exe.FullName } }
+    }
+    & $setup -Game $game -Action $Action
+}
+
+function Get-GameState {
+    Get-ChildItem -LiteralPath $game -Recurse -Force | ForEach-Object {
+        $hash = if (!$_.PSIsContainer) { (Get-FileHash -LiteralPath $_.FullName).Hash }
+        "$($_.FullName) $hash"
+    }
+}
+
+function Confirm-RunningRefusal([string]$Action) {
+    $before = Get-GameState
+    try {
+        Invoke-TestSetup $Action -Running
+        throw "$Action allowed while ETS2 was running"
+    } catch {
+        if ($_.Exception.Message -cne 'Exit ETS2 before setup') { throw }
+    }
+    if (Compare-Object $before (Get-GameState) -CaseSensitive) {
+        throw "Blocked $Action changed the game directory"
+    }
+}
+
+Confirm-RunningRefusal Install
+Invoke-TestSetup Install
+Confirm-RunningRefusal Uninstall
 foreach ($name in 'dockpilot.dll','dockpilot-core.exe','opencv_world4120.dll') {
     $installed = Get-FileHash -LiteralPath "$plugins\$name"
     if ($installed.Hash -ne (Get-FileHash -LiteralPath "$Build\Release\$name").Hash) {
@@ -31,17 +79,22 @@ foreach ($name in 'dockpilot.dll','dockpilot-core.exe','opencv_world4120.dll') {
 if ((Get-Content -LiteralPath "$plugins\calibration\catalog.txt" -Raw).Trim() -cne 'DP1') {
     throw 'Preview must not include unverified combinations'
 }
+$originalAppData = $env:LOCALAPPDATA
 Push-Location -LiteralPath $plugins
 try {
     $folder = & "$Build\Release\host.exe" probe
     if ($LASTEXITCODE) { throw 'Installed components failed the rejected attempt' }
     $env:LOCALAPPDATA = Join-Path $plugins $folder
-    $run = Get-ChildItem -LiteralPath "$env:LOCALAPPDATA\DockPilot\logs" -Directory
+    $logs = "$env:LOCALAPPDATA\DockPilot\logs"
+    $run = Get-ChildItem -LiteralPath $logs -Directory
     $events = & "$package\dockpilot-diag.exe" export $run.Name | ConvertFrom-Json
     if ($LASTEXITCODE -or !($events | Where-Object event -eq 'attempt.rejected')) {
         throw 'Missing diagnostic evidence'
     }
-} finally { Pop-Location }
+} finally {
+    $env:LOCALAPPDATA = $originalAppData
+    Pop-Location
+}
 
 # Earlier previews may have had a different core binary.
 Set-Content -LiteralPath "$plugins\another-mod.dll" -Value 'keep'
@@ -50,20 +103,20 @@ $receipt = "$plugins\dockpilot-preview.json"
 $previous = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json
 $previous.'dockpilot-core.exe' = (Get-FileHash -LiteralPath "$plugins\dockpilot-core.exe").Hash
 $previous | ConvertTo-Json | Set-Content -LiteralPath $receipt
-& $setup -Game $game -Action Install
+Invoke-TestSetup Install
 if ((Get-FileHash -LiteralPath "$plugins\dockpilot-core.exe").Hash -ne
     (Get-FileHash -LiteralPath "$Build\Release\dockpilot-core.exe").Hash) {
     throw 'Upgrade did not replace the older core'
 }
-& $setup -Game $game -Action Uninstall
+Invoke-TestSetup Uninstall
 foreach ($file in 'dockpilot.dll','dockpilot-core.exe','opencv_world4120.dll','calibration\catalog.txt','dockpilot-preview.json') {
     if (Test-Path -LiteralPath "$plugins\$file") { throw "Uninstall left $file" }
 }
 if ((Get-Content -LiteralPath "$plugins\another-mod.dll") -ne 'keep' -or
-    !(Test-Path -LiteralPath "$env:LOCALAPPDATA\DockPilot\logs")) { throw 'Removed unrelated data' }
+    !(Test-Path -LiteralPath $logs)) { throw 'Removed unrelated data' }
 
 function Confirm-Refusal([string]$Reason) {
-    try { & $setup -Game $game -Action Install }
+    try { Invoke-TestSetup Install }
     catch { return }
     throw "Unsafe installation accepted: $Reason"
 }
@@ -80,8 +133,8 @@ if ((Get-Content -LiteralPath "$plugins\dockpilot.dll") -ne 'not ours' -or
     (Test-Path -LiteralPath "$plugins\dockpilot-core.exe") -or
     (Test-Path -LiteralPath $receipt)) { throw 'File conflict left a partial install' }
 Remove-Item -LiteralPath "$plugins\dockpilot.dll"
-& $setup -Game $game -Action Install
-& $setup -Game $game -Action Uninstall
+Invoke-TestSetup Install
+Invoke-TestSetup Uninstall
 if ((Get-ChildItem -LiteralPath $bin -Filter 'dockpilot-backup-*') -or
     (Test-Path -LiteralPath "$plugins\calibration\catalog.txt")) { throw 'Uninstall left a read-only payload' }
 $source.Attributes = $attributes

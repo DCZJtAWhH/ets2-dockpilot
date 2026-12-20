@@ -92,11 +92,20 @@ int timeline(std::string_view run, Id attempt) {
                 if (!firstAcceptance || row.captured < firstAcceptance) firstAcceptance = row.captured;
             }
             recognizedParked = row.accepted && row.parked ? row.captured : 0;
-            // A view switch can leave the bay unknown during startup only.
+            // A view switch may hide the bay, but cannot change a known job or profile.
             const auto& next = row.target;
-            if (!next.bay && !granted) return;
-            if (!next.job || !next.world || !next.bay || (target.job && target.job != next.job) ||
-                (target.bay && target != next)) conflict = true;
+            const bool switching = !next.bay && !granted;
+            if (!switching && target.bay && target != next) conflict = true;
+            auto match = [&](Id& known, Id observed) {
+                if (!known) known = observed;
+                else if (known != observed && (observed || !switching)) conflict = true;
+            };
+            match(target.job, next.job);
+            match(target.world, next.world);
+            match(target.depot, next.depot);
+            match(target.rig, next.rig);
+            if (switching) return;
+            if (!next.job || !next.world || !next.bay) conflict = true;
             target = next;
         }
     };
@@ -116,7 +125,8 @@ int timeline(std::string_view run, Id attempt) {
         std::cout << row.encode(run);
         if (row.event == "plugin.loaded") openPlugins.insert(row.instance);
         if (row.event == "plugin.stopped") openPlugins.erase(row.instance);
-        if (!key) continue;
+        // A failed manual recording can have an ID without a single observation.
+        if (!key || (!row.attempt && row.event == "recording.failed")) continue;
         auto& status = attempts[key];
         if (row.attempt && (regressed || !status.completion.accept(row))) status.conflict = true;
         if (row.warning() && status.first.empty()) status.first = row.reason;
@@ -132,6 +142,9 @@ int timeline(std::string_view run, Id attempt) {
             status.motion = row.captured;
         }
         if (row.process == "core" && row.event == "observation") status.observe(row);
+        if (row.maneuverEvidence() &&
+            (row.invalidManeuverIdentity || (row.target.bay && row.target.bay != status.target.bay) ||
+             (row.target.world && row.target.world != status.target.world))) status.conflict = true;
         if (row.invalidAcceptance) status.conflict = true;
         if (row.reportedAcceptance) {
             if (status.reportedAcceptance && status.reportedAcceptance != row.reportedAcceptance)

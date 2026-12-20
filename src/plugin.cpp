@@ -90,8 +90,8 @@ Output drive(Keys keys, bool focused) {
     };
     const auto visibleRound = active->display.visibleCountdown();
     const auto now = monoUs();
-    auto result = guard.tick(now, t, keys, focused, instance, command, emit, parkingMode, active->display.ready(),
-                             visibleRound);
+    auto result = guard.beginInput(now, t, keys, focused, instance, command, emit, parkingMode,
+                                   active->display.ready(), visibleRound);
     active->exchange.publish(instance, guard.requested(), guard.authorization(), parkingMode, guard.releasedBrake(),
                              guard.countdown());
     if (parkingMode) {
@@ -134,7 +134,13 @@ SCSAPI_RESULT inputEvent(scs_input_event_t* event, scs_u32_t flags, scs_context_
     case 2: event->value_float.value = output.brake; break;
     case 3: event->value_bool.value = output.up; break;
     case 4: event->value_bool.value = output.down; break;
-    case 5: event->value_bool.value = output.park; break;
+    case 5:
+        event->value_bool.value = output.park;
+        if (active) {
+            auto& t = active->sampler.forInput();
+            active->guard.completeInput(output, t, [&](const ControlEvent& e) { active->exchange.record(e, t); });
+        }
+        break;
     case 6:
     case 7:
         if (!parkingMode) return SCS_RESULT_not_found;

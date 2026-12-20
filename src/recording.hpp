@@ -3,6 +3,9 @@
 #include "evidence.hpp"
 #include <fstream>
 #include <opencv2/imgcodecs.hpp>
+#ifdef DOCKPILOT_FAKE_CAPTURE
+#include "parking_signals.hpp"
+#endif
 
 namespace dp {
 inline WorldModel loadWorld(Origin origin, const fs::path& folder) {
@@ -10,16 +13,20 @@ inline WorldModel loadWorld(Origin origin, const fs::path& folder) {
     return input ? WorldModel(input, origin) : WorldModel{};
 }
 
-inline fs::path recordingPath(std::string_view attempt) {
-    if (!digits(attempt)) throw std::invalid_argument("invalid attempt");
-    auto dir = dataRoot() / "recordings";
-    auto path = dir / (std::string(attempt) + ".dpr");
-    for (auto& item : {dir.parent_path(), dir, path}) {
-        DWORD attributes = GetFileAttributesW(item.c_str());
-        if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT))
-            throw std::invalid_argument("redirected recording");
-    }
+inline fs::path checkedRecordingPath(fs::path path) {
+    DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT))
+        throw std::invalid_argument("redirected recording");
     return path;
+}
+
+inline fs::path recordingsRoot() {
+    return checkedRecordingPath(checkedRecordingPath(dataRoot()) / "recordings");
+}
+
+inline fs::path recordingPath(std::string_view recording) {
+    if (!digits(recording)) throw std::invalid_argument("invalid recording");
+    return checkedRecordingPath(recordingsRoot() / (std::string(recording) + ".dpr"));
 }
 
 // Local x64 debug format. Version and record size must match before decoding.
@@ -28,8 +35,14 @@ struct Header {
     static constexpr uint32_t catalogVersion = 0x32525044;
     static constexpr uint32_t continuedVersion = 0x33525044;
     static constexpr uint32_t contextVersion = 0x34525044;
+    static constexpr uint32_t attemptVersion = 0x35525044;
     uint32_t version = contextVersion, stride = sizeof(Telemetry);
     Origin origin;
+};
+
+struct RecordingAttempt {
+    Id run{}, attempt{};
+    bool operator==(const RecordingAttempt&) const = default;
 };
 
 inline constexpr std::array<std::string_view, 4> promptCodes{"none", "acceptance", "detach", "skip"};
@@ -43,14 +56,16 @@ struct Original {
 class Recording {
     std::ofstream output;
 public:
-    Recording(Id attempt, Origin origin, Id world = 0, Id previousObservation = 0) {
-        auto path = recordingPath(std::to_string(attempt));
+    Recording(Id recording, Origin origin, Id world = 0, Id previousObservation = 0, RecordingAttempt owner = {}) {
+        auto path = recordingPath(std::to_string(recording));
         fs::create_directories(path.parent_path());
-        if (fs::exists(path)) throw std::runtime_error("attempt already exists");
+        if (fs::exists(path)) throw std::runtime_error("recording already exists");
         output.exceptions(std::ios::failbit | std::ios::badbit);
         output.open(path, std::ios::binary, _SH_DENYWR);
         Header header{.origin = origin};
+        if (owner.attempt) header.version = Header::attemptVersion;
         output.write(reinterpret_cast<const char*>(&header), sizeof(header));
+        if (owner.attempt) output.write(reinterpret_cast<const char*>(&owner), sizeof(owner));
         output.write(reinterpret_cast<const char*>(&world), sizeof(world));
         output.write(reinterpret_cast<const char*>(&previousObservation), sizeof(previousObservation));
     }
@@ -72,6 +87,10 @@ public:
         output.write(reinterpret_cast<const char*>(&frame.captured), sizeof(frame.captured));
         output.write(reinterpret_cast<const char*>(&bytes), sizeof(bytes));
         if (bytes) output.write(reinterpret_cast<const char*>(png.data()), bytes);
+#ifdef DOCKPILOT_FAKE_CAPTURE
+        ImageSignal slowDisk{GetCurrentProcessId(), L"slow-disk"};
+        eventually([&] { return !slowDisk.visible(); });
+#endif
         output.flush();
     }
 };
@@ -91,23 +110,35 @@ inline std::string destination(const auto& code) {
     return id;
 }
 
-inline void extractFrame(std::string_view attempt, Id id, const std::vector<unsigned char>& png) {
-    auto path = std::format("{}-{}.png", attempt, id);
+inline void extractFrame(std::string_view recording, Id id, const std::vector<unsigned char>& png) {
+    auto path = std::format("{}-{}.png", recording, id);
     Handle output(CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
     DWORD written{};
     if (!output || !WriteFile(output.value, png.data(), static_cast<DWORD>(png.size()), &written, nullptr)
         || written != png.size()) throw std::runtime_error("cannot save frame");
 }
 
-inline void replay(std::string_view attempt, std::ostream& out, Id extract = 0) {
-    std::ifstream input(recordingPath(attempt), std::ios::binary, _SH_DENYWR);
+using DecisionReview = std::function<std::string(Id, const Observation&, const Frame&, const Scene&)>;
+
+inline void replay(std::string_view recording, std::ostream& out, Id selected = 0,
+                   void (*precompute)(const fs::path&, const Scene&) = nullptr,
+                   DecisionReview (*decisions)(RecordingAttempt, Id, const fs::path&) = nullptr) {
+    const Id extract = precompute ? 0 : selected;
+    std::ifstream input(recordingPath(recording), std::ios::binary, _SH_DENYWR);
     input.exceptions(std::ios::badbit | std::ios::failbit);
     auto header = readRecord<Header>(input);
     // M2 records end before rig geometry. Leave any appended fields unknown.
     constexpr uint32_t m2Stride = 296;
     static_assert(sizeof(Telemetry) >= m2Stride);
     Id recordedWorld{}, previousObservation{};
-    const bool context = header.version == Header::contextVersion;
+    std::string identity;
+    RecordingAttempt owner;
+    if (header.version == Header::attemptVersion) {
+        owner = readRecord<RecordingAttempt>(input);
+        if (!owner.run || !owner.attempt) throw std::invalid_argument("missing attempt");
+        identity = std::format(R"(,"run_id":"{}","attempt_id":{})", owner.run, owner.attempt);
+    }
+    const bool context = header.version == Header::contextVersion || header.version == Header::attemptVersion;
     if (context || header.version == Header::catalogVersion || header.version == Header::continuedVersion) {
         recordedWorld = readRecord<Id>(input);
         if (context || header.version == Header::continuedVersion) previousObservation = readRecord<Id>(input);
@@ -116,7 +147,12 @@ inline void replay(std::string_view attempt, std::ostream& out, Id extract = 0) 
     } else if (header.version != Header::legacyVersion || (header.stride != sizeof(Telemetry) && header.stride != m2Stride))
         throw std::invalid_argument("wrong recording version");
     auto folder = recordedWorld ? calibrationRoot() / std::to_string(recordedWorld) : dataRoot() / "profile";
-    Observer observer(header.origin, extract ? Profile{} : loadCalibration(folder).profile);
+    auto calibration = extract ? Calibration{} : loadCalibration(folder);
+    if ((precompute || decisions) && (calibration.origin.x != header.origin.x || calibration.origin.z != header.origin.z))
+        throw std::invalid_argument("recorded origin mismatch");
+    DecisionReview review;
+    if (decisions) review = decisions(owner, std::stoull(std::string(recording)), folder);
+    Observer observer(header.origin, std::move(calibration.profile));
     auto world = extract ? WorldModel{} : loadWorld(header.origin, folder);
     Id id = previousObservation;
     while (input.peek() != EOF) {
@@ -146,23 +182,27 @@ inline void replay(std::string_view attempt, std::ostream& out, Id extract = 0) 
             input.read(reinterpret_cast<char*>(png.data()), bytes);
             frame.image = cv::imdecode(png, cv::IMREAD_COLOR);
             if (frame.image.empty()) throw std::invalid_argument("bad frame");
-            if (extract) return extractFrame(attempt, id, png);
+            if (extract) return extractFrame(recording, id, png);
         }
         if (extract) throw std::invalid_argument("no frame");
         auto obs = observer.observe(frame, now);
         auto scene = world.observe(obs, frame, double(commandWindowUs) / 1e6);
         if (recordedWorld && scene.version && recordedWorld != scene.version)
             throw std::invalid_argument("recorded depot mismatch");
+        if (precompute) {
+            if (id == selected) return precompute(folder, scene);
+            continue;
+        }
         auto& t = obs.sample;
         auto raw = [&](Channel c, const Placement& p) {
             return t.has(c) ? std::format("[{},{},{},{}]", p.x, p.height, p.z, p.turns) : std::string("null");
         };
         out << std::format(
-            R"({{"recording_id":"{}","sim_time":{},"destination_city":"{}","destination_company":"{}")"
+            R"({{"recording_id":"{}"{},"sim_time":{},"destination_city":"{}","destination_company":"{}")"
             R"(,"truck_model":"{}","trailer_model":"{}","game_build":"{}")"
             R"(,"original_accepted":{},"original_prompt":"{}","original_candidates":{},"original_view":{},"original_score":{}{})"
             R"(,"origin_x":{},"origin_z":{},"rear_z":{},"truck_sdk":{},"trailer_sdk":{}{}}})" "\n",
-            attempt, t.captured ? std::to_string(t.sim) : "null", destination(t.city), destination(t.company),
+            recording, identity, t.captured ? std::to_string(t.sim) : "null", destination(t.city), destination(t.company),
             destination(t.geometry.truck), destination(t.geometry.trailer), destination(t.geometry.build),
             !!original.accepted, promptCodes.at(original.prompt),
             original.inspected ? std::to_string(original.candidates) : "null",
@@ -172,8 +212,9 @@ inline void replay(std::string_view attempt, std::ostream& out, Id extract = 0) 
                 R"(,"original_marker_x_px":{},"original_marker_y_px":{},"original_marker_rad":{})",
                 original.marker.x, original.marker.y, original.marker.angle) : "",
             header.origin.x, header.origin.z, t.rearKnown ? std::format("{}", t.rearZ) : "null",
-            raw(truckPose, t.truck), raw(trailerPose, t.trailer), evidence(id, obs, frame, scene));
+            raw(truckPose, t.truck), raw(trailerPose, t.trailer),
+            evidence(id, obs, frame, scene) + (review ? review(id, obs, frame, scene) : ""));
     }
-    if (id == previousObservation || extract) throw std::invalid_argument("empty recording");
+    if (id == previousObservation || selected) throw std::invalid_argument("missing observation");
 }
 }
