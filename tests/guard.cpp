@@ -33,8 +33,10 @@ struct Drive {
         return {instance, guard.authorization(), ++seq, now, now + 160000, direction, .18f, .2f};
     }
     Command hold(Phase phase) {
+        auto first = guard.status().firstAcceptance;
         return {instance, guard.authorization(), ++seq, now, now + 160000, 0, 0, 0, 1,
-                phase == Phase::accepted || phase == Phase::incomplete, {.phase = phase}};
+                phase == Phase::accepted || phase == Phase::incomplete,
+                {.phase = phase, .firstAcceptance = phase == Phase::accepted ? (first ? first : now) : 0}};
     }
 };
 
@@ -143,8 +145,33 @@ int main() try {
     CHECK(unknownLimits.tick(unknownLimits.hold(Phase::ready)) == Output{});
     CHECK(!unknownLimits.guard.authorization());
 
+    auto sameSample = authorized;
+    sameSample.t.speedMps = .1;
+    CHECK(sameSample.tick(sameSample.hold(Phase::accepted)) == (Output{.brake = 1}));
+    CHECK(!sameSample.guard.authorization());
+    sameSample.t.speedMps = 0;
+    auto laterPrompt = sameSample.hold(Phase::accepted);
+    laterPrompt.authorization = authorized.guard.authorization();
+    laterPrompt.status.firstAcceptance = sameSample.now;
+    CHECK(sameSample.tick(laterPrompt) == (Output{.brake = 1}));
+    CHECK(!sameSample.guard.authorization());
+    CHECK(sameSample.tick(sameSample.hold(Phase::accepted)).park);
+    sameSample.t.parked = 1;
+    CHECK(sameSample.tick(sameSample.hold(Phase::accepted)) == Output{});
+    CHECK(sameSample.reasons.back() == "UNCONFIRMED");
+
     auto recognized = authorized;
     recognized.t.speedMps = .1;
+    CHECK(recognized.tick().throttle == .2f);
+    // A later reply cannot turn an old aligned sample into new evidence.
+    for (Id sample : {Id{}, recognized.t.captured - 1, recognized.t.captured, recognized.now + 1}) {
+        auto delayed = recognized;
+        auto stop = delayed.hold(Phase::accepted);
+        stop.status.firstAcceptance = sample;
+        CHECK(delayed.tick(stop) == (Output{.brake = 1}));
+        CHECK(!delayed.guard.authorization());
+        CHECK(std::ranges::find(delayed.reasons, "UNCONFIRMED") != delayed.reasons.end());
+    }
     CHECK(recognized.tick(recognized.hold(Phase::accepted)) == (Output{.brake = 1}));
     CHECK(recognized.guard.authorization());
     recognized.t.speedMps = 0;

@@ -24,6 +24,7 @@ struct Status {
     unsigned seconds{}, view{}, requestedView{};
     double hard{}, reserve{};
     Id parkedSample{}; // Telemetry aligned with a clear, recognized frame after parking.
+    Id firstAcceptance{}; // Aligned telemetry at the first recognized prompt, even if replies are superseded.
     Id resumeRound{}; // First safe telemetry timestamp for this countdown.
     bool operator==(const Status&) const = default;
 };

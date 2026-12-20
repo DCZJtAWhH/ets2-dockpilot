@@ -165,7 +165,7 @@ inline Row decode(std::string_view line, std::string_view run) {
             {L"saturated", L"stop", L"parking_brake", L"connected"});
     } else if (row.control) {
         row.observation.fields = typedFields(data,
-            {L"phase_id", L"resume_seconds", L"view", L"requested_view",
+            {L"phase_id", L"resume_seconds", L"view", L"requested_view", L"first_acceptance_us",
              L"authorization_id", L"command_id", L"captured_us", L"speed_mps", L"gear", L"steering",
              L"brake", L"throttle", L"target_steering", L"target_throttle", L"target_brake",
              L"direction", L"issued_us", L"expires_us"},

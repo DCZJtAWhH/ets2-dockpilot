@@ -264,6 +264,7 @@ public:
             const bool parked = t.has(parkingBrake) && t.parked && std::abs(t.speedMps) <= .02;
             if (parked && !atTarget(scene.rig, scene.target)) return stop("UNCONFIRMED");
             status.phase = Phase::accepted;
+            if (!status.firstAcceptance) status.firstAcceptance = t.captured;
             status.parkedSample = parked ? t.captured : 0;
             status.reason = {};
             active.pending.reset();

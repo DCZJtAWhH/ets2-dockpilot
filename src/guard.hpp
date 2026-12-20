@@ -10,8 +10,7 @@ class Guard {
     Id attemptId{}, grant{};
     bool parkingMode{};
     double foldLimit{};
-    bool drove{}, accepted{};
-    Id acceptedJob{};
+    Id firstMotion{}, firstAcceptance{}, acceptedJob{};
     bool held{};
     unsigned originalBrakes{};
     Id released{};
@@ -138,7 +137,7 @@ class Guard {
                 report("safety.parked");
                 if (!abortReason) {
                     acceptedJob = job;
-                    revoke(drove ? "COMPLETED" : "ALREADY_ACCEPTED", report);
+                    revoke(firstMotion ? "COMPLETED" : "ALREADY_ACCEPTED", report);
                 }
                 return finish(now, abortReason, report);
             }
@@ -177,7 +176,7 @@ class Guard {
         if (!grant) return hold && !c.stop && (phase == Phase::checking || phase == Phase::switching ||
             phase == Phase::ready || (phase == Phase::rejected && !code.empty()));
         if (c.stop) return hold && (phase == Phase::accepted || (phase == Phase::incomplete && !code.empty()));
-        if (accepted) return false;
+        if (firstAcceptance) return false;
         if (phase == Phase::resuming) {
             const auto round = c.status.resumeRound;
             return hold && round >= grant && round <= c.issued && (round == notice.round || round > lastRound);
@@ -244,7 +243,7 @@ public:
     Status status() const {
         auto result = current.status;
         if (!current.seq) result.phase = Phase::checking;
-        if (originalBrakes && grant && !accepted) {
+        if (originalBrakes && grant && !firstAcceptance) {
             result.phase = Phase::ready;
             strcpy_s(result.reason.data(), result.reason.size(), "BRAKE_HELD");
         }
@@ -343,9 +342,9 @@ public:
             if (notice.round && visibleRound == notice.round) {
                 if (!notice.shown) notice.shown = now;
             } else notice.shown = 0;
-            if (parkingMode && !drove && !abortReason && brakeVerified && !last.brake && !t.parked &&
+            if (parkingMode && !firstMotion && !abortReason && brakeVerified && !last.brake && !t.parked &&
                 current.direction * t.speedMps > .02 && current.direction * t.engineGear > 0) {
-                drove = true;
+                firstMotion = t.captured;
                 report("input.motion", "", last);
             }
             if (!responded(now, t)) {
@@ -364,7 +363,10 @@ public:
             if (current.stop && !abortReason) {
                 if (!parkingMode) revoke("TEST_STOP", report);
                 else if (current.status.phase == Phase::accepted) {
-                    accepted = true;
+                    const auto sample = current.status.firstAcceptance;
+                    if (sample <= firstMotion || sample > current.issued || sample > t.captured ||
+                        (firstAcceptance && sample != firstAcceptance)) revoke("UNCONFIRMED", report);
+                    else firstAcceptance = sample;
                 } else revoke(current.status.reason.data(), report);
             }
             if (!brakeVerified && !originalBrakes) {
@@ -373,7 +375,7 @@ public:
                     brakeVerified = true;
                 else if (now - released >= 500000) revoke("NO_RESPONSE", report);
             }
-            if (abortReason || accepted) return submit(protect(now, t, report), t, report);
+            if (abortReason || firstAcceptance) return submit(protect(now, t, report), t, report);
             if (!brakeVerified) return submit({.brake = 1}, t, report);
             return submit(drive(now, t), t, report);
         }

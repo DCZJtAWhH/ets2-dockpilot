@@ -27,6 +27,10 @@ if (!($recognized.data.parking_brake -contains $true) -or !$parked.data.connecte
 $moved = $trace | Where-Object { $_.event -eq 'control.request' -and
     $_.mono_us -gt $recognized[0].mono_us -and ($_.data.direction -or $_.data.target_throttle) }
 if ($moved) { throw 'Motion after acceptance' }
+$stops = @($trace | Where-Object { $_.event -eq 'control.request' -and $_.data.stop })
+if (!$stops.Count -or ($stops | Where-Object { $_.data.first_acceptance_us -ne $recognized[0].data.captured_us })) {
+    throw 'The backend did not retain the first aligned acceptance sample until parking'
+}
 # 0.10 m margin + 0.35 m braking + 0.15 m/s creep during 120 ms lag and 160 ms command window.
 if ($trace | Where-Object { $_.event -in 'maneuver','observation' -and $_.data.target_id -and
         ($_.data.required_m -lt .49199 -or $_.data.safe_half_length_m -gt 16.44001) }) {
@@ -59,17 +63,17 @@ if ((& $tool -Exports $exports | ConvertFrom-Json).groups[0].completed -ne 1) {
     throw 'Real completion missing from report'
 }
 $grant = $trace | Where-Object event -eq 'authorization.granted'
-function Test-DamagedAttempt($change) {
-    $changed = & .\dockpilot-diag.exe export $run.Name $id
-    $bad = $changed | ConvertFrom-Json
-    if ($LASTEXITCODE -or $bad[-1].result -ne 'unknown' -or $bad[-1].unknown_attempts -ne 1) {
+function Test-AttemptResult($change, $expected = 'unknown') {
+    $exportLines = & .\dockpilot-diag.exe export $run.Name $id
+    $summary = $exportLines[-1] | ConvertFrom-Json
+    if ($LASTEXITCODE -or $summary.result -ne $expected -or $summary.unknown_attempts -ne [int]($expected -eq 'unknown')) {
         "diag-$change"
     }
     # A surviving success summary must not override conflicting exported rows.
-    $changed[-1] = $raw[-1]
-    $changed | Set-Content -LiteralPath "$exports\attempt.jsonl" -Encoding Ascii
+    $exportLines[-1] = $raw[-1]
+    $exportLines | Set-Content -LiteralPath "$exports\attempt.jsonl" -Encoding Ascii
     try {
-        if ((& $tool -Exports $exports | ConvertFrom-Json).groups[0].unknown -ne 1) {
+        if ((& $tool -Exports $exports | ConvertFrom-Json).groups[0].$expected -ne 1) {
             "report-$change"
         }
     } catch { "report-$change threw $($_.Exception.Message)" }
@@ -111,7 +115,7 @@ foreach ($change in $observationChanges) {
         } else { $_ }
     } | Set-Content -LiteralPath (Join-Path $copy.FullName $core.Name) -Encoding Ascii
     if (!$modified) { throw "No matching observation for $change" }
-    $failures += @(Test-DamagedAttempt $change)
+    $failures += @(Test-AttemptResult $change)
 }
 
 # Keep the core evidence but break the plugin's authorization history.
@@ -170,7 +174,7 @@ foreach ($change in $changes) {
         $row | ConvertTo-Json -Depth 4 -Compress
     } | Set-Content -LiteralPath (Join-Path $copy.FullName $plugin.Name) -Encoding Ascii
     if (!$modified) { throw "No matching event for $change" }
-    $failures += @(Test-DamagedAttempt $change)
+    $failures += @(Test-AttemptResult $change)
 }
 # A parked rig with a prompt is insufficient when no sample shows actual travel.
 foreach ($source in $plugin,$core) {
@@ -182,16 +186,20 @@ foreach ($source in $plugin,$core) {
         } else { $_ }
     } | Set-Content -LiteralPath (Join-Path $copy.FullName $source.Name) -Encoding Ascii
 }
-$failures += @(Test-DamagedAttempt 'stationary')
+$failures += @(Test-AttemptResult 'stationary')
 # Even a sparse trace cannot use the same telemetry sample for driving and parking.
 $confirmed = $recognized | Where-Object { $_.data.parking_brake } | Select-Object -First 1
-@($site | Where-Object { $_.mono_us -lt $grant.mono_us }) + @($confirmed) |
-    ForEach-Object { $_ | ConvertTo-Json -Depth 4 -Compress } |
-    Set-Content -LiteralPath (Join-Path $copy.FullName $core.Name) -Encoding Ascii
+function Write-Recognition {
+    @($site | Where-Object { $_.mono_us -lt $grant.mono_us }) + @($confirmed) |
+        ForEach-Object { $_ | ConvertTo-Json -Depth 4 -Compress } |
+        Set-Content -LiteralPath (Join-Path $copy.FullName $core.Name) -Encoding Ascii
+}
+Write-Recognition
+$steps = $pluginLines | ConvertFrom-Json | Where-Object { $_.attempt_id -eq $id -and
+    $_.event -in 'attempt.requested','authorization.granted','input.motion','safety.parked',
+        'authorization.revoked','input.cleared','attempt.finished' }
 function Write-Motion($Captured, $Logged) {
-    $pluginLines | ConvertFrom-Json | Where-Object { $_.attempt_id -eq $id -and
-        $_.event -in 'attempt.requested','authorization.granted','input.motion','safety.parked',
-            'authorization.revoked','input.cleared','attempt.finished' } | ForEach-Object {
+    $steps | ForEach-Object {
         if ($_.event -eq 'input.motion') {
             $_.data.captured_us = $Captured
             $_.mono_us = $Logged
@@ -200,17 +208,46 @@ function Write-Motion($Captured, $Logged) {
     } | Set-Content -LiteralPath (Join-Path $copy.FullName $plugin.Name) -Encoding Ascii
 }
 Write-Motion $confirmed.data.captured_us $confirmed.data.captured_us
-$failures += @(Test-DamagedAttempt 'motionAtRest')
+$failures += @(Test-AttemptResult 'motionAtRest')
 # A plugin callback can log a prior sample after the aligned core image is logged.
 Write-Motion ($confirmed.data.captured_us - 1) ($confirmed.mono_us + 1)
-$later = & .\dockpilot-diag.exe export $run.Name $id
-if (($later[-1] | ConvertFrom-Json).result -ne 'completed') { $failures += 'diag-delayedMotion' }
-$later[-1] = $raw[-1]
-$later | Set-Content -LiteralPath "$exports\attempt.jsonl" -Encoding Ascii
-if ((& $tool -Exports $exports | ConvertFrom-Json).groups[0].completed -ne 1) { $failures += 'report-delayedMotion' }
+$failures += @(Test-AttemptResult 'delayedMotion' 'completed')
+# Only capture times move across the deadline. All three logs reach the queue later.
+$parkingLimitUs = 180000000
+$deadline = $id + $parkingLimitUs
+foreach ($offset in -1,0,1,10,20,30) {
+    $lastSample = $deadline + $offset
+    $confirmed.data.captured_us = $lastSample - 20
+    $confirmed.data.frame_us = $lastSample - 10
+    $confirmed.mono_us = $deadline + 50
+    Write-Recognition
+    $time = $deadline + 60
+    foreach ($step in $steps) {
+        if ($step.event -eq 'safety.parked') { $step.data.captured_us = $lastSample }
+        if ($step.event -in 'safety.parked','authorization.revoked','input.cleared','attempt.finished') {
+            $step.mono_us = ++$time
+        }
+    }
+    Write-Motion ($lastSample - 30) ($deadline + 40)
+    if ($offset -lt 0) {
+        $failures += @(Test-AttemptResult 'lastMicrosecond' 'completed')
+        # A capture already in progress may still carry the finished attempt ID.
+        $late = $confirmed | ConvertTo-Json -Depth 4 -Compress | ConvertFrom-Json
+        ++$late.seq
+        $late.data.captured_us = $deadline + 110
+        $late.data.frame_us = $deadline + 130
+        $late.mono_us = $deadline + 200
+        $late | ConvertTo-Json -Depth 4 -Compress |
+            Add-Content -LiteralPath (Join-Path $copy.FullName $core.Name) -Encoding Ascii
+        $failures += @(Test-AttemptResult 'postFinishFrame' 'completed')
+        $confirmed.data.frame_us = $deadline
+        Write-Recognition
+        $failures += @(Test-AttemptResult 'frameDeadline')
+    } else { $failures += @(Test-AttemptResult "deadline$offset") }
+}
 if ($failures.Count) { throw "Inconsistent completion evidence accepted ($failures)" }
 $motion = @($trace | Where-Object event -eq 'input.motion')
 if ($motion.Count -ne 1 -or $motion[0].data.speed_mps -ge -.02 -or
-    $motion[0].data.captured_us -le $grant.mono_us -or $motion[0].data.captured_us -gt $recognized[0].data.frame_us) {
+    $motion[0].data.captured_us -le $grant.mono_us -or $motion[0].data.captured_us -ge $recognized[0].data.captured_us) {
     throw 'Missing first motion feedback in default diagnostics'
 }

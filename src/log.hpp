@@ -55,6 +55,8 @@ struct ControlData {
                 unsigned(request.status.phase), value(request.status.seconds, request.status.seconds),
                 value(request.status.view, request.status.view),
                 value(request.status.requestedView, request.status.requestedView));
+        if (request.status.firstAcceptance)
+            result += std::format(R"(,"first_acceptance_us":{})", request.status.firstAcceptance);
         if (!detailed || !t.captured) return result;
         result += std::format(R"(,"connected":{})", value(t.has(coupling), !!t.connected));
         result += std::format(

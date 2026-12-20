@@ -22,6 +22,12 @@ struct Completion {
 
     bool accept(const Row& row) {
         if (row.authorization && row.authorization != row.attempt) return false;
+        // The attempt ID is the start-key timestamp. Logging may follow the deadline.
+        // A pending capture can still carry this ID after the terminal event.
+        if ((row.accepted && next < order.size()) || row.event == "input.motion" || row.event == "safety.parked") {
+            if (row.captured < row.attempt ||
+                std::max(row.captured, row.frame) - row.attempt >= Command::parkingLimitUs) return false;
+        }
         const bool step = std::ranges::find(order, row.event) != order.end();
         if (row.process == "core") return !step && row.instance == core;
         if (next == 0) {

@@ -32,10 +32,17 @@ function Test-CompletionOrder($Events, $Id) {
         } elseif ($step.reason_code) { return $false }
     }
     $previous = $steps[0].mono_us
+    $parkingLimitUs = 180000000
+    $deadline = $Id + $parkingLimitUs # Start-key timestamp, independent of log delivery.
     $sequence = @{ plugin=0; core=0 }
     foreach ($event in $Events) {
         if ($event.event -eq 'attempt.rejected' -or $event.mono_us -lt $previous -or
             ($event.data.authorization_id -and $event.data.authorization_id -ne $Id)) { return $false }
+        if ($event.event -in 'input.motion','safety.parked' -or
+            ($event.data.accepted -and $event.mono_us -le $steps[-1].mono_us)) {
+            if ($event.data.captured_us -lt $Id -or $event.data.captured_us -ge $deadline -or
+                $event.data.frame_us -ge $deadline) { return $false }
+        }
         if ($event.process -eq 'core') {
             if ($event.instance_id -ne $core) { return $false }
         } elseif ($event.process -ne 'plugin' -or $event.event -eq 'observation' -or

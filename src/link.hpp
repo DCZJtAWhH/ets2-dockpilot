@@ -25,7 +25,7 @@ inline std::wstring pipeName(Id run) {
 
 enum class Kind : uint32_t { hello, ready, ping, pong, stop, probe, rejected, pongLimited };
 struct Message {
-    uint32_t version = 6;
+    uint32_t version = 7;
     Kind kind = Kind::hello;
     Id run = 0;
     Id instance = 0;
