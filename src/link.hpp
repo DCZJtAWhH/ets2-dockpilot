@@ -25,7 +25,7 @@ inline std::wstring pipeName(Id run) {
 
 enum class Kind : uint32_t { hello, ready, ping, pong, stop, probe, rejected, pongLimited };
 struct Message {
-    uint32_t version = 3;
+    uint32_t version = 7;
     Kind kind = Kind::hello;
     Id run = 0;
     Id instance = 0;
@@ -34,6 +34,9 @@ struct Message {
     Telemetry sample{};
     Id testAuthorization{};
     Command command{};
+    Id authorization{};
+    bool released{};
+    Countdown countdown{};
     bool operator==(const Message&) const = default;
 };
 

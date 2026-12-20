@@ -32,8 +32,10 @@ struct Observation {
     unsigned view{}, candidates{};
     double score{};
     std::optional<Marker> marker{};
+    std::array<cv::Point2f, 4> outline{}; // Front pair first. Not part of the recording layout.
     std::string_view prompt = "none";
     bool inspected{}, accepted{};
+    cv::Mat mask{}; // Used by occupancy only for this observation.
 };
 struct Frame {
     Id captured{};
@@ -46,12 +48,18 @@ struct Profile {
     Patch views[2];
     Patch acceptance, detach, skip;
 };
-// Rectify each outline. Only an asymmetric end marking resolves the 180 degree ambiguity.
-inline std::string_view locate(const cv::Mat& image, Observation& result) {
+inline cv::Mat markerMask(const cv::Mat& image) {
     cv::Mat white, green, mask;
     cv::inRange(image, cv::Scalar(195, 195, 195), cv::Scalar::all(255), white);
     cv::inRange(image, cv::Scalar(0, 170, 0), cv::Scalar(135, 255, 135), green);
     cv::bitwise_or(white, green, mask);
+    return mask;
+}
+
+// Rectify each outline. Only an asymmetric end marking resolves the 180 degree ambiguity.
+inline std::string_view locate(const cv::Mat& image, Observation& result) {
+    result.mask = markerMask(image);
+    const auto& mask = result.mask;
     std::vector<std::vector<cv::Point>> contours;
     cv::findContours(mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
     for (auto& contour : contours) {
@@ -77,7 +85,11 @@ inline std::string_view locate(const cv::Mat& image, Observation& result) {
         result.score = score;
         double contrast = fill({7, 6, 18, 12}) - fill({7, 78, 18, 12});
         if (std::abs(contrast) < 0.4) continue;
-        if (contrast < 0) std::swap(a, b);
+        if (contrast < 0) {
+            std::swap(a, b);
+            std::rotate(p, p + 2, p + 4);
+        }
+        std::copy_n(p, 4, result.outline.begin());
         auto center = (a + b) * 0.5f;
         result.marker = Marker{center.x, center.y, std::atan2(b.y - a.y, a.x - b.x)};
     }
@@ -90,6 +102,7 @@ inline std::string_view locate(const cv::Mat& image, Observation& result) {
 }
 
 class Observer {
+    static constexpr Id maxAgeUs = 200000;
     Origin origin;
     std::deque<Telemetry> history;
     Profile profile;
@@ -119,10 +132,11 @@ class Observer {
 
     std::string_view inspect(const Frame& f, Observation& result, Id now) {
         if (!f.captured) return "no_frame";
-        if (f.captured > now || result.frameAge > 200000 || f.captured <= lastFrame) return "old_frame";
+        if (f.captured > now || result.frameAge > maxAgeUs || f.captured <= lastFrame) return "old_frame";
+        if (f.captured - lastFrame > maxAgeUs) armed.reset();
         lastFrame = f.captured;
         if (!result.sample.captured) return "no_sample";
-        if (result.age > 200000) return "old_sample";
+        if (result.age > maxAgeUs) return "old_sample";
         if (result.sample.paused) return "paused";
         if (f.image.empty()) return "no_frame";
         auto oldView = view;

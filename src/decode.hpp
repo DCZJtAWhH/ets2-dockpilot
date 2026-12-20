@@ -15,10 +15,13 @@ struct JsonApartment {
     ~JsonApartment() { winrt::uninit_apartment(); }
 };
 
+inline bool counter(double value) {
+    return value >= 0 && value <= 9007199254740991.0 && value == std::floor(value);
+}
+
 inline Id number(const JsonObject& object, const wchar_t* key) {
     double value = object.GetNamedNumber(key);
-    if (value < 0 || value > 9007199254740991.0 || value != std::floor(value))
-        throw std::invalid_argument("invalid counter");
+    if (!counter(value)) throw std::invalid_argument("invalid counter");
     return static_cast<Id>(value);
 }
 
@@ -55,9 +58,15 @@ inline std::string observationFields(const JsonObject& data) {
     auto fields = R"(,"source":"scs")" + typedFields(data,
         {L"available", L"subscribed", L"marker_threshold", L"profile_version", L"patch_threshold",
          L"observation_id", L"captured_us", L"age_us", L"epoch", L"job_id", L"speed_mps",
+         L"depot_id", L"rig_id", L"vision_us",
          L"gear", L"steering", L"brake", L"throttle", L"truck_x_m", L"truck_y_m", L"truck_rad",
          L"trailer_x_m", L"trailer_y_m", L"trailer_rad", L"articulation_rad", L"frame_us",
          L"frame_age_us", L"width", L"height", L"view", L"candidates", L"score",
+         L"wheelbase_m", L"hitch_m", L"drawbar_m", L"axle_z_m", L"cargo_kg", L"trailer_wheels",
+         L"world_version", L"target_id", L"target_x_m", L"target_y_m", L"target_rad", L"obstacles",
+         L"moving", L"unknown_areas", L"available_m", L"required_m", L"margin_m",
+         L"map_candidates", L"position_limit_m", L"heading_limit_rad", L"position_error_m", L"heading_error_rad",
+         L"safe_x_m", L"safe_y_m", L"safe_half_length_m", L"safe_half_width_m",
          L"marker_x_px", L"marker_y_px", L"marker_rad"},
         {L"paused", L"connected", L"parking_brake", L"rear_known", L"accepted"});
     static const std::set<std::string> reasons{
@@ -66,6 +75,14 @@ inline std::string observationFields(const JsonObject& data) {
     static const std::set<std::string> prompts{"none", "acceptance", "skip", "detach"};
     auto reason = winrt::to_string(data.GetNamedString(L"visual_reason"));
     auto prompt = winrt::to_string(data.GetNamedString(L"prompt"));
+    if (data.HasKey(L"world_reason")) {
+        static const std::set<std::string> worldReasons{
+            "uncalibrated", "wrong_job", "wrong_rig", "unconfirmed", "misaligned", "overload",
+            "ambiguous_target", "no_target", "clear", "blocked"};
+        auto world = winrt::to_string(data.GetNamedString(L"world_reason"));
+        if (!worldReasons.contains(world)) throw std::invalid_argument("unknown world evidence");
+        fields += std::format(R"(,"world_reason":"{}")", world);
+    }
     if (!reasons.contains(reason) || !prompts.contains(prompt)) throw std::invalid_argument("unknown evidence");
     return fields + std::format(R"(,"visual_reason":"{}","prompt":"{}")", reason, prompt);
 }
@@ -77,8 +94,9 @@ inline Row decode(std::string_view line, std::string_view run) {
         "core.ready", "core.disconnected", "core.restart", "core.disabled", "heartbeat",
         "self_check.passed", "self_check.failed", "attempt.requested", "attempt.rejected",
         "attempt.finished", "attempt.interrupted", "observation", "observation.failed", "recording.failed",
-        "profile.invalid", "control.request", "authorization.granted", "authorization.revoked",
-        "brake.handover", "brake.released", "input.applied", "input.rejected", "input.feedback",
+        "profile.invalid", "profile.loaded", "profile.released", "recording.suspended", "control.request", "maneuver",
+        "authorization.granted", "authorization.revoked",
+        "brake.handover", "brake.released", "input.applied", "input.rejected", "input.feedback", "input.motion",
         "input.cleared", "takeover.requested", "takeover.player", "safety.brake_requested",
         "safety.stopped", "safety.parked", "safety.last_input", "safety.last_feedback", "bindings.checked"};
     static const std::set<std::string> reasons{
@@ -88,7 +106,11 @@ inline Row decode(std::string_view line, std::string_view run) {
         "EXIT", "DRIVING", "BRAKE", "NOT_READY", "FOCUS_LOST", "PAUSED", "RELOAD", "JOB_CHANGED",
         "STALE_TELEMETRY", "CORE_LOST", "INVALID_COMMAND", "EXPIRED", "SHIFT_FAILED", "PARK_FAILED",
         "NO_RESPONSE", "OVERSPEED", "TEST_STOP", "UNCONFIRMED", "WRONG_DIRECTION", "SUPERSEDED", "REVOKED",
-        "INPUT_TIMEOUT", "INACTIVE", "STEERING", "THROTTLE", "SHIFT", "PARK", "INVALID_BINDINGS"};
+        "INPUT_TIMEOUT", "INACTIVE", "STEERING", "THROTTLE", "SHIFT", "PARK", "INVALID_BINDINGS",
+        "NO_SAFE_PLAN", "PLAN_TIMEOUT", "FOLD_LIMIT", "BLOCKED", "NO_PROGRESS", "TARGET_CHANGED", "DEVIATION",
+        "RESUMING", "SATURATION", "ALIGNED", "PULL_REQUIRED", "OVERSHOOT",
+        "COMPLETED", "ALREADY_ACCEPTED", "DISPLAY_UNAVAILABLE", "UNSUPPORTED", "VIEW_LOST",
+        "REFINING", "NOT_RECOGNIZED", "CONTACT_RISK", "OLD_PROMPT", "LOW_RATE", "UNSUPPORTED_BUILD"};
     auto json = JsonObject::Parse(winrt::to_hstring(line));
     auto text = [&](const wchar_t* key) { return winrt::to_string(json.GetNamedString(key)); };
     auto data = json.GetNamedObject(L"data");
@@ -123,20 +145,75 @@ inline Row decode(std::string_view line, std::string_view run) {
     if (json.GetNamedValue(L"attempt_id").ValueType() != winrt::Windows::Data::Json::JsonValueType::Null)
         row.attempt = number(json, L"attempt_id");
     row.control = data.HasKey(L"authorization_id");
+    if (present(L"authorization_id")) row.authorization = number(data, L"authorization_id");
     if (row.event == "observation" || row.control) {
         if (json.GetNamedValue(L"sim_time").ValueType() != winrt::Windows::Data::Json::JsonValueType::Null)
             row.observation.simulation = number(json, L"sim_time");
     }
-    if (row.control) {
+    if (row.event == "maneuver") {
         row.observation.fields = typedFields(data,
-            {L"authorization_id", L"command_id", L"captured_us", L"speed_mps", L"gear", L"steering",
+            {L"authorization_id", L"command_id", L"captured_us", L"observation_id", L"plan_id",
+             L"search_stage", L"planning_us", L"nodes", L"collision_rejects", L"fold_rejects", L"pruned",
+             L"path_m", L"changes", L"segment", L"minimum_m", L"retries", L"progress_m",
+             L"target_longitudinal_m", L"target_lateral_m", L"target_heading_rad", L"articulation_rad",
+             L"lateral_m", L"heading_rad", L"articulation_error_rad", L"overshoot_m", L"reference_mps",
+             L"age_us", L"world_version", L"remaining_us", L"resume_us", L"saturation_us",
+             L"truck_x_m", L"truck_y_m", L"truck_rad", L"trailer_x_m", L"trailer_y_m", L"trailer_rad",
+             L"target_id", L"target_x_m", L"target_y_m", L"target_rad", L"available_m", L"required_m",
+             L"margin_m", L"recoverable_rad", L"hard_rad", L"reference_articulation_rad", L"reference_steer_rad",
+             L"reference_truck_x_m", L"reference_truck_y_m", L"reference_truck_rad",
+             L"reference_trailer_x_m", L"reference_trailer_y_m", L"reference_trailer_rad",
+             L"speed_mps", L"gear", L"steering", L"brake", L"throttle", L"issued_us", L"expires_us",
+             L"target_steering", L"target_throttle", L"target_brake", L"direction"},
+            {L"saturated", L"stop", L"parking_brake", L"connected"});
+    } else if (row.control) {
+        row.observation.fields = typedFields(data,
+            {L"phase_id", L"resume_seconds", L"view", L"requested_view",
+             L"authorization_id", L"command_id", L"captured_us", L"speed_mps", L"gear", L"steering",
              L"brake", L"throttle", L"target_steering", L"target_throttle", L"target_brake",
              L"direction", L"issued_us", L"expires_us"},
-            {L"parking_brake", L"up", L"down", L"park", L"stop"});
+            {L"parking_brake", L"connected", L"up", L"down", L"park", L"stop"});
     } else if (row.event == "observation") {
         if (json.GetNamedValue(L"recording_id").ValueType() != winrt::Windows::Data::Json::JsonValueType::Null)
             row.observation.recording = number(json, L"recording_id");
         row.observation.fields = observationFields(data);
+        row.accepted = data.GetNamedBoolean(L"accepted", false);
+        row.promptConflict = row.accepted != (data.GetNamedString(L"prompt") == L"acceptance");
+        auto id = [&](const wchar_t* key) { return present(key) ? number(data, key) : Id{}; };
+        row.target = {id(L"job_id"), id(L"world_version"), id(L"target_id"), id(L"depot_id"), id(L"rig_id")};
+        row.frame = id(L"frame_us");
+        if (row.accepted && present(L"required_m") && present(L"available_m")) {
+            const auto required = data.GetNamedNumber(L"required_m");
+            row.clear = data.GetNamedString(L"world_reason", L"") == L"clear" && required > 0 &&
+                data.GetNamedNumber(L"available_m") > required;
+        }
+    }
+    if (present(L"captured_us")) row.captured = number(data, L"captured_us");
+    if (row.event == "control.request" && present(L"first_acceptance_us")) {
+        // Preserve malformed evidence as a conflict instead of dropping the entire request.
+        auto value = data.GetNamedValue(L"first_acceptance_us");
+        if (value.ValueType() == winrt::Windows::Data::Json::JsonValueType::Number && counter(value.GetNumber())) {
+            row.reportedAcceptance = static_cast<Id>(value.GetNumber());
+            if (present(L"issued_us") && value.GetNumber() > data.GetNamedNumber(L"issued_us"))
+                row.invalidAcceptance = true;
+            row.observation.fields += std::format(R"(,"first_acceptance_us":{})", *row.reportedAcceptance);
+        } else {
+            row.invalidAcceptance = true;
+            row.observation.fields += R"(,"invalid_first_acceptance":true)";
+        }
+    }
+    if (row.event == "input.motion") {
+        const auto speed = data.GetNamedNumber(L"speed_mps", 0.);
+        row.moving = present(L"command_id") && number(data, L"command_id") &&
+            data.GetNamedBoolean(L"connected", false) && !data.GetNamedBoolean(L"parking_brake", true) &&
+            std::abs(speed) > .02 && std::abs(speed) <= 5. / 3.6 && speed * data.GetNamedNumber(L"gear", 0.) > 0;
+    }
+    if ((row.control && row.event == "safety.parked") || row.accepted)
+        row.parked = data.GetNamedBoolean(L"connected", false) && data.GetNamedBoolean(L"parking_brake", false) &&
+            std::abs(data.GetNamedNumber(L"speed_mps", 1.)) <= .02;
+    if (row.event == "attempt.requested") {
+        if (present(L"job_id")) row.target.job = number(data, L"job_id");
+        row.observation.fields += typedFields(data, {L"job_id"}, {L"debug_recording"});
     }
     if (number(json, L"schema_version") != 1 || text(L"run_id") != run ||
         (row.process != "plugin" && row.process != "core") || !digits(row.instance) ||

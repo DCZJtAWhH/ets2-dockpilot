@@ -1,6 +1,57 @@
 param([string]$Bin)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $Bin
+$site = & .\host.exe parking_record
+if ($LASTEXITCODE) { throw 'multi-depot recording failed' }
+$env:LOCALAPPDATA = Join-Path $Bin $site
+Copy-Item -LiteralPath '.\dockpilot-replay.exe' -Destination $site
+$recordings = Get-ChildItem -LiteralPath "$env:LOCALAPPDATA\DockPilot\recordings" -Filter '*.dpr'
+$frames = foreach ($file in $recordings) {
+    & "$site\dockpilot-replay.exe" replay $file.BaseName | ConvertFrom-Json
+    if ($LASTEXITCODE) { throw 'catalog replay failed' }
+}
+if (!($frames | Where-Object { $_.world_version -eq 5 -and $_.world_reason -eq 'clear' })) {
+    throw 'replay did not load the recorded depot'
+}
+$run = Get-ChildItem "$env:LOCALAPPDATA\DockPilot\logs" -Directory | Select-Object -First 1
+$trace = & .\dockpilot-diag.exe export $run.Name | ConvertFrom-Json
+$blocked = $trace | Where-Object { $_.event -eq 'observation' -and $_.attempt_id -and
+    $_.data.world_reason -eq 'blocked' } | Select-Object -First 1
+if (!$blocked) { throw 'missing intrusion during recorded parking attempt' }
+$replayed = $frames | Where-Object { $_.recording_id -eq $blocked.recording_id -and
+    $_.observation_id -eq $blocked.data.observation_id }
+if (!$replayed -or $replayed.world_reason -ne 'blocked' -or $replayed.available_m -ne $blocked.data.available_m -or
+    $replayed.required_m -ne $blocked.data.required_m) {
+    throw 'replay changed stopping clearance or failed to reproduce the intrusion'
+}
+$next = $trace | Where-Object { $_.event -eq 'observation' -and $_.data.world_version -eq 1 -and
+    $_.data.frame_us } | Select-Object -First 1
+if (!$next -or $next.data.observation_id -le 1 -or $recordings.Count -lt 2) {
+    throw 'missing second depot recording'
+}
+$match = $frames | Where-Object { $_.recording_id -eq $next.recording_id -and
+    $_.observation_id -eq $next.data.observation_id }
+if (!$match -or $match.frame_us -ne $next.data.frame_us) { throw 'wrong frame after recording split' }
+if ($match.required_m -ne $next.data.required_m -or $match.available_m -ne $next.data.available_m) {
+    throw 'replay of a manual frame changed clearance after exit'
+}
+& "$site\dockpilot-replay.exe" frame $next.recording_id $next.data.observation_id
+if ($LASTEXITCODE -or !(Test-Path "$($next.recording_id)-$($next.data.observation_id).png")) {
+    throw 'cannot extract logged observation from second depot'
+}
+foreach ($scenario in 'parking_slow_frame','parking_slow_start') {
+    $slow = & .\host.exe $scenario
+    if ($LASTEXITCODE) { throw "missed brake handover or player takeover in $scenario" }
+    $env:LOCALAPPDATA = Join-Path $Bin $slow
+    $run = Get-ChildItem "$env:LOCALAPPDATA\DockPilot\logs" -Directory | Select-Object -First 1
+    $trace = & .\dockpilot-diag.exe export $run.Name | ConvertFrom-Json
+    $suspended = @($trace | Where-Object event -eq 'recording.suspended')
+    $exit = $trace | Where-Object event -eq 'takeover.player'
+    if ($LASTEXITCODE -or $suspended.Count -ne 1 -or $suspended[0].reason_code -ne 'LOW_RATE' -or
+        !$exit.attempt_id -or $suspended[0].attempt_id -ne $exit.attempt_id -or $suspended[0].mono_us -gt $exit.mono_us) {
+        throw "a telemetry gap in $scenario did not suspend recording before exit"
+    }
+}
 $root = & .\host.exe record
 if ($LASTEXITCODE) { throw 'record host failed' }
 $env:LOCALAPPDATA = Join-Path $Bin $root
@@ -41,6 +92,26 @@ if ($LASTEXITCODE) { throw 'synthetic recording failed' }
 $env:LOCALAPPDATA = Join-Path $Bin $images
 $tool = Join-Path $Bin 'dockpilot-replay.exe'
 Set-Location -LiteralPath $env:LOCALAPPDATA
+# The first observation contains one sample. Recreate its original M2 layout
+# with a 296-byte telemetry record, before rig geometry was appended.
+$bytes = [IO.File]::ReadAllBytes((Resolve-Path 'DockPilot\recordings\42.dpr').Path)
+$stride = [BitConverter]::ToUInt32($bytes, 4)
+$sampleStart = 40 + 8 + 16 # DPR4 header, command window, observation time and sample count
+$tail = $sampleStart + $stride
+$lengthOffset = $tail + 56 + 8 # original observation and frame timestamp
+$end = $lengthOffset + 8 + [BitConverter]::ToUInt64($bytes, $lengthOffset) - 1
+[BitConverter]::GetBytes([uint32]0x31525044).CopyTo($bytes, 0)
+[BitConverter]::GetBytes([uint32]296).CopyTo($bytes, 4)
+$legacy = $bytes[0..23] + $bytes[48..($sampleStart + 296 - 1)] + $bytes[$tail..$end]
+[IO.File]::WriteAllBytes((Join-Path $env:LOCALAPPDATA 'DockPilot\recordings\43.dpr'), $legacy)
+$first = & $tool replay 43 | ConvertFrom-Json
+if ($LASTEXITCODE -or $first.captured_us -ne 10000 -or $first.truck_x_m -ne 12 -or $first.candidates -ne 1) {
+    throw 'lost legacy M2 telemetry or marker'
+}
+[BitConverter]::GetBytes([uint32]295).CopyTo($legacy, 4)
+[IO.File]::WriteAllBytes((Join-Path $env:LOCALAPPDATA 'DockPilot\recordings\43.dpr'), $legacy)
+& $tool replay 43 | Out-Null
+if (!$LASTEXITCODE) { throw 'unknown telemetry size accepted' }
 & $tool frame 42 2
 if ($LASTEXITCODE -or !(Test-Path '42-2.png')) { throw 'image extraction failed' }
 & $tool frame 42 2
@@ -52,6 +123,13 @@ if ($LASTEXITCODE -or !$rows[1].accepted -or $rows[2].visual_reason -ne 'ambiguo
 if ($rows[5].visual_reason -ne 'old_prompt' -or $rows[5].accepted -or $rows[5].job_id -ne 3 -or
     $rows[6].prompt -ne 'none' -or $rows[6].accepted -or $rows[7].visual_reason -ne 'no_marker') {
     throw 'task change, prompt disappearance or occlusion was lost'
+}
+$profile = 'DockPilot\profile\profile.txt'
+$settings = Get-Content -Raw -LiteralPath $profile
+foreach ($version in '0', '-1', 'unknown', '1.2') {
+    Set-Content -LiteralPath $profile -Encoding Ascii -Value ($settings + $version)
+    & $tool replay 42 | Out-Null
+    if (!$LASTEXITCODE) { throw "invalid calibration version accepted: $version" }
 }
 Rename-Item -LiteralPath 'DockPilot\profile\profile.txt' -NewName 'old.txt'
 $again = @(& $tool replay 42 | ConvertFrom-Json)

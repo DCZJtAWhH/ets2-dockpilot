@@ -17,8 +17,10 @@ add_custom_target(opencv_runtime ALL
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
     "$<TARGET_FILE:opencv_world>" "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/")
 install(FILES "$<TARGET_FILE:opencv_world>" DESTINATION .)
+install(FILES calibration/catalog.txt DESTINATION calibration)
 
 add_library(dockpilot SHARED src/plugin.cpp src/plugin.def)
+target_link_libraries(dockpilot PRIVATE gdi32 user32)
 add_executable(dockpilot-core WIN32 src/core.cpp src/monitor.cpp)
 add_executable(dockpilot-diag src/diag.cpp)
 target_link_libraries(dockpilot-core PRIVATE windowsapp opencv_world d3d11)
@@ -31,9 +33,37 @@ install(TARGETS dockpilot dockpilot-core dockpilot-diag dockpilot-replay RUNTIME
 
 include(CTest)
 if(BUILD_TESTING)
+    add_test(NAME package COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
+        -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/package.ps1" "${CMAKE_CURRENT_BINARY_DIR}" CONFIGURATIONS Release)
+    add_test(NAME report COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
+        -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/report.ps1" "$<TARGET_FILE_DIR:dockpilot-diag>")
+    add_executable(simulation_test tests/simulation.cpp)
+    target_link_libraries(simulation_test PRIVATE opencv_world)
+    add_dependencies(simulation_test opencv_runtime)
+    add_test(NAME simulation COMMAND simulation_test)
+    add_test(NAME simulation_export COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
+        -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/simulation.ps1" "$<TARGET_FILE_DIR:simulation_test>")
+    add_test(NAME parking_export COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
+        -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/parking.ps1" "$<TARGET_FILE_DIR:host>")
+    add_test(NAME simulation_placements COMMAND simulation_test placements)
+    add_test(NAME simulation_blind COMMAND simulation_test blind)
+    add_test(NAME simulation_saturation COMMAND simulation_test saturation)
+    add_test(NAME simulation_invalid COMMAND simulation_test invalid)
+    add_test(NAME simulation_deviation COMMAND simulation_test deviation)
+    add_test(NAME simulation_stuck COMMAND simulation_test stuck)
+    add_test(NAME simulation_obstacle COMMAND simulation_test obstacle)
+    add_executable(world_test tests/world.cpp)
+    target_link_libraries(world_test PRIVATE opencv_world)
+    add_dependencies(world_test opencv_runtime)
+    add_test(NAME world COMMAND world_test)
     add_executable(course_test tests/course.cpp)
     add_test(NAME course COMMAND course_test)
     add_library(simulated SHARED src/plugin.cpp src/plugin.def)
+    target_link_libraries(simulated PRIVATE gdi32 user32)
+    add_executable(display_test tests/display.cpp)
+    target_compile_definitions(display_test PRIVATE DOCKPILOT_FAKE_KEYS)
+    target_link_libraries(display_test PRIVATE gdi32 user32)
+    add_test(NAME display COMMAND display_test)
     target_compile_definitions(simulated PRIVATE DOCKPILOT_FAKE_KEYS)
     add_executable(guard_test tests/guard.cpp)
     add_test(NAME guard COMMAND guard_test)
@@ -51,9 +81,20 @@ if(BUILD_TESTING)
     add_test(NAME slow_disk COMMAND log_test)
     set_tests_properties(slow_disk PROPERTIES TIMEOUT 10)
     add_executable(peer tests/peer.cpp)
-    add_executable(host tests/host.cpp)
+    add_executable(host tests/host.cpp tests/host.rc)
+    target_link_libraries(host PRIVATE opencv_world)
+    add_dependencies(host opencv_runtime)
+    add_executable(parking-core WIN32 src/core.cpp src/monitor.cpp)
+    target_compile_definitions(parking-core PRIVATE DOCKPILOT_FAKE_CAPTURE)
+    target_include_directories(parking-core PRIVATE tests)
+    target_link_libraries(parking-core PRIVATE windowsapp opencv_world)
+    add_dependencies(parking-core opencv_runtime)
     foreach(scenario telemetry no_frames unwritable probe timeout version disconnect missing crash lifecycle
-                     bindings takeover interruption exercise duplicate)
+                     bindings takeover interruption exercise duplicate parking_reject parking_unverified parking_complete
+                     parking_camera parking_exit parking_lost parking_unrecognized parking_blind parking_blocked
+                     parking_contact parking_post_contact parking_lost_prompt parking_old parking_catalog parking_preload
+                     parking_low_rate parking_changed parking_build parking_unwritable parking_early_prompt
+                     parking_intrusion)
         add_test(NAME ${scenario} COMMAND host ${scenario})
         set_tests_properties(${scenario} PROPERTIES TIMEOUT 20 WORKING_DIRECTORY "$<TARGET_FILE_DIR:host>")
     endforeach()

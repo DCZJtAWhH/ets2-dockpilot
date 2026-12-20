@@ -7,6 +7,8 @@ namespace dp {
 class Exchange {
     mutable std::mutex mutex;
     Id peer{}, attempt{}, grant{};
+    bool parking{}, released{};
+    Countdown countdown{};
     Id sampledPeer{}, authorizedPeer{};
     Command pending{};
     Log* journal{};
@@ -64,16 +66,22 @@ public:
         reject(pending, attempt, "CORE_LOST");
         peer = instance;
         attempt = grant = 0;
+        parking = released = false;
+        countdown = {};
         pending = {};
     }
     void request(Message& message) {
         std::lock_guard lock(mutex);
         message.attempt = attempt;
-        message.testAuthorization = grant;
+        message.testAuthorization = parking ? 0 : grant;
+        message.authorization = parking ? grant : 0;
+        message.released = parking && grant && released;
+        message.countdown = countdown;
     }
     bool offer(const Message& request, const Command& command) {
         std::lock_guard lock(mutex);
-        if (peer != request.instance || !grant || grant != request.testAuthorization) {
+        if (peer != request.instance || !attempt || request.attempt != attempt ||
+            grant != (parking ? request.authorization : request.testAuthorization)) {
             reject(command, request.attempt, "REVOKED");
             return true;
         }
@@ -90,15 +98,19 @@ public:
         sampledPeer = peer;
         return {peer, std::exchange(pending, {})};
     }
-    void publish(Id instance, Id id, Id authorization) {
+    void publish(Id instance, Id id, Id authorization, bool formal = false, bool brakeVerified = false,
+                 Countdown visible = {}) {
         std::lock_guard lock(mutex);
-        if (instance != peer) authorization = 0;
-        if (grant != authorization) {
+        if (instance != peer) id = authorization = 0;
+        if (grant != authorization || id != attempt) {
             reject(pending, attempt, "REVOKED");
             pending = {};
         }
         grant = authorization;
-        attempt = grant ? id : 0;
+        attempt = id;
+        parking = formal;
+        released = brakeVerified;
+        countdown = formal && authorization ? visible : Countdown{};
     }
 };
 }

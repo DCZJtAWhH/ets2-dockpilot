@@ -5,6 +5,49 @@
 
 namespace {
 using namespace dp;
+
+bool fresh(Id captured, Id logged) {
+    return captured && captured <= logged && logged - captured < Command::lifetimeUs;
+}
+
+// Only a completed attempt needs the full plugin handoff. Rejections and
+// historical observation-only recordings can lack a driving authorization.
+struct Completion {
+    static constexpr std::array<std::string_view, 7> order{
+        "attempt.requested", "authorization.granted", "input.motion", "safety.parked",
+        "authorization.revoked", "input.cleared", "attempt.finished"};
+    size_t next{};
+    std::string plugin;
+    std::string core;
+
+    bool accept(const Row& row) {
+        if (row.authorization && row.authorization != row.attempt) return false;
+        // The attempt ID is the start-key timestamp. Logging may follow the deadline.
+        // A pending capture can still carry this ID after the terminal event.
+        if ((row.accepted && next < order.size()) || row.event == "input.motion" || row.event == "safety.parked") {
+            if (row.captured < row.attempt ||
+                std::max(row.captured, row.frame) - row.attempt >= Command::parkingLimitUs) return false;
+        }
+        const bool step = std::ranges::find(order, row.event) != order.end();
+        if (row.process == "core") return !step && row.instance == core;
+        if (next == 0) {
+            if (row.event != order.front()) return false;
+            plugin = row.instance;
+            core = std::to_string(row.connection.peer);
+        }
+        if (!row.connection.peer || plugin.starts_with('0') || row.instance != plugin ||
+            std::to_string(row.connection.peer) != core) return false;
+        if (!step) return row.event != "observation";
+        const bool terminal = row.event == "authorization.revoked" || row.event == "input.cleared" ||
+                              row.event == "attempt.finished";
+        if (next == order.size() || row.event != order[next] ||
+            row.authorization != (next ? row.attempt : 0) ||
+            row.reason != (terminal ? "COMPLETED" : "")) return false;
+        ++next;
+        return true;
+    }
+};
+
 int timeline(std::string_view run, Id attempt) {
     std::vector<Row> rows;
     size_t gaps = 0;
@@ -27,17 +70,47 @@ int timeline(std::string_view run, Id attempt) {
     std::ranges::sort(rows, {}, [](auto& r) {
         return std::tie(r.mono, r.process, r.instance, r.seq);
     });
-    std::map<std::pair<std::string, std::string>, Id> previous;
+    std::map<std::pair<std::string, std::string>, const Row*> previous;
     std::set<std::string> peers;
-    struct Attempt { bool requested{}, finished{}, rejected{}, observed{}, test{}, granted{}, takeover{}; };
+    struct Attempt {
+        bool requested{}, finished{}, rejected{}, observed{}, test{}, takeover{}, parked{};
+        Id granted{}, motion{}, firstAcceptance{}, recognizedParked{};
+        std::optional<Id> reportedAcceptance;
+        std::string first, finalReason;
+        Row::Target target{};
+        Completion completion;
+        bool conflict{};
+
+        void observe(const Row& row) {
+            observed = !row.attempt && row.observation.recording;
+            if (!requested || finished) return;
+            if (row.promptConflict || (firstAcceptance && !row.accepted)) conflict = true;
+            if (row.accepted) {
+                if (!granted || !fresh(row.captured, row.mono) || row.frame < row.captured ||
+                    row.frame > row.mono || !row.clear) conflict = true;
+                // The plugin may log motion after the core logs a later sample.
+                if (!firstAcceptance || row.captured < firstAcceptance) firstAcceptance = row.captured;
+            }
+            recognizedParked = row.accepted && row.parked ? row.captured : 0;
+            // A view switch can leave the bay unknown during startup only.
+            const auto& next = row.target;
+            if (!next.bay && !granted) return;
+            if (!next.job || !next.world || !next.bay || (target.job && target.job != next.job) ||
+                (target.bay && target != next)) conflict = true;
+            target = next;
+        }
+    };
     std::map<Id, Attempt> attempts;
     std::set<std::string> openPlugins;
     for (const auto& row : rows) {
         auto& last = previous[{row.process, row.instance}];
-        if (row.seq <= last) continue;
-        if (row.seq != last + 1) ++gaps;
-        last = row.seq;
-        auto key = row.observation.recording ? row.observation.recording : row.attempt;
+        // Suppress identical copies only. Keep conflicting rows in the export so
+        // that a reused sequence cannot hide a revocation or a contradictory sample.
+        const bool regressed = last && row.seq <= last->seq;
+        if (regressed && row.seq == last->seq && row.encode(run) == last->encode(run)) continue;
+        if (row.seq != (last ? last->seq : 0) + 1) ++gaps;
+        if (!regressed) last = &row;
+        auto key = row.attempt ? row.attempt : row.observation.recording;
         if (attempt && key && key != attempt) continue;
         if (row.connection.peer) peers.insert(std::to_string(row.connection.peer));
         std::cout << row.encode(run);
@@ -45,18 +118,50 @@ int timeline(std::string_view run, Id attempt) {
         if (row.event == "plugin.stopped") openPlugins.erase(row.instance);
         if (!key) continue;
         auto& status = attempts[key];
+        if (row.attempt && (regressed || !status.completion.accept(row))) status.conflict = true;
+        if (row.warning() && status.first.empty()) status.first = row.reason;
         if (row.control) status.test = true;
-        if (row.event == "authorization.granted") status.granted = true;
+        if (row.process == "plugin" && row.event == "authorization.granted") {
+            if (!status.target.bay) status.conflict = true;
+            status.granted = row.mono;
+        }
         if (row.event == "takeover.player") status.takeover = true;
-        if (row.process == "core" && row.event == "observation") status.observed = true;
-        if (row.process == "plugin" && row.event == "attempt.requested") status.requested = true;
-        if (row.process == "plugin" && row.event == "attempt.finished") status.finished = true;
+        if (row.event == "input.motion") {
+            if (!row.moving || row.captured <= status.granted || !fresh(row.captured, row.mono))
+                status.conflict = true;
+            status.motion = row.captured;
+        }
+        if (row.process == "core" && row.event == "observation") status.observe(row);
+        if (row.invalidAcceptance) status.conflict = true;
+        if (row.reportedAcceptance) {
+            if (status.reportedAcceptance && status.reportedAcceptance != row.reportedAcceptance)
+                status.conflict = true;
+            status.reportedAcceptance = row.reportedAcceptance;
+        }
+        if (row.process == "plugin" && !status.finished && status.recognizedParked && row.parked &&
+            row.captured >= status.recognizedParked && row.captured <= row.mono &&
+            fresh(status.recognizedParked, row.mono))
+            status.parked = true;
+        if (row.process == "plugin" && row.event == "attempt.requested") {
+            status.requested = true;
+            status.target.job = row.target.job;
+        }
+        if (row.process == "plugin" && row.event == "attempt.finished") {
+            status.finished = true;
+            status.finalReason = row.reason;
+        }
         if (row.process == "core" && row.event == "attempt.rejected") status.rejected = true;
     }
     if (rows.empty() || (attempt && !attempts.contains(attempt))) return 2;
     size_t unknown = 0;
     for (auto& [id, status] : attempts) {
         if (status.observed && !status.requested) continue;
+        if (status.finalReason == "COMPLETED" &&
+            (!status.parked || !status.requested || status.takeover || status.rejected || status.conflict ||
+             status.firstAcceptance <= status.motion ||
+             (status.reportedAcceptance && *status.reportedAcceptance != status.firstAcceptance) ||
+             status.completion.next != Completion::order.size()))
+            status.finished = false;
         if (!status.finished) ++unknown;
         if (!status.finished || !status.requested || (!status.test && !status.rejected)) ++gaps;
     }
@@ -65,12 +170,14 @@ int timeline(std::string_view run, Id attempt) {
     for (auto& peer : peers)
         if (!previous.contains({"core", peer})) ++missing;
     gaps += missing;
+    const auto& status = attempts[attempt];
     auto outcome = !attempt ? "run" : unknown ? "unknown" :
-        attempts.at(attempt).observed ? "observed" : attempts.at(attempt).takeover ? "takeover" :
-        attempts.at(attempt).granted ? "incomplete" : "rejected";
+        status.observed && !status.requested ? "observed" : status.takeover ? "takeover" :
+        status.finalReason == "COMPLETED" ? "completed" : status.granted ? "incomplete" : "rejected";
+    auto code = [](const auto& value) { return value.empty() ? "null" : std::format("\"{}\"", value); };
     std::cout << std::format(
-        R"({{"schema_version":1,"run_id":"{}","event":"summary","gaps":{},"missing_instances":{},"unknown_attempts":{},"open_plugins":{},"result":"{}"}})" "\n",
-        run, gaps, missing, unknown, openPlugins.size(), outcome);
+        R"({{"schema_version":1,"run_id":"{}","event":"summary","gaps":{},"missing_instances":{},"unknown_attempts":{},"open_plugins":{},"result":"{}","first_anomaly":{},"final_reason":{}}})" "\n",
+        run, gaps, missing, unknown, openPlugins.size(), outcome, code(status.first), code(status.finalReason));
     return std::cout ? 0 : 1;
 }
 }

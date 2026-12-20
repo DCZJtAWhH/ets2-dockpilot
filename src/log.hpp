@@ -50,7 +50,15 @@ struct ControlData {
         const auto& t = sample;
         auto result = std::format(R"(,"authorization_id":{},"command_id":{},"captured_us":{})",
             value(authorization, authorization), value(command, command), value(t.captured, t.captured));
+        if (request.status.phase != Phase::idle)
+            result += std::format(R"(,"phase_id":{},"resume_seconds":{},"view":{},"requested_view":{})",
+                unsigned(request.status.phase), value(request.status.seconds, request.status.seconds),
+                value(request.status.view, request.status.view),
+                value(request.status.requestedView, request.status.requestedView));
+        if (request.status.firstAcceptance)
+            result += std::format(R"(,"first_acceptance_us":{})", request.status.firstAcceptance);
         if (!detailed || !t.captured) return result;
+        result += std::format(R"(,"connected":{})", value(t.has(coupling), !!t.connected));
         result += std::format(
             R"(,"speed_mps":{},"gear":{})"
             R"(,"steering":{},"brake":{},"throttle":{},"parking_brake":{})"
@@ -75,6 +83,18 @@ struct Row {
 
     ObservationData observation{};
     bool control{};
+    bool accepted{}, parked{}, promptConflict{}, clear{}, moving{};
+    Id authorization{}, captured{}, frame{};
+    std::optional<Id> reportedAcceptance{};
+    bool invalidAcceptance{};
+    struct Target {
+        Id job{}, world{}, bay{}, depot{}, rig{};
+        bool operator==(const Target&) const = default;
+    } target;
+    bool warning() const {
+        return !reason.empty() && reason != "COMPLETED" && reason != "ALIGNED" &&
+               reason != "RESUMING" && reason != "SUPERSEDED" && reason != "REVOKED";
+    }
     std::string encode(std::string_view run) const {
         auto optionalText = [](const std::string& text) {
             return text.empty() ? "null" : std::format("\"{}\"", text);
@@ -90,12 +110,13 @@ struct Row {
             run, process, instance, seq, optionalText(modVersion), protocol ? std::to_string(protocol) : "null",
             gameSdk ? std::to_string(gameSdk) : "null", optionalText(gameBuild),
             utc, mono, simulation ? std::to_string(*simulation) : "null", attempt ? std::to_string(attempt) : "null",
-            recording ? std::to_string(recording) : "null", reason.empty() ? "info" : "warning",
-            event, control ? "M3" : m2 ? "M2" : "M1", reason, dropped, peak, failures, connection.fields(), fields);
+            recording ? std::to_string(recording) : "null", warning() ? "warning" : "info",
+            event, event == "maneuver" ? "M5" : control ? "M3" : m2 ? "M2" : "M1",
+            reason, dropped, peak, failures, connection.fields(), fields);
     }
 };
 
-// Executed only by the plugin's log writer. The SDK version is separate
+// Executed only by plugin workers. The SDK version is separate
 // from the product version stored in the host executable.
 inline std::string gameVersion() {
     std::vector<wchar_t> exe(32768);
@@ -122,7 +143,7 @@ struct Source {
 class Log {
     struct Event {
         const char* name;
-        const char* reason;
+        std::string reason;
         Id seq, attempt;
         Connection connection;
         ObservationData observation;
@@ -157,6 +178,11 @@ class Log {
             row.observation.fields = e.control->fields();
             if (e.control->sample.captured) row.observation.simulation = e.control->sample.sim;
         }
+        if (row.event == "attempt.requested") {
+            row.observation.fields += std::format(R"(,"debug_recording":{})", recording);
+            if (e.control && e.control->sample.job)
+                row.observation.fields += std::format(R"(,"job_id":{})", e.control->sample.job);
+        }
         return row.encode(std::to_string(source.run));
     }
 
@@ -165,7 +191,7 @@ class Log {
         for (;;) {
             changed.wait(lock, [&] { return stopping || !queue.empty(); });
             if (queue.empty()) return;
-            auto item = queue.front();
+            auto item = std::move(queue.front());
             queue.pop_front();
             auto lost = dropped, high = peak;
             for (;;) {

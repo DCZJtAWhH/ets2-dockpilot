@@ -1,9 +1,9 @@
 #pragma once
-#include "observation.hpp"
+#include "world.hpp"
 #include <format>
 
 namespace dp {
-inline std::string evidence(Id id, const Observation& obs, const Frame& f) {
+inline std::string evidence(Id id, const Observation& obs, const Frame& f, const Scene& scene) {
     const auto& t = obs.sample;
     auto value = [](bool known, auto v) { return known ? std::format("{}", v) : std::string("null"); };
     std::string fields = std::format(
@@ -18,6 +18,12 @@ inline std::string evidence(Id id, const Observation& obs, const Frame& f) {
         R"(,"subscribed":{},"available":{},"profile_version":{},"marker_threshold":{},"patch_threshold":{})",
         value(t.captured, t.subscribed), value(t.captured, t.available),
         value(obs.profileVersion, obs.profileVersion), markerThreshold, patchThreshold);
+    const auto& g = t.geometry;
+    fields += std::format(
+        R"(,"wheelbase_m":{},"hitch_m":{},"drawbar_m":{},"axle_z_m":{},"cargo_kg":{},"trailer_wheels":{})",
+        value(g.wheelbase > 0, g.wheelbase), value(g.wheelbase > 0, g.hitch),
+        value(g.drawbar > 0, g.drawbar), value(g.drawbar > 0, g.axleZ),
+        value(g.cargoKg >= 0, g.cargoKg), value(g.trailerWheels, g.trailerWheels));
     if (obs.rig) {
         const auto& r = *obs.rig;
         fields += std::format(
@@ -32,6 +38,20 @@ inline std::string evidence(Id id, const Observation& obs, const Frame& f) {
         value(obs.view, obs.view), value(obs.inspected, obs.candidates), value(obs.candidates, obs.score), obs.reason, obs.prompt, obs.accepted);
     if (obs.marker) fields += std::format(R"(,"marker_x_px":{},"marker_y_px":{},"marker_rad":{})",
         obs.marker->x, obs.marker->y, obs.marker->angle);
+    fields += std::format(
+        R"(,"world_version":{},"world_reason":"{}","target_id":{},"target_x_m":{},"target_y_m":{},"target_rad":{})"
+        R"(,"obstacles":{},"moving":{},"unknown_areas":{},"available_m":{},"required_m":{},"margin_m":{})",
+        value(scene.version, scene.version), scene.reason, value(scene.targetId, scene.targetId),
+        value(scene.targetId, scene.target.x), value(scene.targetId, scene.target.y), value(scene.targetId, scene.target.angle),
+        value(scene.targetId, scene.obstacles.size()), value(scene.targetId, scene.moving), value(scene.targetId, scene.unknown),
+        value(scene.targetId, scene.available), value(scene.targetId, scene.required), value(scene.targetId, scene.vehicle.margin));
+    fields += std::format(
+        R"(,"map_candidates":{},"position_limit_m":{},"heading_limit_rad":{},"position_error_m":{},"heading_error_rad":{})"
+        R"(,"safe_x_m":{},"safe_y_m":{},"safe_half_length_m":{},"safe_half_width_m":{})",
+        value(scene.matches.has_value(), scene.matches.value_or(0)), Scene::positionLimit, Scene::headingLimit,
+        value(scene.targetId, scene.positionError), value(scene.targetId, scene.headingError),
+        value(scene.targetId, scene.yard.center.x), value(scene.targetId, scene.yard.center.y),
+        value(scene.targetId, scene.yard.halfLength), value(scene.targetId, scene.yard.halfWidth));
     return fields;
 }
 }

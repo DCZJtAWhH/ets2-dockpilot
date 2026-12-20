@@ -9,21 +9,36 @@ namespace dp {
 struct Keyboard {
     static constexpr std::string_view defaultDriving = "65,68,87,37,39,38,16,17,32";
     int start{}, exit{};
-    std::array<int, 32> driving{}, brakes{};
+    std::array<int, 32> driving{}, brakes{}, views{};
     bool customDriving{};
 
-    Keys read(bool& focused) const {
+    static auto snapshot(bool& focused) {
 #ifdef DOCKPILOT_FAKE_KEYS
         char pressed[64]{};
         GetEnvironmentVariableA("SIM_KEYS", pressed, sizeof pressed);
         focused = pressed[0] != '-';
-        auto down = [&](int key) { return std::string_view(pressed).find(char(key)) != std::string_view::npos; };
+        return [pressed](int key) { return std::string_view(pressed).find(char(key)) != std::string_view::npos; };
 #else
         DWORD pid{};
         GetWindowThreadProcessId(GetForegroundWindow(), &pid);
         focused = pid == GetCurrentProcessId();
-        auto down = [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
+        return [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
 #endif
+    }
+
+    bool view() const {
+        bool focused{};
+        auto down = snapshot(focused);
+        if (!focused) return false;
+        for (int key : views) {
+            if (!key) break;
+            if (down(key)) return true;
+        }
+        return false;
+    }
+
+    Keys read(bool& focused) const {
+        auto down = snapshot(focused);
         if (!focused) return {};
         Keys keys{down(start), down(exit)};
         for (size_t i = 0; i < driving.size() && driving[i]; ++i) {
@@ -39,7 +54,7 @@ struct Keyboard {
         return keys;
     }
 
-    bool configure() {
+    bool configure(bool parking = false) {
         std::array<bool, 256> used{};
         auto parse = [&](const char* name, std::string_view defaults, int* keys, size_t count) {
             char buffer[128];
@@ -66,7 +81,8 @@ struct Keyboard {
         return parse("DOCKPILOT_START_KEY", "219", &start, 1) &&
                parse("DOCKPILOT_EXIT_KEY", "221", &exit, 1) &&
                parse("DOCKPILOT_DRIVING_KEYS", defaultDriving, driving.data(), driving.size()) &&
-               parse("DOCKPILOT_BRAKE_KEYS", "83,40", brakes.data(), brakes.size());
+               parse("DOCKPILOT_BRAKE_KEYS", "83,40", brakes.data(), brakes.size()) &&
+               (!parking || parse("DOCKPILOT_VIEW_KEYS", "49,50,51,52,53,54,55,56,57", views.data(), views.size()));
     }
 };
 }

@@ -70,24 +70,85 @@ class Sampler {
         }
     }
 
-    void configure(const scs_telemetry_configuration_t& cfg) {
-        if (std::string_view(cfg.id) == SCS_TELEMETRY_CONFIG_truck) {
-            // Vehicle-local +Z points backwards. The last axle is the rear axle on a 4x2.
+    void vehicle(const scs_named_value_t* attrs, bool truck) {
+        auto& g = current.geometry;
+        auto& id = truck ? g.truck : g.trailer;
+        id = {};
+        if (truck) {
+            g.wheelbase = g.hitch = 0;
             current.rearKnown = 0;
-            for (auto a = cfg.attributes; a->name; ++a) {
-                if (std::string_view(a->name) != SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_position ||
-                    a->value.type != SCS_VALUE_TYPE_fvector) continue;
-                auto z = a->value.value_fvector.z;
-                if (!std::isfinite(z)) continue;
-                if (!current.rearKnown || z > current.rearZ) current.rearZ = z;
-                current.rearKnown = 1;
-            }
+        } else {
+            g.trailerWheels = 0;
+            g.drawbar = g.axleZ = 0;
         }
-        if (std::string_view(cfg.id) != SCS_TELEMETRY_CONFIG_job) return;
+        struct Wheel { double z{}; bool present{}; int steer{-1}, powered{-1}; };
+        std::array<Wheel, 12> wheels{};
+        unsigned count{};
+        double hook{};
+        bool hitched{};
+        for (auto a = attrs; a->name; ++a) {
+            std::string_view name(a->name);
+            const auto& v = a->value;
+            if (name == SCS_TELEMETRY_CONFIG_ATTRIBUTE_id && v.type == SCS_VALUE_TYPE_string &&
+                v.value_string.value && strlen(v.value_string.value) < id.size())
+                strcpy_s(id.data(), id.size(), v.value_string.value);
+            if (name == SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_count && v.type == SCS_VALUE_TYPE_u32)
+                count = v.value_u32.value;
+            if (name == SCS_TELEMETRY_CONFIG_ATTRIBUTE_hook_position && v.type == SCS_VALUE_TYPE_fvector) {
+                hook = v.value_fvector.z;
+                hitched = std::isfinite(hook);
+            }
+            if (a->index >= wheels.size()) continue;
+            auto& wheel = wheels[a->index];
+            if (name == SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_position && v.type == SCS_VALUE_TYPE_fvector &&
+                std::isfinite(v.value_fvector.z)) {
+                wheel.z = v.value_fvector.z;
+                wheel.present = true;
+                if (truck && (!current.rearKnown || wheel.z > current.rearZ)) {
+                    current.rearZ = wheel.z;
+                    current.rearKnown = 1;
+                }
+            }
+            if (v.type != SCS_VALUE_TYPE_bool) continue;
+            if (name == SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_steerable) wheel.steer = v.value_bool.value;
+            if (name == SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_powered) wheel.powered = v.value_bool.value;
+        }
+        if (!hitched || !count || count > wheels.size() || count % 2 || (truck && count != 4)) return;
+        double sum{};
+        unsigned rear{};
+        for (unsigned i = 0; i < count; ++i) {
+            const auto& w = wheels[i];
+            if (!w.present) return;
+            bool driven = truck && std::abs(w.z - current.rearZ) < 0.02;
+            if (w.steer != int(truck && !driven) || (truck && w.powered != int(driven))) return;
+            rear += driven;
+            sum += w.z;
+        }
+        // In vehicle-local coordinates +Z points backwards. d is positive ahead of the axle.
+        if (truck && rear == 2) {
+            g.wheelbase = 2 * current.rearZ - sum / 2;
+            g.hitch = current.rearZ - hook;
+        } else if (!truck) {
+            g.axleZ = sum / count;
+            g.drawbar = g.axleZ - hook;
+            g.trailerWheels = count;
+        }
+    }
+
+    void configure(const scs_telemetry_configuration_t& cfg) {
+        std::string_view key(cfg.id);
+        if (key == SCS_TELEMETRY_CONFIG_truck) return vehicle(cfg.attributes, true);
+        if (key == SCS_TELEMETRY_CONFIG_trailer || key == "trailer.0") return vehicle(cfg.attributes, false);
+        if (key == "trailer.1") current.geometry.additionalTrailer = cfg.attributes->name != nullptr;
+        if (key != SCS_TELEMETRY_CONFIG_job) return;
+        current.geometry.cargoKg = -1;
         current.job = cfg.attributes->name ? ++jobSequence : 0;
         input.job = current.job;
         current.city = current.company = {};
         for (auto a = cfg.attributes; a->name; ++a) {
+            if (std::string_view(a->name) == SCS_TELEMETRY_CONFIG_ATTRIBUTE_cargo_mass &&
+                a->value.type == SCS_VALUE_TYPE_float && std::isfinite(a->value.value_float.value))
+                current.geometry.cargoKg = a->value.value_float.value;
             if (a->value.type != SCS_VALUE_TYPE_string) continue;
             auto name = std::string_view(a->name);
             auto id = a->value.value_string.value;

@@ -1,12 +1,46 @@
 #pragma once
 #include "telemetry.hpp"
+#include <algorithm>
 
 namespace dp {
+enum class Phase : uint32_t {
+    idle, checking, switching, ready, planning, adjusting, reversing,
+    waiting, resuming, accepted, incomplete, rejected, completed, takeover, player
+};
+
+struct Countdown {
+    static constexpr Id durationUs = 3000000;
+    Id round{}, shown{};
+    Id remaining(Id expected, Id now) const {
+        if (!expected || round != expected || shown < expected || now < shown) return durationUs;
+        return now - shown >= durationUs ? 0 : durationUs - (now - shown);
+    }
+    bool operator==(const Countdown&) const = default;
+};
+
+struct Status {
+    Phase phase{};
+    std::array<char, 32> reason{};
+    unsigned seconds{}, view{}, requestedView{};
+    double hard{}, reserve{};
+    Id parkedSample{}; // Telemetry aligned with a clear, recognized frame after parking.
+    Id firstAcceptance{}; // Aligned telemetry at the first recognized prompt, even if replies are superseded.
+    Id resumeRound{}; // First safe telemetry timestamp for this countdown.
+    bool operator==(const Status&) const = default;
+};
+
 struct Command {
+    static constexpr Id parkingLimitUs = 180000000;
+    static constexpr Id lifetimeUs = 160000;
+    static constexpr double lifetimeSeconds = double(lifetimeUs) / 1e6;
+    static constexpr Id motionExpiry(Id attempt, Id captured) {
+        return std::min(captured + lifetimeUs, attempt + parkingLimitUs);
+    }
     Id instance{}, authorization{}, seq{}, issued{}, expires{};
     int direction{}; // +1 drive, -1 reverse
     float steer{}, throttle{}, brake{};
     bool stop{};
+    Status status{};
     bool operator==(const Command&) const = default;
 };
 

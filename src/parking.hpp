@@ -1,0 +1,288 @@
+#pragma once
+#include "maneuver_log.hpp"
+#include "files.hpp"
+#include <fstream>
+#include <utility>
+
+namespace dp {
+// A world version binds one exact vehicle, site, view and control calibration.
+// Local developer files do not put a combination on the supported list.
+inline bool supported(const Telemetry& t, Id world, Id profile) {
+    struct Combination { std::string_view build; Id world, profile; };
+#ifdef DOCKPILOT_FAKE_CAPTURE
+    constexpr std::array<Combination, 2> verified{{{"1.62.0.65535", 1, 7}, {"1.62.0.65535", 5, 7}}};
+#else
+    constexpr std::array<Combination, 0> verified{};
+#endif
+    return std::ranges::any_of(verified, [&](auto c) {
+        return c.world == world && c.profile == profile && matchesCode(t.geometry.build, c.build);
+    });
+}
+
+inline std::optional<Response> parkingProfile(const fs::path& folder) {
+    std::ifstream file(folder / "parking.txt");
+    Id world{};
+    std::array<double, 5> wheel{};
+    double gain{};
+    if (!(file >> world >> wheel[0] >> wheel[1] >> wheel[2] >> wheel[3] >> wheel[4] >> gain) ||
+        !(file >> std::ws).eof()) return {};
+    return Response(world, wheel, gain);
+}
+
+class ParkingSession {
+    struct Work {
+        Id instance, attempt, observation, captured;
+        Telemetry sample;
+        Scene scene;
+        Response response;
+        ObservationData evidence;
+        fs::path folder;
+    };
+    struct Attempt {
+        Id id{}, instance{}, grant{}, target{}, world{}, observation{}, captured{}, controlled{};
+        Id logged{}, plan{}, segment{};
+        Id obstruction{};
+        Countdown countdown{};
+        Phase phase{};
+        std::string_view lastReason{};
+        bool released{};
+        Status status{};
+        std::optional<Work> pending;
+        struct Result { Decision decision; Work work; };
+        std::optional<Result> result;
+    } active;
+    Log& log;
+    std::mutex mutex;
+    std::condition_variable_any changed;
+    bool offline{};
+    std::jthread worker;
+
+    bool failed() const {
+        auto phase = active.status.phase;
+        return phase == Phase::incomplete || phase == Phase::rejected;
+    }
+    bool stopping() const { return failed() || active.status.phase == Phase::accepted; }
+    void stop(const char* reason) {
+        if (failed()) return;
+        auto& status = active.status;
+        status.phase = active.grant ? Phase::incomplete : Phase::rejected;
+        strcpy_s(status.reason.data(), status.reason.size(), reason);
+        active.result.reset();
+        active.pending.reset();
+        if (!active.grant) log.record("attempt.rejected", reason, active.id);
+    }
+    void compute(std::stop_token stopToken) {
+        std::optional<Maneuver> drive;
+        Id attempt{}, aligned{};
+        bool adjusted{};
+        while (!stopToken.stop_requested()) {
+            std::unique_lock lock(mutex);
+            if (!changed.wait(lock, stopToken, [&] {
+                return active.pending || (drive && active.grant != attempt);
+            })) return;
+            if (!active.pending) {
+                lock.unlock();
+                drive.reset();
+                attempt = 0;
+                continue;
+            }
+            auto work = std::move(*active.pending);
+            auto obstruction = std::exchange(active.obstruction, Id{});
+            auto countdown = active.countdown;
+            active.pending.reset();
+            lock.unlock();
+            if (attempt != work.attempt) {
+                attempt = work.attempt;
+                aligned = 0;
+                adjusted = false;
+                Search search;
+                std::ifstream cache(work.folder / (std::to_string(work.scene.targetId) + ".dps"),
+                                    std::ios::binary);
+                if (!search.load(work.scene, cache)) search.prepare(work.scene);
+                drive.emplace(work.response, std::move(search));
+            }
+            auto decision = drive->next(work.instance, attempt, 0, work.sample, work.scene,
+                                        double(monoUs() - work.captured) / 1e6, countdown, obstruction);
+            if (std::string_view(decision.reason) == "ALIGNED") {
+                if (!aligned) aligned = work.captured;
+                decision.command.stop = false;
+                if (work.captured - aligned >= 750000) {
+                    if (!adjusted && drive->refine(work.scene, work.sample)) {
+                        decision.reason = "REFINING";
+                        adjusted = true;
+                    } else {
+                        decision.command.stop = true;
+                        decision.reason = "NOT_RECOGNIZED";
+                    }
+                }
+            } else aligned = 0;
+            lock.lock();
+            if (active.grant != attempt || active.instance != work.instance || stopping()) continue;
+            if (decision.command.stop) {
+                stop(decision.reason);
+            } else if (active.observation != work.observation) {
+                // A slow search can only produce a hold. The next cycle must
+                // validate its route against the latest live occupancy.
+                continue;
+            } else {
+                auto& status = active.status;
+                std::string_view reason = decision.reason;
+                status.phase = reason == "BLOCKED" || reason == "ALIGNED" || reason == "UNCONFIRMED" ? Phase::waiting :
+                    reason == "RESUMING" ? Phase::resuming :
+                    decision.command.direction > 0 ? Phase::adjusting :
+                    decision.command.direction < 0 ? Phase::reversing : Phase::planning;
+                status.seconds = unsigned((decision.resumeUs + 999999) / 1000000);
+                status.resumeRound = decision.command.status.resumeRound;
+                strcpy_s(status.reason.data(), status.reason.size(), decision.reason);
+            }
+            active.result.emplace(decision, std::move(work));
+        }
+    }
+public:
+    explicit ParkingSession(Log& journal) : log(journal), worker([this](std::stop_token token) {
+        try { compute(token); }
+        catch (...) {
+            std::lock_guard lock(mutex);
+            offline = true;
+            if (active.id) stop("OBSERVER_ERROR");
+        }
+    }) {}
+
+    Id attempt() {
+        std::lock_guard lock(mutex);
+        return active.id;
+    }
+
+    // Pipe owner. Never wait on capture, cache reads, or the route search.
+    Command update(const Message& request) {
+        std::unique_lock lock(mutex);
+        auto id = request.testAuthorization ? 0 : request.attempt;
+        if (active.id != id) {
+            active = {};
+            active.id = id;
+            active.instance = request.instance;
+            active.status.phase = Phase::checking;
+            changed.notify_one();
+        }
+        if (!id) return {};
+        auto now = monoUs();
+        auto& status = active.status;
+        if (offline) stop("OBSERVER_ERROR");
+        if (now - id >= 4000000 && !active.target) stop("VIEW_LOST");
+        if (request.authorization && !active.grant) {
+            if (request.authorization != id || status.phase != Phase::ready) return {};
+            active.grant = id;
+            status.phase = Phase::planning;
+        }
+        if (request.authorization != active.grant) return {};
+        active.released = request.released;
+        active.countdown = request.countdown;
+        if (now - id >= Command::parkingLimitUs) stop("EXPIRED");
+        if (active.captured && now - active.captured >= Command::lifetimeUs) stop("VIEW_LOST");
+        Command command{request.instance, active.grant, request.seq, now, now + Command::lifetimeUs, 0, 0, 0, 1};
+        command.stop = active.grant && stopping();
+        command.status = status;
+        if (active.result) {
+            auto [d, work] = std::move(*active.result);
+            active.result.reset();
+            command.direction = d.command.direction;
+            command.steer = d.command.steer;
+            command.throttle = d.command.throttle;
+            command.brake = d.command.brake;
+            if (command.direction) command.expires = Command::motionExpiry(id, active.captured);
+            if (active.phase != status.phase || d.plan != active.plan || active.lastReason != d.reason ||
+                d.segment != active.segment || now - active.logged >= 500000) {
+                active.logged = now;
+                active.plan = d.plan;
+                active.segment = d.segment;
+                active.phase = status.phase;
+                active.lastReason = d.reason;
+                lock.unlock();
+                d.command = command;
+                if (!work.evidence.fields.empty())
+                    log.record("observation", "", id, {}, std::move(work.evidence));
+                recordManeuver(log, id, work.observation, d, work.sample, work.scene);
+                lock.lock();
+                if (command.direction && (active.observation != work.observation || stopping() ||
+                                          command.expires <= monoUs())) return {};
+            }
+        } else if (status.phase == Phase::adjusting || status.phase == Phase::reversing) {
+            return {}; // No new observation. Guard still enforces the original expiry.
+        }
+        return command;
+    }
+
+    // Vision owner. Only a new image and its aligned telemetry may release a hold.
+    void observe(Id id, Id seq, const Observation& obs, Id frame, Scene scene,
+                 const std::optional<Response>& response, unsigned view, ObservationData evidence,
+                 const fs::path& folder, const char* failure) {
+        std::lock_guard lock(mutex);
+        if (!id || id != active.id || failed()) return;
+        if (active.target && active.world != scene.version) return stop("TARGET_CHANGED");
+        if (!response) return stop(failure);
+        const auto& t = obs.sample;
+        if (t.captured >= id && !supported(t, scene.version, obs.profileVersion)) return stop("UNSUPPORTED");
+        if (active.target && !frame) return stop("VIEW_LOST");
+        if (frame < id || t.captured < id) return;
+        auto captured = std::min(frame, t.captured);
+        if (monoUs() - captured >= Command::lifetimeUs) return stop("VIEW_LOST");
+        auto& status = active.status;
+        status.view = obs.view;
+        if (!active.grant && !active.target && obs.view && view && obs.view != view &&
+            obs.inspected && obs.prompt == "none" && scene.reason == "unconfirmed") {
+            status.phase = Phase::switching;
+            status.requestedView = view;
+            return;
+        }
+        if (status.phase == Phase::switching && obs.reason == "view_changed") return;
+        if (!obs.inspected || obs.view != view) return stop("VIEW_LOST");
+        status.requestedView = 0;
+        if (!scene.targetId || (active.target && scene.targetId != active.target))
+            return stop("TARGET_CHANGED");
+        if (!response->validFor(scene)) return stop("INVALID_PROFILE");
+        if (!(scene.available > 0)) return stop("CONTACT_RISK");
+        active.captured = captured;
+        active.observation = seq;
+        active.result.reset();
+        if (!active.grant) {
+            if (obs.accepted) return stop("ALREADY_ACCEPTED");
+            if (obs.prompt == "acceptance") return stop("OLD_PROMPT");
+            if (scene.reason != "clear" || obs.prompt != "none" || std::abs(t.speedMps) > .02)
+                return stop("NOT_READY");
+            const auto& v = scene.vehicle;
+            const double curvature = std::tan(v.maxSteer) / v.wheelbase;
+            constexpr double inputDelay = Command::lifetimeSeconds, telemetryDelay = .15, speedLimit = 5. / 3.6;
+            status.reserve = (curvature + (1 + std::abs(v.hitch) * curvature) / v.drawbar) *
+                             (v.stopMetres + (inputDelay + telemetryDelay + v.lag) * speedLimit);
+            status.hard = v.hard;
+            status.phase = Phase::ready;
+            active.target = scene.targetId;
+            active.world = scene.version;
+            return;
+        }
+        if (obs.accepted && scene.reason == "clear") {
+            const bool parked = t.has(parkingBrake) && t.parked && std::abs(t.speedMps) <= .02;
+            if (parked && !atTarget(scene.rig, scene.target)) return stop("UNCONFIRMED");
+            status.phase = Phase::accepted;
+            if (!status.firstAcceptance) status.firstAcceptance = t.captured;
+            status.parkedSample = parked ? t.captured : 0;
+            status.reason = {};
+            active.pending.reset();
+            return;
+        }
+        if (status.phase == Phase::accepted || obs.prompt != "none") return stop("UNCONFIRMED");
+        if (scene.reason == "blocked") {
+            if (!active.obstruction) active.obstruction = t.captured;
+            active.pending.reset();
+            status.phase = Phase::waiting;
+            status.resumeRound = 0;
+            strcpy_s(status.reason.data(), status.reason.size(), "BLOCKED");
+        }
+        if (!active.released || active.controlled >= t.captured) return;
+        active.controlled = t.captured;
+        active.pending.emplace(Work{active.instance, id, seq, captured, t, std::move(scene),
+                                    *response, std::move(evidence), folder});
+        changed.notify_one();
+    }
+};
+}
