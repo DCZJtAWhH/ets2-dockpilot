@@ -118,8 +118,11 @@ inline void extractFrame(std::string_view recording, Id id, const std::vector<un
         || written != png.size()) throw std::runtime_error("cannot save frame");
 }
 
+using DecisionReview = std::function<std::string(Id, const Observation&, const Frame&, const Scene&)>;
+
 inline void replay(std::string_view recording, std::ostream& out, Id selected = 0,
-                   void (*precompute)(const fs::path&, const Scene&) = nullptr) {
+                   void (*precompute)(const fs::path&, const Scene&) = nullptr,
+                   DecisionReview (*decisions)(RecordingAttempt, Id, const fs::path&) = nullptr) {
     const Id extract = precompute ? 0 : selected;
     std::ifstream input(recordingPath(recording), std::ios::binary, _SH_DENYWR);
     input.exceptions(std::ios::badbit | std::ios::failbit);
@@ -129,8 +132,9 @@ inline void replay(std::string_view recording, std::ostream& out, Id selected = 
     static_assert(sizeof(Telemetry) >= m2Stride);
     Id recordedWorld{}, previousObservation{};
     std::string identity;
+    RecordingAttempt owner;
     if (header.version == Header::attemptVersion) {
-        auto owner = readRecord<RecordingAttempt>(input);
+        owner = readRecord<RecordingAttempt>(input);
         if (!owner.run || !owner.attempt) throw std::invalid_argument("missing attempt");
         identity = std::format(R"(,"run_id":"{}","attempt_id":{})", owner.run, owner.attempt);
     }
@@ -144,8 +148,10 @@ inline void replay(std::string_view recording, std::ostream& out, Id selected = 
         throw std::invalid_argument("wrong recording version");
     auto folder = recordedWorld ? calibrationRoot() / std::to_string(recordedWorld) : dataRoot() / "profile";
     auto calibration = extract ? Calibration{} : loadCalibration(folder);
-    if (precompute && (calibration.origin.x != header.origin.x || calibration.origin.z != header.origin.z))
+    if ((precompute || decisions) && (calibration.origin.x != header.origin.x || calibration.origin.z != header.origin.z))
         throw std::invalid_argument("recorded origin mismatch");
+    DecisionReview review;
+    if (decisions) review = decisions(owner, std::stoull(std::string(recording)), folder);
     Observer observer(header.origin, std::move(calibration.profile));
     auto world = extract ? WorldModel{} : loadWorld(header.origin, folder);
     Id id = previousObservation;
@@ -206,7 +212,8 @@ inline void replay(std::string_view recording, std::ostream& out, Id selected = 
                 R"(,"original_marker_x_px":{},"original_marker_y_px":{},"original_marker_rad":{})",
                 original.marker.x, original.marker.y, original.marker.angle) : "",
             header.origin.x, header.origin.z, t.rearKnown ? std::format("{}", t.rearZ) : "null",
-            raw(truckPose, t.truck), raw(trailerPose, t.trailer), evidence(id, obs, frame, scene));
+            raw(truckPose, t.truck), raw(trailerPose, t.trailer),
+            evidence(id, obs, frame, scene) + (review ? review(id, obs, frame, scene) : ""));
     }
     if (id == previousObservation || selected) throw std::invalid_argument("missing observation");
 }

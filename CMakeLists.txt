@@ -27,7 +27,7 @@ target_link_libraries(dockpilot-core PRIVATE windowsapp opencv_world d3d11)
 add_dependencies(dockpilot-core opencv_runtime)
 target_link_libraries(dockpilot-diag PRIVATE windowsapp)
 add_executable(dockpilot-replay src/replay.cpp)
-target_link_libraries(dockpilot-replay PRIVATE opencv_world)
+target_link_libraries(dockpilot-replay PRIVATE windowsapp opencv_world)
 add_dependencies(dockpilot-replay opencv_runtime)
 install(TARGETS dockpilot dockpilot-core dockpilot-diag dockpilot-replay RUNTIME DESTINATION .)
 
