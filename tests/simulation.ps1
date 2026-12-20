@@ -29,3 +29,30 @@ if ($LASTEXITCODE -or $origin.Count -ne 1 -or $moves.Count -ne 1 -or
     $move.plan_truck_x_m -ne 14.6 -or $move.plan_trailer_x_m -ne 8) {
     throw 'Tracking lost the original planning pose or invented a command for the superseded hold'
 }
+
+$command = & "$Bin/simulation_test.exe" superseded replan
+if ($LASTEXITCODE) { throw 'Could not replan between polls' }
+$trace = & "$Bin/dockpilot-diag.exe" export 19 | ConvertFrom-Json
+$plans = @($trace | Where-Object event -eq 'plan')
+$moves = @($trace | Where-Object event -eq 'maneuver')
+if ($LASTEXITCODE -or $plans.Count -ne 2 -or $moves.Count -ne 1 -or
+    $moves[0].data.command_id -ne $command -or $moves[0].data.plan_id -ne 2 -or
+    $plans[0].data.plan_trailer_x_m -ne 8 -or $plans[1].data.plan_trailer_x_m -ne 7.95) {
+    throw 'Expected both plan starts and only the second hold to have a command'
+}
+foreach ($index in 1,2) {
+    $plan = $plans[$index - 1]
+    $data = $plan.data
+    if ($plan.stage -ne 'M5' -or $data.authorization_id -ne $plan.attempt_id -or
+        $data.plan_id -ne $index -or $data.plan_observation_id -ne 2 * $index -or
+        $data.target_id -ne 1 -or $data.search_stage -lt 1 -or $data.nodes -lt 1 -or $data.planning_us -lt 1 -or
+        $null -ne $data.command_id -or $null -ne $data.issued_us) {
+        throw 'Missing search evidence or invented command for a plan'
+    }
+}
+& "$Bin/dockpilot-diag.exe" export 19 $trace[0].attempt_id |
+    Set-Content -LiteralPath "$env:LOCALAPPDATA/replan.jsonl" -Encoding Ascii
+$group = (& "$PSScriptRoot/../tools/report.ps1" -Exports $env:LOCALAPPDATA | ConvertFrom-Json).groups[0]
+if ($group.planning_us.count -ne 2 -or $group.replans.max -ne 1 -or $null -ne $group.observation_to_apply_us) {
+    throw 'Expected one timing per plan and one replan before the first poll'
+}

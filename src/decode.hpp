@@ -104,7 +104,7 @@ inline Row decode(std::string_view line, std::string_view run) {
         "self_check.passed", "self_check.failed", "attempt.requested", "attempt.rejected",
         "attempt.finished", "attempt.interrupted", "observation", "observation.failed", "recording.failed",
         "profile.invalid", "profile.loaded", "profile.released", "recording.suspended", "control.request", "maneuver",
-        "authorization.granted", "authorization.revoked",
+        "plan", "authorization.granted", "authorization.revoked",
         "brake.handover", "brake.released", "input.applied", "input.rejected", "input.feedback", "input.motion",
         "input.cleared", "takeover.requested", "takeover.player", "safety.brake_requested",
         "safety.stopped", "safety.parked", "safety.last_input", "safety.last_feedback", "bindings.checked"};
@@ -155,7 +155,7 @@ inline Row decode(std::string_view line, std::string_view run) {
     if (json.GetNamedValue(L"attempt_id").ValueType() != winrt::Windows::Data::Json::JsonValueType::Null)
         row.attempt = number(json, L"attempt_id");
     row.control = data.HasKey(L"authorization_id");
-    if (row.event != "maneuver" && present(L"authorization_id")) row.authorization = number(data, L"authorization_id");
+    if (!row.maneuverEvidence() && present(L"authorization_id")) row.authorization = number(data, L"authorization_id");
     if (row.event == "observation" || row.control) {
         if (json.GetNamedValue(L"sim_time").ValueType() != winrt::Windows::Data::Json::JsonValueType::Null)
             row.observation.simulation = number(json, L"sim_time");
@@ -165,7 +165,7 @@ inline Row decode(std::string_view line, std::string_view run) {
         row.observation.recording = number(json, L"recording_id");
     if (row.event == "recording.failed") {
         row.observation.fields = typedFields(data, {L"observation_id"}, {});
-    } else if (row.event == "maneuver") {
+    } else if (row.maneuverEvidence()) {
         // Do not drop a contradictory decision when a supplied ID is malformed.
         auto identity = [&](const wchar_t* key, Id& id) {
             if (!data.HasKey(key)) return;
