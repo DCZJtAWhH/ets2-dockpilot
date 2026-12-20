@@ -10,13 +10,13 @@ struct Decision {
     SearchStats search{};
     std::optional<Feedback> tracking{};
     Id plan{}, elapsedUs{}, changes{}, segment{}, retries{};
-    Id saturationUs{}, remainingUs{}, resumeUs{};
+    Id saturationUs{}, remainingUs{}, resumeUs{}, blockedSince{};
     double ageSeconds{};
 };
 
 class Maneuver {
     using Clock = std::chrono::steady_clock;
-    static constexpr Id timeLimit = Command::parkingLimitUs, waitLimit = 15000000;
+    static constexpr Id timeLimit = Command::parkingLimitUs, waitLimit = Countdown::waitLimitUs;
     struct Tick {
         Command hold;
         const Telemetry& t;
@@ -95,14 +95,15 @@ class Maneuver {
         braking = false;
     }
 
-    Decision makePlan(const Tick& tick, Id remaining) {
+    Decision makePlan(const Tick& tick, Id remaining, Id waitRemaining) {
         const auto& scene = tick.scene;
         const bool pull = std::abs(scene.rig.articulation) >= scene.vehicle.recoverable ||
             (recovery && std::string_view(recovery) == "PULL_REQUIRED");
         const auto start = Clock::now();
-        const auto deadline = std::min(start + std::chrono::seconds(4),
-                                       tick.started + std::chrono::microseconds(remaining));
-        if (start >= deadline) return tick.finish("EXPIRED");
+        const auto budget = tick.started + std::chrono::microseconds(std::min(remaining, waitRemaining));
+        const auto deadline = std::min(start + std::chrono::seconds(4), budget);
+        const auto timeout = waitRemaining < remaining ? "BLOCKED" : "EXPIRED";
+        if (start >= budget) return tick.finish(timeout);
         ++plan;
         segment = 0;
         startSegment();
@@ -110,6 +111,7 @@ class Maneuver {
         const auto end = Clock::now();
         elapsed = std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
         plannedLastTick = true;
+        if (end >= budget) return tick.finish(timeout);
         if (route.segments.empty() || end >= deadline) {
             if (blocked) return wait(tick);
             return tick.finish(end >= deadline ? "PLAN_TIMEOUT" : "NO_SAFE_PLAN");
@@ -182,7 +184,7 @@ class Maneuver {
         });
     }
 
-    Decision decide(const Tick& tick, Id remaining) {
+    Decision decide(const Tick& tick, Id remaining, Id ageUs) {
         const auto& scene = tick.scene;
         const auto& t = tick.t;
         if (!remaining) return tick.finish("EXPIRED");
@@ -196,7 +198,12 @@ class Maneuver {
         if (!target || (scene.reason != "clear" && scene.reason != "blocked")) return tick.finish("UNCONFIRMED");
         if (!response.validFor(scene)) return tick.finish("INVALID_PROFILE");
         if (!(std::abs(scene.rig.articulation) < scene.vehicle.hard)) return tick.finish("FOLD_LIMIT");
-        if (blocked && t.captured - blocked >= waitLimit) return tick.finish("BLOCKED");
+        Id waitRemaining = remaining;
+        if (blocked) {
+            const auto waiting = t.captured - blocked;
+            if (waiting >= waitLimit || ageUs >= waitLimit - waiting) return tick.finish("BLOCKED");
+            waitRemaining = waitLimit - waiting - ageUs;
+        }
         const bool safe = scene.reason == "clear" &&
             clearance(scene, scene.rig) > stoppingDistance(scene.vehicle, t.speedMps, tick.age);
         if (!last && (!safe || !tick.stopped())) return tick.finish("NOT_READY");
@@ -205,7 +212,7 @@ class Maneuver {
         if (route.segments.empty() || (blocked && !prepared)) {
             if (!tick.stopped()) return brake(tick, "UNCONFIRMED");
             if (atTarget(scene.rig, scene.target)) return tick.finish("ALIGNED");
-            return makePlan(tick, remaining);
+            return makePlan(tick, remaining, waitRemaining);
         }
         if (prepared && !profile(route, scene, tick.age)) return wait(tick);
         if (blocked) {
@@ -213,10 +220,12 @@ class Maneuver {
             // Require a new, safe scene captured after the full visible notice.
             // Never advance tracking while a display acknowledgement is pending.
             if (tick.countdown.remaining(resumeRound, t.captured)) return {tick.hold, "RESUMING"};
-            blocked = 0;
         }
         prepared = false;
-        return follow(tick);
+        auto decision = follow(tick);
+        // The final sweep may have found a new obstruction and cancelled this round.
+        if (decision.command.direction && resumeRound) blocked = 0;
+        return decision;
     }
 
 public:
@@ -254,11 +263,11 @@ public:
         if (lastObstruction) obstructed(lastObstruction);
         const auto now = t.captured;
         const bool validAge = age >= 0 && age <= .2;
-        Id remaining{};
+        Id remaining{}, ageUs{};
         if (validAge && now >= authorization && now - authorization < timeLimit) {
             // Round fractional microseconds up, but preserve whole microseconds
             // that passed through double(us) / 1e6 in the observation worker.
-            auto ageUs = static_cast<Id>(age * 1e6);
+            ageUs = static_cast<Id>(age * 1e6);
             if (double(ageUs) / 1e6 < age) ++ageUs;
             const auto atCapture = timeLimit - (now - authorization);
             if (atCapture > ageUs) remaining = atCapture - ageUs;
@@ -266,8 +275,10 @@ public:
         Command hold{instance, authorization, seq, now, now + Command::lifetimeUs, 0, 0, 0, 1};
         feedback.reset();
         Tick tick{hold, t, scene, age, std::min(.16, double(now - last) / 1e6), countdown, started};
-        auto result = validAge ? decide(tick, remaining) : tick.finish("STALE_TELEMETRY");
-        if (result.command.direction) result.command.expires = Command::motionExpiry(authorization, now);
+        const auto waitUntil = blocked ? blocked + waitLimit : 0;
+        auto result = validAge ? decide(tick, remaining, ageUs) : tick.finish("STALE_TELEMETRY");
+        if (result.command.direction)
+            result.command.expires = Command::motionExpiry(authorization, now, waitUntil);
         last = now;
         result.plan = plan;
         result.elapsedUs = elapsed;
@@ -278,6 +289,7 @@ public:
         result.tracking = feedback;
         result.saturationUs = saturated && now >= saturated ? now - saturated : 0;
         result.remainingUs = remaining;
+        result.blockedSince = blocked;
         result.command.status.resumeRound = resumeRound;
         if (blocked && resumeRound) result.resumeUs = countdown.remaining(resumeRound, now);
         result.ageSeconds = age;

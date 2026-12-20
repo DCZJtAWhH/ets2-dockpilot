@@ -41,7 +41,7 @@ class ParkingSession {
     struct Attempt {
         Id id{}, instance{}, grant{}, target{}, world{}, observation{}, captured{}, controlled{};
         Id logged{}, plan{}, segment{};
-        Id obstruction{};
+        Id obstruction{}, waitUntil{};
         Countdown countdown{};
         Phase phase{};
         std::string_view lastReason{};
@@ -50,6 +50,10 @@ class ParkingSession {
         std::optional<Work> pending;
         struct Result { Decision decision; Work work; };
         std::optional<Result> result;
+        void blocked(Id capturedAt) {
+            const auto deadline = capturedAt + Countdown::waitLimitUs;
+            if (!waitUntil || deadline < waitUntil) waitUntil = deadline;
+        }
     } active;
     Log& log;
     std::mutex mutex;
@@ -118,6 +122,7 @@ class ParkingSession {
             } else aligned = 0;
             lock.lock();
             if (active.grant != attempt || active.instance != work.instance || stopping()) continue;
+            if (decision.blockedSince) active.blocked(decision.blockedSince);
             if (decision.command.stop) {
                 stop(decision.reason);
             } else if (active.observation != work.observation) {
@@ -178,6 +183,9 @@ public:
         active.released = request.released;
         active.countdown = request.countdown;
         if (now - id >= Command::parkingLimitUs) stop("EXPIRED");
+        // The driver may still be holding the brake, or a search may be running.
+        if (active.waitUntil && now >= active.waitUntil) stop("BLOCKED");
+        if (status.phase == Phase::accepted) active.waitUntil = 0;
         if (active.captured && now - active.captured >= Command::lifetimeUs) stop("VIEW_LOST");
         Command command{request.instance, active.grant, request.seq, now, now + Command::lifetimeUs, 0, 0, 0, 1};
         command.stop = active.grant && stopping();
@@ -189,7 +197,7 @@ public:
             command.steer = d.command.steer;
             command.throttle = d.command.throttle;
             command.brake = d.command.brake;
-            if (command.direction) command.expires = Command::motionExpiry(id, active.captured);
+            if (command.direction) command.expires = Command::motionExpiry(id, active.captured, active.waitUntil);
             if (active.phase != status.phase || d.plan != active.plan || active.lastReason != d.reason ||
                 d.segment != active.segment || now - active.logged >= 500000) {
                 active.logged = now;
@@ -206,6 +214,7 @@ public:
                 if (command.direction && (active.observation != work.observation || stopping() ||
                                           command.expires <= monoUs())) return {};
             }
+            if (command.direction && !d.blockedSince) active.waitUntil = 0;
         } else if (status.phase == Phase::adjusting || status.phase == Phase::reversing) {
             return {}; // No new observation. Guard still enforces the original expiry.
         }
@@ -272,6 +281,7 @@ public:
         }
         if (status.phase == Phase::accepted || obs.prompt != "none") return stop("UNCONFIRMED");
         if (scene.reason == "blocked") {
+            active.blocked(t.captured);
             if (!active.obstruction) active.obstruction = t.captured;
             active.pending.reset();
             status.phase = Phase::waiting;
