@@ -167,15 +167,17 @@ function Read-Attempt($File) {
                     $parked.data.captured_us -le $parked.mono_us -and
                     $parked.mono_us - $obs.data.captured_us -lt $lifetimeUs
             }
-            # A view switch can precede target acquisition. From the grant onward every frame must agree.
-            if ($obs.data.target_id -or $obs.mono_us -ge $grant.mono_us) {
+            # Only a pre-grant view switch can hide a known target or profile.
+            $switching = !$obs.data.target_id -and $obs.mono_us -lt $grant.mono_us
+            if (!$switching) {
                 foreach ($key in 'job_id','target_id','world_version') {
                     if ($obs.data.$key -notmatch '^[1-9]\d*$') { $valid = $false }
                 }
                 if ($obs.mono_us -lt $grant.mono_us) { $targetBeforeGrant = $true }
             }
             foreach ($key in 'job_id','target_id','world_version','depot_id','rig_id') {
-                if ($obs.data.$key -and $obs.data.$key -ne $accepted.data.$key) { $valid = $false }
+                if (!$obs.data.$key -and ($switching -or !$accepted.data.$key)) { continue }
+                if ($obs.data.$key -ne $accepted.data.$key) { $valid = $false }
             }
         }
         foreach ($control in $events) {
