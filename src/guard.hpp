@@ -169,6 +169,9 @@ class Guard {
         else if (now - braking >= 3000000) alert("UNCONFIRMED", report);
         return out;
     }
+    static bool blocked(const Status& state) {
+        return state.phase == Phase::waiting && std::string_view(state.reason.data()) == "BLOCKED";
+    }
     void updateCountdown(const Status& state) {
         if (state.phase == Phase::resuming) {
             awaitingResume = true;
@@ -179,8 +182,7 @@ class Guard {
             return;
         }
         notice = {};
-        if (state.phase == Phase::waiting && std::string_view(state.reason.data()) == "BLOCKED")
-            awaitingResume = true;
+        if (blocked(state)) awaitingResume = true;
         if (state.phase == Phase::adjusting || state.phase == Phase::reversing)
             awaitingResume = false;
     }
@@ -267,7 +269,7 @@ public:
         auto result = current.status;
         if (!current.seq) result.phase = Phase::checking;
         if (originalBrakes && grant && !firstAcceptance) {
-            result.phase = Phase::ready;
+            if (!blocked(result)) result.phase = Phase::ready;
             strcpy_s(result.reason.data(), result.reason.size(), "BRAKE_HELD");
         }
         if (abortReason) {
@@ -279,7 +281,9 @@ public:
 
     // The SDK asks for one axis/button at a time. Recheck safety without
     // advancing the gear/parking pulses on every call within the frame.
-    bool needsCheck(Id now, const Telemetry& t, Keys keys, bool focused, Id instance) const {
+    bool needsCheck(Id now, const Telemetry& t, Keys keys, bool focused, Id instance) {
+        // Only continuously held keys qualify. Commit the release at the next batch.
+        originalBrakes &= keys.brakes;
         if (!attemptId) return false;
         if (takeover(keys, originalBrakes) || interruption(keys, t)) return true;
         if (abortReason) return !alerted && !ready(now, t);
@@ -345,7 +349,8 @@ public:
                 alert(reason, report);
                 return finish(now, reason, report);
             }
-            if (std::exchange(originalBrakes, keys.brakes) && !keys.brakes) {
+            originalBrakes = keys.brakes;
+            if (!originalBrakes && !released) {
                 released = now;
                 report("brake.released");
             }
@@ -366,7 +371,10 @@ public:
                     return finish(now, "NO_RESPONSE", report);
                 }
                 if (command.seq) {
-                    if (auto reason = invalid(now, command)) return finish(now, reason, report);
+                    if (auto reason = invalid(now, command)) {
+                        reject(reason);
+                        return finish(now, reason, report);
+                    }
                     current = command;
                     if (current.status.phase == Phase::rejected) {
                         return finish(now, current.status.reason.data(), report);
@@ -459,7 +467,7 @@ public:
             report("authorization.granted");
         }
         originalBrakes = keys.brakes;
-        released = now;
+        released = originalBrakes ? 0 : now;
         if (originalBrakes) report("brake.handover");
         return {.brake = 1};
     }
