@@ -37,7 +37,7 @@ struct ObservationData {
     std::string fields;
     std::optional<Id> simulation;
     Id recording{};
-    enum class Change { none, target, acceptance, lost, parked } change{};
+    enum class Change { none, target, acceptance, lost, parked, blocked } change{};
 };
 
 struct ControlData {

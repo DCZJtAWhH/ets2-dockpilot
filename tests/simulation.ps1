@@ -50,8 +50,15 @@ foreach ($index in 1,2) {
         throw 'Missing search evidence or invented command for a plan'
     }
 }
-& "$Bin/dockpilot-diag.exe" export 19 $trace[0].attempt_id |
-    Set-Content -LiteralPath "$env:LOCALAPPDATA/replan.jsonl" -Encoding Ascii
+$export = & "$Bin/dockpilot-diag.exe" export 19 $trace[0].attempt_id
+$trace = $export | ConvertFrom-Json
+$trigger = @($trace | Where-Object { $_.event -eq 'observation' -and $_.data.observation_id -eq 3 })
+if ($LASTEXITCODE -or $trigger.Count -ne 1 -or $trigger[0].data.world_reason -ne 'blocked' -or
+    $trigger[0].reason_code -ne 'BLOCKED' -or $trace[-1].first_anomaly -ne 'BLOCKED' -or
+    $null -ne $trigger[0].data.command_id -or $moves[0].data.observation_id -ne 4) {
+    throw 'A transient obstruction must preserve its original observation before the next poll'
+}
+$export | Set-Content -LiteralPath "$env:LOCALAPPDATA/replan.jsonl" -Encoding Ascii
 $group = (& "$PSScriptRoot/../tools/report.ps1" -Exports $env:LOCALAPPDATA | ConvertFrom-Json).groups[0]
 if ($group.planning_us.count -ne 2 -or $group.replans.max -ne 1 -or $null -ne $group.observation_to_apply_us) {
     throw 'Expected one timing per plan and one replan before the first poll'
