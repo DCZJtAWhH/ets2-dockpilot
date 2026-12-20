@@ -7,6 +7,26 @@
 namespace {
 using namespace dp;
 
+using winrt::Windows::Data::Json::JsonValueType;
+
+std::optional<Id> loggedId(const JsonObject& data, const wchar_t* key) {
+    if (!data.HasKey(key) || data.GetNamedValue(key).ValueType() == JsonValueType::Null) return {};
+    return number(data, key);
+}
+
+bool initialPlan(const JsonObject& data) {
+    if (data.GetNamedNumber(L"direction") || loggedId(data, L"plan_id") != 1 ||
+        loggedId(data, L"segment") != 0) return false;
+    // A direction change also holds the brake on plan 1, but has tracking feedback.
+    for (auto key : {L"progress_m", L"reference_mps", L"reference_steer_rad", L"reference_articulation_rad",
+                     L"reference_truck_x_m", L"reference_truck_y_m", L"reference_truck_rad",
+                     L"reference_trailer_x_m", L"reference_trailer_y_m", L"reference_trailer_rad",
+                     L"lateral_m", L"heading_rad", L"articulation_error_rad", L"overshoot_m",
+                     L"saturated", L"saturation_us"})
+        if (!data.HasKey(key) || data.GetNamedValue(key).ValueType() != JsonValueType::Null) return false;
+    return true;
+}
+
 struct LoggedDecision {
     Row seen{}, original{};
     Id command{};
@@ -17,8 +37,10 @@ struct LoggedDecision {
         if (event.seq) throw std::invalid_argument("duplicate decision evidence");
         event = std::move(row);
         if (event.event == "observation" || data.GetNamedBoolean(L"stop", true)) return;
+        original.target.bay = loggedId(data, L"target_id").value_or(0);
+        original.target.world = loggedId(data, L"world_version").value_or(0);
         if (event.reason.empty()) {
-            if (data.GetNamedNumber(L"direction") || number(data, L"plan_id") != 1) return;
+            if (!initialPlan(data)) return;
             length = data.GetNamedNumber(L"path_m");
         } else if (event.reason != "BLOCKED") return;
         command = number(data, L"command_id");
@@ -39,6 +61,7 @@ struct LoggedDecision {
             original.mono - t.captured < Command::lifetimeUs && std::round(ageUs) >= obs.age &&
             std::round(ageUs) <= original.mono - t.captured && t.job && seen.target.job == t.job &&
             scene.targetId && seen.target.bay == scene.targetId && seen.target.world == scene.version &&
+            original.target.bay == scene.targetId && original.target.world == scene.version &&
             (scene.reason == "clear" || scene.reason == "blocked") && obs.prompt == "none";
     }
 };

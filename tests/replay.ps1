@@ -62,6 +62,29 @@ foreach ($event in 'authorization.granted','authorization.revoked') {
 $log | Set-Content -LiteralPath $plugin.FullName -Encoding Ascii
 $core = Get-ChildItem -LiteralPath $run.FullName -Filter 'core-*.jsonl' | Select-Object -First 1
 $events = Get-Content -LiteralPath $core.FullName
+function Assert-UnknownPlan([string]$field, [string]$value) {
+    $events | ForEach-Object {
+        if ($_ -match '"event":"maneuver"' -and $_ -match ('"command_id":' + $plan.data.command_id + ',')) {
+            $_ -replace ('"' + $field + '":[^,]+'), ('"' + $field + '":' + $value)
+        } else { $_ }
+    } | Set-Content -LiteralPath $core.FullName -Encoding Ascii
+    $rows = @(& "$site\dockpilot-replay.exe" decisions $replayed.recording_id | ConvertFrom-Json)
+    $changed = $rows | Where-Object observation_id -eq $plan.data.observation_id
+    $other = $rows | Where-Object observation_id -eq $held.data.observation_id
+    if ($LASTEXITCODE -or !$changed -or $changed.decision -ne 'unknown' -or $changed.authorization -ne 'unknown' -or
+        $changed.plan_id -or $other.decision -ne 'waiting' -or $other.authorization -ne 'recorded') {
+        throw "decision replay did not isolate maneuver $field=$value"
+    }
+}
+foreach ($field in 'target_id','world_version','authorization_id') {
+    Assert-UnknownPlan $field '999'
+    Assert-UnknownPlan $field 'null'
+}
+# A hold at a direction change can retain plan 1, zero direction and an empty reason.
+Assert-UnknownPlan 'segment' '1'
+Assert-UnknownPlan 'segment' 'null'
+Assert-UnknownPlan 'progress_m' '0'
+Assert-UnknownPlan 'reference_mps' '0'
 $events -replace '"path_m":[0-9.]+', '"path_m":123' | Set-Content -LiteralPath $core.FullName -Encoding Ascii
 $changed = & "$site\dockpilot-replay.exe" decisions $replayed.recording_id | ConvertFrom-Json |
     Where-Object observation_id -eq $plan.data.observation_id
