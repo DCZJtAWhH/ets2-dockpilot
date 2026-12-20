@@ -38,6 +38,8 @@ MSVC 使用 C++20、/W4 和 /WX。玩家机器需有 x64 Visual C++ 运行库。
 
 ## Steam 实机检查
 
+按[实机验收清单](docs/real-game-acceptance.md)分阶段检查启停、只读采样、空场演练和真实任务。清单附现场记录与逐帧性能空表。
+
 1. 退出游戏，按[安装、升级和卸载说明](docs/install.md)部署 `build-vs/package` 下的开发预览 ZIP。诊断和回放工具保留在解压目录。
 2. 从 Steam 正常启动 ETS2，按游戏提示允许 SDK。无需移动或发出驾驶操作。进入能产生遥测帧的场景，在开发者控制台或文档目录下的 `Euro Truck Simulator 2/game.log.txt` 查找 DockPilot。应出现 `STANDBY`，任务管理器中只有一个无主窗口的后台进程。提示通过下一个 SDK 帧回调显示，在无帧期间会延后。
 3. 从任务管理器结束本次游戏对应的后台。检查退出提示、新进程、日志中的自检和再次待命。使用已启用的开发者控制台执行 `sdk reinit`、`sdk unload`、`sdk reload`，检查后台数量。退出游戏后应无残留。移走后台 EXE 再启动可复现 `START_FAILED`。实机帧耗时需另测。
