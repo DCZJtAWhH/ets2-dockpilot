@@ -3,8 +3,7 @@
 #include "maneuver.hpp"
 
 namespace dp {
-inline void recordManeuver(Log& log, Id attempt, Id observation, const Decision& d,
-                           const Telemetry& t, const Scene& scene) {
+inline ObservationData maneuverData(Id observation, const Decision& d, const Telemetry& t, const Scene& scene) {
     std::string fields;
     fields.reserve(1800);
     auto add = [&](std::string_view key, auto value, bool known = true) {
@@ -97,6 +96,11 @@ inline void recordManeuver(Log& log, Id attempt, Id observation, const Decision&
     add("target_brake", c.brake, c.seq != 0);
     add("direction", c.direction, c.seq != 0);
     add("stop", c.stop, c.seq != 0);
-    log.record("maneuver", d.reason, attempt, {}, {std::move(fields), t.sim});
+    return {std::move(fields), t.sim};
+}
+
+inline void recordManeuver(Log& log, Id attempt, Id observation, const Decision& d,
+                           const Telemetry& t, const Scene& scene) {
+    log.record("maneuver", d.reason, attempt, {}, maneuverData(observation, d, t, scene));
 }
 }

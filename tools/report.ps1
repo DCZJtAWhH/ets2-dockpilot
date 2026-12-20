@@ -120,6 +120,7 @@ function Read-Attempt($File) {
     $request = $plugin | Where-Object event -eq 'attempt.requested' | Select-Object -First 1
     $finish = $plugin | Where-Object event -eq 'attempt.finished' | Select-Object -First 1
     $observations = $events | Where-Object { $_.event -eq 'observation' -and $_.process -eq 'core' }
+    $maneuvers = $events | Where-Object { $_.event -in 'plan','maneuver' }
     # Preserve unknown outcomes, even if a summary survives a damaged export.
     $complete = $summary.result -eq 'completed'
     $valid = $null -ne $request -and $null -ne $finish -and $finish.mono_us -ge $request.mono_us -and
@@ -180,17 +181,17 @@ function Read-Attempt($File) {
                 if ($obs.data.$key -ne $accepted.data.$key) { $valid = $false }
             }
         }
-        foreach ($control in $events) {
-            if ($control.event -eq 'maneuver') {
-                if ($control.data.invalid_maneuver_identity) { $valid = $false }
-                foreach ($key in 'authorization_id','target_id','world_version') {
-                    $value = $control.data.$key
-                    $expected = if ($key -eq 'authorization_id') { $id } else { $accepted.data.$key }
-                    if ($null -ne $value -and ($value -is [bool] -or $value -is [string] -or $value -ne $expected)) {
-                        $valid = $false
-                    }
+        foreach ($decision in $maneuvers) {
+            if ($decision.data.invalid_maneuver_identity) { $valid = $false }
+            foreach ($key in 'authorization_id','target_id','world_version') {
+                $value = $decision.data.$key
+                $expected = if ($key -eq 'authorization_id') { $id } else { $accepted.data.$key }
+                if ($null -ne $value -and ($value -is [bool] -or $value -is [string] -or $value -ne $expected)) {
+                    $valid = $false
                 }
             }
+        }
+        foreach ($control in $events) {
             if ($control.event -ne 'control.request') { continue }
             $reported = $control.data.first_acceptance_us
             if ($control.data.invalid_first_acceptance -or ($null -ne $reported -and
@@ -205,7 +206,6 @@ function Read-Attempt($File) {
     $job = $request.data.job_id
     if (!$job) { $job = $observations.data.job_id | Where-Object { $_ } | Select-Object -First 1 }
     if ($complete -and $job -ne $accepted.data.job_id) { $valid = $false }
-    $maneuvers = $events | Where-Object event -eq 'maneuver'
     $plans = @($maneuvers | Where-Object { $_.data.plan_id } |
         Group-Object { $_.data.plan_id } | ForEach-Object { $_.Group[0].data.planning_us })
     $timings = Get-InputTimings $events $observations $request

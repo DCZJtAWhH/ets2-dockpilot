@@ -97,11 +97,12 @@ function Test-AttemptResult($change, $expected = 'unknown') {
 $failures = @()
 # A single conflicting decision invalidates a completion, even among matching decisions.
 foreach ($change in 'target_id','world_version','authorization_id','zeroAuthorization','negativeBay',
-    'fractionalWorld','flagBay','legacy') {
+    'fractionalWorld','flagBay','legacy','planTarget','planMalformed') {
+    $event = if ($change -like 'plan*') { 'plan' } else { 'maneuver' }
     $modified = $false
     $lines | ForEach-Object {
         $row = $_ | ConvertFrom-Json
-        if ($modified -or $row.attempt_id -ne $id -or $row.event -ne 'maneuver' -or
+        if ($modified -or $row.attempt_id -ne $id -or $row.event -ne $event -or
             !$row.data.target_id -or !$row.data.world_version -or !$row.data.authorization_id) { $_; return }
         switch ($change) {
             'legacy' {
@@ -113,14 +114,16 @@ foreach ($change in 'target_id','world_version','authorization_id','zeroAuthoriz
             'negativeBay' { $row.data.target_id = -1 }
             'fractionalWorld' { $row.data.world_version += .5 }
             'flagBay' { $row.data.target_id = $true }
+            'planTarget' { ++$row.data.target_id }
+            'planMalformed' { $row.data.world_version = -1 }
             default { ++$row.data.$change }
         }
         $modified = $true
         $row | ConvertTo-Json -Depth 4 -Compress
     } | Set-Content -LiteralPath (Join-Path $copy.FullName $core.Name) -Encoding Ascii
-    if (!$modified) { throw 'Missing authorized maneuver with a known target' }
+    if (!$modified) { throw "Missing authorized $event with a known target" }
     $expected = if ($change -eq 'legacy') { 'completed' } else { 'unknown' }
-    $failures += @(Test-AttemptResult "maneuver-$change" $expected)
+    $failures += @(Test-AttemptResult "$event-$change" $expected)
 }
 # On a view change, a pre-grant observation can have a known job and profile but no bay.
 foreach ($change in 'same','job_id','world_version','depot_id','rig_id') {

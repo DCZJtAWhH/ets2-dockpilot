@@ -128,7 +128,8 @@ void refinementFeedback() {
 
 int main(int argc, char** argv) try {
     if (argc > 1 && std::string_view(argv[1]) == "superseded") {
-        Source source{18, 42, "core"};
+        const bool replan = argc > 2 && std::string_view(argv[2]) == "replan";
+        Source source{replan ? 19u : 18u, 42, "core"};
         Files sink(source);
         std::atomic<bool> observed{};
         Log log([&](std::string_view line) {
@@ -166,6 +167,17 @@ int main(int argc, char** argv) try {
         // Withhold the next poll until a fresher pose supersedes the planning hold.
         eventually([&] { return observed.load(); });
         a.place({7.95, 0, 0}, 0);
+        if (replan) {
+            observed = false;
+            a.scene.reason = "blocked";
+            observe(3);
+            a.scene.reason = "clear";
+            observe(4);
+            eventually([&] { return observed.load(); });
+            CHECK(poll().status.phase == Phase::planning);
+            std::cout << request.seq;
+            return 0;
+        }
         observe(3);
         eventually([&] {
             auto c = poll();

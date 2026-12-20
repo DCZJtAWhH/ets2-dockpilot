@@ -98,6 +98,7 @@ struct Row {
                code != "RESUMING" && code != "SUPERSEDED" && code != "REVOKED";
     }
     bool warning() const { return isWarning(reason); }
+    bool maneuverEvidence() const { return event == "maneuver" || event == "plan"; }
     std::string encode(std::string_view run) const {
         auto optionalText = [](const std::string& text) {
             return text.empty() ? "null" : std::format("\"{}\"", text);
@@ -114,7 +115,7 @@ struct Row {
             utc, mono, observation.simulation ? std::to_string(*observation.simulation) : "null",
             attempt ? std::to_string(attempt) : "null", observation.recording ? std::to_string(observation.recording) : "null",
             warning() ? "warning" : "info",
-            event, event == "maneuver" ? "M5" : control ? "M3" : m2 ? "M2" : "M1",
+            event, maneuverEvidence() ? "M5" : control ? "M3" : m2 ? "M2" : "M1",
             reason, dropped, peak, failures, connection.fields(), observation.fields);
     }
 };
