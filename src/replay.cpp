@@ -1,6 +1,111 @@
 #include "recording.hpp"
-#include "search.hpp"
+#include "decode.hpp"
+#include "parking.hpp"
 #include <iostream>
+#include <map>
+
+namespace {
+using namespace dp;
+
+struct LoggedDecision {
+    Row seen{}, original{};
+    Id command{};
+    double ageUs{}, length{};
+
+    void add(Row row, const JsonObject& data) {
+        auto& event = row.event == "observation" ? seen : original;
+        if (event.seq) throw std::invalid_argument("duplicate decision evidence");
+        event = std::move(row);
+        if (event.event == "observation" || data.GetNamedBoolean(L"stop", true)) return;
+        if (event.reason.empty()) {
+            if (data.GetNamedNumber(L"direction") || number(data, L"plan_id") != 1) return;
+            length = data.GetNamedNumber(L"path_m");
+        } else if (event.reason != "BLOCKED") return;
+        command = number(data, L"command_id");
+        ageUs = data.GetNamedNumber(L"age_us");
+    }
+
+    bool authorized(const Row& grant, const Row& revoke) const {
+        return command && original.authorization == grant.authorization &&
+            original.instance == std::to_string(grant.connection.peer) && seen.instance == original.instance &&
+            seen.seq < original.seq && seen.mono <= original.mono && original.mono < revoke.mono &&
+            seen.captured >= grant.attempt && seen.frame >= grant.mono && seen.frame <= seen.mono;
+    }
+
+    bool matches(Id recording, const Observation& obs, const Frame& frame, const Scene& scene) const {
+        const auto& t = obs.sample;
+        return seen.observation.recording == recording && seen.frame == frame.captured && seen.frame >= t.captured &&
+            seen.captured == t.captured && original.captured == t.captured &&
+            original.mono - t.captured < Command::lifetimeUs && std::round(ageUs) >= obs.age &&
+            std::round(ageUs) <= original.mono - t.captured && t.job && seen.target.job == t.job &&
+            scene.targetId && seen.target.bay == scene.targetId && seen.target.world == scene.version &&
+            (scene.reason == "clear" || scene.reason == "blocked") && obs.prompt == "none";
+    }
+};
+
+constexpr auto unknown = R"(,"decision":"unknown","authorization":"unknown","countdown":"unknown")";
+
+std::string unknownDecision(Id, const Observation&, const Frame&, const Scene&) {
+    return unknown;
+}
+
+DecisionReview decisions(RecordingAttempt owner, Id recording, const fs::path& folder) try {
+    if (!owner.attempt) return unknownDecision;
+    JsonApartment apartment;
+    auto run = std::to_string(owner.run);
+    Row grant{}, revoke{};
+    std::map<Id, LoggedDecision> entries;
+    for (const auto& segment : segments()) {
+        if (segment.path.parent_path().filename().string() != run) continue;
+        std::ifstream input(segment.path);
+        std::string line;
+        while (std::getline(input, line)) {
+            auto row = decode(line, run);
+            if (row.attempt != owner.attempt) continue;
+            if (row.process == "plugin") {
+                if (row.event != "authorization.granted" && row.event != "authorization.revoked") continue;
+                auto& event = row.event == "authorization.granted" ? grant : revoke;
+                if (event.seq) return unknownDecision;
+                event = std::move(row);
+                continue;
+            }
+            if (row.event != "maneuver" && row.event != "observation") continue;
+            auto data = JsonObject::Parse(winrt::to_hstring(line)).GetNamedObject(L"data");
+            entries[number(data, L"observation_id")].add(std::move(row), data);
+        }
+        if (!input.eof()) throw std::runtime_error("cannot read log");
+    }
+    if (grant.authorization != owner.attempt || revoke.authorization != owner.attempt ||
+        !grant.connection.peer || grant.seq >= revoke.seq || grant.mono < owner.attempt ||
+        grant.instance != revoke.instance || grant.connection.peer != revoke.connection.peer)
+        return unknownDecision;
+
+    return [=, entries = std::move(entries), response = parkingProfile(folder)]
+           (Id id, const Observation& obs, const Frame& frame, const Scene& scene) -> std::string {
+        auto found = entries.find(id);
+        if (found == entries.end() || !response || !response->validFor(scene)) return unknown;
+        const auto& entry = found->second;
+        if (!entry.authorized(grant, revoke) || !entry.matches(recording, obs, frame, scene)) return unknown;
+        // Logs are sparse. Never carry a route or countdown across unobserved decisions.
+        const auto& t = obs.sample;
+        auto d = Maneuver(*response).next(grant.connection.peer, grant.authorization, entry.command, t, scene,
+                                          entry.ageUs / 1e6, {}, scene.reason == "blocked" ? t.captured : 0);
+        if (d.command.stop) return unknown;
+        auto comparison = std::format(R"(,"original_command_id":{},"original_reason_code":"{}")"
+                                      R"(,"countdown":"unknown","authorization":"recorded")",
+                                      entry.command, entry.original.reason);
+        if (std::string_view(d.reason) == "BLOCKED")
+            return comparison + R"(,"decision":"waiting","reason_code":"BLOCKED")";
+        if (!d.plan || !d.search.length || entry.original.reason == "BLOCKED") return unknown;
+        return comparison + std::format(R"(,"decision":"planning","plan_id":{},"path_m":{},"original_path_m":{})",
+                                        d.plan, d.search.length, entry.length);
+    };
+} catch (const winrt::hresult_error&) {
+    return unknownDecision;
+} catch (const std::invalid_argument&) {
+    return unknownDecision;
+}
+}
 
 static void precompute(const dp::fs::path& folder, const dp::Scene& scene) {
     if (scene.reason != "clear" || scene.matches != 1)
@@ -70,12 +175,12 @@ int main(int argc, char** argv) try {
     }
     if (argc == 3 && dp::digits(argv[2])) {
         if (action == "clear") return DeleteFileW(dp::recordingPath(argv[2]).c_str()) ? 0 : 1;
-        if (action == "replay") {
-            dp::replay(argv[2], std::cout);
+        if (action == "replay" || action == "decisions") {
+            dp::replay(argv[2], std::cout, 0, nullptr, action == "decisions" ? decisions : nullptr);
             return std::cout ? 0 : 1;
         }
     }
-    std::cerr << "Usage: dockpilot-replay replay RECORDING | frame RECORDING OBSERVATION | "
+    std::cerr << "Usage: dockpilot-replay replay RECORDING | decisions RECORDING | frame RECORDING OBSERVATION | "
                  "precompute RECORDING OBSERVATION | clear RECORDING | "
                  "replay-attempt RUN ATTEMPT | clear-attempt RUN ATTEMPT\n";
     return 2;

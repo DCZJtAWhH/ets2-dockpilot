@@ -39,6 +39,22 @@ Get-ChildItem "$env:LOCALAPPDATA\DockPilot\recordings" -Filter *.dpr
 
 DPR4 逐帧保存指令有效期。使用相同标定回放时，入库尝试中的帧按 160 ms 指令窗口复核停车余量，手动画面按实际观测龄复核。DPR1 至 DPR3 未记录这个区别，回放沿用实际观测龄，可能低估入库期间的侵入风险。请对照当时导出的 `available_m`、`required_m` 和 `world_reason`。
 
+### 只读复核单次决策
+
+保留 DPR5 片段、同次运行的本地插件和后台日志，以及匹配的货场、视觉和控制标定。退出后按录制编号复核。
+
+```powershell
+.\dockpilot-replay.exe decisions 546356990547
+```
+
+每条观测附带 `decision`。工具核对入库授权及其撤销、进程实例、任务、目标和采集时间，用 `observation_id` 与 `original_command_id` 对照日志里的 `maneuver`。日志只记录部分决策。每个符合条件的静止时刻独立使用原决策的观测龄，重新运行入库决策逻辑。
+
+- `planning` 表示复算了首次规划。可按 `plan_id` 对照复算路径长度 `path_m` 和原记录 `original_path_m`。
+- `waiting` 表示复算出遇阻等待。比较 `reason_code` 和 `original_reason_code`。录制未保存倒计时实际显示的证据，`countdown` 始终为 `unknown`。
+- 未匹配到授权、观测或决策，手动和旧版片段，以及需要连续跟踪、恢复或停车确认的阶段，均保留 `unknown`。文件损坏或标定不兼容时检查退出码。
+
+回放不会提交驾驶输入、推进车组、写入规划缓存或判断自动入库成功。连续控制、超时、恢复和接管请用闭环仿真与实机另行验证。
+
 ## 用人工样本建立模板
 
 首次可以不放模板，保留图像供复查。固定游戏版本、窗口分辨率、UI 缩放和语言，用提取的完整窗口 PNG 原比例裁剪下列小图。保存在 `%LOCALAPPDATA%\DockPilot\profile`，使用同目录纯文本 `profile.txt` 指明位置。第一行依次是固定 SDK 原点 X₀、Z₀ 和整图宽高，其余各行依次给出以下五张模板在整图内的左上角像素 x、y。最后可另加一行正整数标定版本，省略时取 1。以下数字仅示意。

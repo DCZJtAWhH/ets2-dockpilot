@@ -25,6 +25,62 @@ if (!$replayed -or $replayed.world_reason -ne 'blocked' -or $replayed.available_
 }
 $depot = "$site\calibration\5"
 $cache = "$depot\1.dps"
+$decisions = @(& "$site\dockpilot-replay.exe" decisions $replayed.recording_id | ConvertFrom-Json)
+$plan = $trace | Where-Object { $_.event -eq 'maneuver' -and $_.data.path_m -gt 0 } | Select-Object -First 1
+$planned = $decisions | Where-Object observation_id -eq $plan.data.observation_id
+if ($LASTEXITCODE -or !$plan -or !$planned -or $planned.run_id -ne $run.Name -or
+    $planned.attempt_id -ne $plan.attempt_id -or $planned.recording_id -ne $replayed.recording_id -or
+    $planned.decision -ne 'planning' -or $planned.plan_id -ne $plan.data.plan_id -or
+    $planned.path_m -ne $plan.data.path_m -or $planned.original_command_id -ne $plan.data.command_id -or
+    (Test-Path $cache)) {
+    throw 'decision replay did not reproduce the first route at its original observation'
+}
+# The intrusion can arrive on a repeated telemetry sample. Its first
+# observation and the worker's first decision need not share an ID.
+$held = $trace | Where-Object { $_.event -eq 'maneuver' -and $_.reason_code -eq 'BLOCKED' } | Select-Object -First 1
+$wait = $decisions | Where-Object observation_id -eq $held.data.observation_id
+if (!$wait -or $wait.decision -ne 'waiting' -or $wait.reason_code -ne 'BLOCKED' -or
+    $wait.original_command_id -ne $held.data.command_id -or $wait.world_reason -ne 'blocked' -or
+    $wait.original_reason_code -ne 'BLOCKED' -or $wait.countdown -ne 'unknown') {
+    throw 'replay missed the wait for an intrusion or assumed a visible countdown'
+}
+$plugin = Get-ChildItem -LiteralPath $run.FullName -Filter 'plugin-*.jsonl' | Select-Object -First 1
+$log = Get-Content -LiteralPath $plugin.FullName
+function Assert-UnknownDecisions([string]$reason) {
+    $unknown = @(& "$site\dockpilot-replay.exe" decisions $replayed.recording_id | ConvertFrom-Json)
+    if ($LASTEXITCODE -or $unknown.Count -ne $decisions.Count -or
+        ($unknown | Where-Object { $_.decision -ne 'unknown' -or $_.authorization -ne 'unknown' -or $_.plan_id })) {
+        throw "decision replay trusted $reason"
+    }
+}
+foreach ($event in 'authorization.granted','authorization.revoked') {
+    $log -notmatch $event | Set-Content -LiteralPath $plugin.FullName -Encoding Ascii
+    Assert-UnknownDecisions "missing $event"
+    $log + ($log -match $event) | Set-Content -LiteralPath $plugin.FullName -Encoding Ascii
+    Assert-UnknownDecisions "duplicate $event"
+}
+$log | Set-Content -LiteralPath $plugin.FullName -Encoding Ascii
+$core = Get-ChildItem -LiteralPath $run.FullName -Filter 'core-*.jsonl' | Select-Object -First 1
+$events = Get-Content -LiteralPath $core.FullName
+$events -replace '"path_m":[0-9.]+', '"path_m":123' | Set-Content -LiteralPath $core.FullName -Encoding Ascii
+$changed = & "$site\dockpilot-replay.exe" decisions $replayed.recording_id | ConvertFrom-Json |
+    Where-Object observation_id -eq $plan.data.observation_id
+if ($LASTEXITCODE -or !$changed -or $changed.original_path_m -ne 123 -or $changed.path_m -ne $plan.data.path_m) {
+    throw 'replay should recompute the route independently from the logged path length'
+}
+$events + ($events -match '"event":"maneuver"') | Set-Content -LiteralPath $core.FullName -Encoding Ascii
+Assert-UnknownDecisions 'duplicate maneuvers'
+foreach ($fault in 'job','time','stop','missing age') {
+    $events | ForEach-Object {
+        if ($fault -eq 'job') { $_ -replace '"job_id":\d+', '"job_id":0' }
+        elseif ($fault -eq 'time' -and $_ -match '"event":"maneuver"') { $_ -replace '"mono_us":\d+', '"mono_us":1' }
+        elseif ($fault -eq 'stop') { $_ -replace '"stop":false', '"stop":true' }
+        elseif ($fault -eq 'missing age') { $_ -replace '"age_us":[0-9.]+', '"age_us":null' }
+        else { $_ }
+    } | Set-Content -LiteralPath $core.FullName -Encoding Ascii
+    Assert-UnknownDecisions "conflicting $fault evidence"
+}
+$events | Set-Content -LiteralPath $core.FullName -Encoding Ascii
 & "$site\dockpilot-replay.exe" precompute $replayed.recording_id $replayed.observation_id
 if (!$LASTEXITCODE -or (Get-ChildItem $depot -Include *.dps,*.tmp -Recurse)) {
     throw 'precomputed a blocked observation or left partial files'
