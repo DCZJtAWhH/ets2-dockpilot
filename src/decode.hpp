@@ -72,12 +72,37 @@ inline std::string observationFields(const JsonObject& data) {
          L"trailer_x_m", L"trailer_y_m", L"trailer_rad", L"articulation_rad", L"frame_us",
          L"frame_age_us", L"width", L"height", L"view", L"candidates", L"score",
          L"wheelbase_m", L"hitch_m", L"drawbar_m", L"axle_z_m", L"cargo_kg", L"trailer_wheels",
+         L"trailer_position_mask", L"trailer_steer_known_mask", L"trailer_steerable_mask",
+         L"trailer_hook_x_m", L"trailer_hook_y_m", L"trailer_hook_z_m", L"trailer_mean_z_m", L"trailer_span_m",
          L"world_version", L"target_id", L"target_x_m", L"target_y_m", L"target_rad", L"obstacles",
          L"moving", L"unknown_areas", L"available_m", L"required_m", L"margin_m",
          L"map_candidates", L"position_limit_m", L"heading_limit_rad", L"position_error_m", L"heading_error_rad",
          L"safe_x_m", L"safe_y_m", L"safe_half_length_m", L"safe_half_width_m",
          L"marker_x_px", L"marker_y_px", L"marker_rad"},
         {L"paused", L"connected", L"parking_brake", L"rear_known", L"accepted"});
+    if (data.HasKey(L"trailer_config_source")) {
+        auto code = [&](const wchar_t* key, std::initializer_list<std::string_view> allowed) {
+            auto text = winrt::to_string(data.GetNamedString(key));
+            if (std::find(allowed.begin(), allowed.end(), text) == allowed.end())
+                throw std::invalid_argument("unknown trailer evidence");
+            fields += std::format(R"(,"{}":"{}")", winrt::to_string(key), text);
+        };
+        code(L"trailer_config_source", {"none", "trailer", "trailer.0"});
+        code(L"trailer_config_reason", {"legacy", "detached", "no_config", "empty", "missing_count",
+            "unsupported_count", "steerable", "missing_steer", "missing_position", "missing_hook",
+            "nonpositive_length", "ok"});
+        code(L"trailer_axle_type", {"unknown", "fixed", "steerable"});
+        auto points = data.GetNamedArray(L"trailer_positions_m");
+        if (points.Size() > TrailerConfig{}.wheels.size()) throw std::invalid_argument("too many wheels");
+        fields += R"(,"trailer_positions_m":[)";
+        for (uint32_t i = 0; i < points.Size(); ++i) {
+            auto p = points.GetObjectAt(i);
+            if (i) fields += ',';
+            fields += std::format(R"({{"index":{},"x":{},"y":{},"z":{}}})", number(p, L"index"),
+                                  p.GetNamedNumber(L"x"), p.GetNamedNumber(L"y"), p.GetNamedNumber(L"z"));
+        }
+        fields += ']';
+    }
     static const std::set<std::string> reasons{
         "no_frame", "old_frame", "no_sample", "old_sample", "paused", "unknown_view", "view_changed",
         "frozen", "ambiguous", "no_marker", "direction_unknown", "marker", "old_prompt"};
@@ -120,6 +145,7 @@ inline Row decode(std::string_view line, std::string_view run) {
         "NO_SAFE_PLAN", "PLAN_TIMEOUT", "FOLD_LIMIT", "BLOCKED", "BLOCKED_TIMEOUT", "NO_PROGRESS", "TARGET_CHANGED", "DEVIATION",
         "RESUMING", "SATURATION", "ALIGNED", "PULL_REQUIRED", "OVERSHOOT",
         "NO_JOB", "MOVING", "TRAILER_DISCONNECTED",
+        "STEERABLE_TRAILER", "UNKNOWN_TRAILER_AXLES", "INVALID_TRAILER_GEOMETRY",
         "COMPLETED", "ALREADY_ACCEPTED", "DISPLAY_UNAVAILABLE", "UNSUPPORTED", "VIEW_LOST",
         "REFINING", "NOT_RECOGNIZED", "CONTACT_RISK", "OLD_PROMPT", "LOW_RATE", "UNSUPPORTED_BUILD"};
     auto json = JsonObject::Parse(winrt::to_hstring(line));

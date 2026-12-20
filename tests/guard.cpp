@@ -1,5 +1,6 @@
 #include "check.hpp"
 #include "guard.hpp"
+#include "fixed_trailer.hpp"
 #include <vector>
 #include <algorithm>
 
@@ -18,6 +19,7 @@ struct Drive {
         t.available = (1u << channelCount) - 1;
         t.paused = 0;
         t.engineGear = 1;
+        fixedTrailer(t.geometry);
     }
     Output tick(Command command = {}, bool fresh = true) {
         if (fresh) t.captured = now;
@@ -91,6 +93,14 @@ int main() try {
     auto ready = pending.hold(Phase::ready);
     ready.status.hard = 1.2;
     ready.status.reserve = .15;
+    for (bool steerable : {false, true}) {
+        auto changed = pending;
+        if (steerable) changed.t.geometry.config.steerable = 0x30;
+        else changed.t.geometry.config.steerKnown = 0x3e;
+        changed.tick(ready);
+        CHECK(!changed.guard.authorization());
+        CHECK(changed.rejectionReason == (steerable ? "STEERABLE_TRAILER" : "UNKNOWN_TRAILER_AXLES"));
+    }
     auto authorized = pending;
     CHECK(authorized.tick(ready) == (Output{.brake = 1}));
     CHECK(authorized.guard.authorization() == authorized.guard.attempt() && authorized.guard.authorization());

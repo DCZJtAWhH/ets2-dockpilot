@@ -243,9 +243,12 @@ public:
                  const fs::path& folder, const char* failure, bool logNow = false) {
         std::lock_guard lock(mutex);
         if (!id || id != active.id || failed()) return;
+        const auto& t = obs.sample;
+        if (t.captured >= id) {
+            if (auto reason = t.geometry.trailerFailure()) return stop(reason);
+        }
         if (active.target && active.world != scene.version) return stop("TARGET_CHANGED");
         if (!response) return stop(failure);
-        const auto& t = obs.sample;
         if (t.captured >= id && !supported(t, scene.version, obs.profileVersion)) return stop("UNSUPPORTED");
         if (active.target && !frame) return stop("VIEW_LOST");
         if (frame < id || t.captured < id) return;

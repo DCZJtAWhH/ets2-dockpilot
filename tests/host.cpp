@@ -40,7 +40,7 @@ void emit(scs_event_t id, const void* info = nullptr) {
     auto event = events.at(id);
     event.callback(id, info, event.context);
 }
-void drive() {
+void drive(std::string_view scenario = {}) {
     scs_named_value_t job[4]{};
     job[2].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_cargo_mass;
     job[2].value.type = SCS_VALUE_TYPE_float;
@@ -54,17 +54,18 @@ void drive() {
     scs_telemetry_configuration_t config{SCS_TELEMETRY_CONFIG_job, job};
     emit(SCS_TELEMETRY_EVENT_configuration, &config);
     for (bool truck : {true, false}) {
-        scs_named_value_t wheels[16]{};
+        const bool six = !truck && (scenario == "parking_steerable" || scenario == "parking_unknown_axles");
+        scs_named_value_t wheels[22]{};
         wheels[0].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_id;
         wheels[0].value.type = SCS_VALUE_TYPE_string;
         wheels[0].value.value_string.value = truck ? "truck" : "trailer";
         wheels[1].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_count;
         wheels[1].value.type = SCS_VALUE_TYPE_u32;
-        wheels[1].value.value_u32.value = 4;
+        wheels[1].value.value_u32.value = six ? 6 : 4;
         wheels[2].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_hook_position;
         wheels[2].value.type = SCS_VALUE_TYPE_fvector;
-        wheels[2].value.value_fvector.z = truck ? 1.0f : -3.0f;
-        for (int i = 0; i < 4; ++i) {
+        wheels[2].value.value_fvector.z = truck ? 1.0f : six ? -5.06578f : -3.0f;
+        for (int i = 0; i < (six ? 6 : 4); ++i) {
             auto* w = &wheels[3 + i * 3];
             w[0].index = w[1].index = w[2].index = i;
             w[0].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_position;
@@ -73,12 +74,22 @@ void drive() {
             w[1].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_steerable;
             w[1].value.type = SCS_VALUE_TYPE_bool;
             w[1].value.value_bool.value = truck && i < 2;
+            if (six) {
+                w[0].value.value_fvector.x = i % 2 ? 1.f : -1.f;
+                w[0].value.value_fvector.z = 2.00731f + static_cast<float>(i / 2);
+                if (scenario == "parking_steerable") w[1].value.value_bool.value = i >= 4;
+                else if (i == 4) w[1].name = "unused";
+            }
             w[2].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_powered;
             w[2].value.type = SCS_VALUE_TYPE_bool;
             w[2].value.value_bool.value = truck && i >= 2;
         }
         config = {truck ? SCS_TELEMETRY_CONFIG_truck : SCS_TELEMETRY_CONFIG_trailer, wheels};
         emit(SCS_TELEMETRY_EVENT_configuration, &config);
+        if (six) {
+            config = {"trailer.0", wheels};
+            emit(SCS_TELEMETRY_EVENT_configuration, &config);
+        }
     }
     emit(SCS_TELEMETRY_EVENT_started);
     scs_telemetry_frame_start_t info{};
@@ -729,7 +740,8 @@ int main(int argc, char** argv) try {
         std::ofstream(root / "DockPilot") << "blocked";
     wchar_t record[2]{};
     bool slowFrame = scenario == "parking_slow_frame" || scenario == "parking_slow_start";
-    bool recording = scenario == "record" || scenario == "parking_record" || slowFrame ||
+    bool axleCheck = scenario == "parking_steerable" || scenario == "parking_unknown_axles";
+    bool recording = scenario == "record" || scenario == "parking_record" || slowFrame || axleCheck ||
         scenario == "parking_slow_disk" || scenario == "parking_record_failure" || scenario == "parking_attempts" ||
         scenario == "parking_low_rate" || (scenario == "exercise" &&
         GetEnvironmentVariableW(L"DOCKPILOT_TEST_RECORD", record, 2) == 1 && record[0] == '1');
@@ -834,7 +846,7 @@ int main(int argc, char** argv) try {
         CHECK(SetEnvironmentVariableW(L"DOCKPILOT_EXIT_KEY", L"88"));
         CHECK(inputInit(SCS_INPUT_VERSION_CURRENT, &input) == SCS_RESULT_ok);
         CHECK(device.input_count == 8);
-        drive();
+        drive(scenario);
         if (scenario == "parking_preload") trailerX = 900;
         CHECK(sample("") == dp::Output{});
         if (simulatedView && scenario != "parking_build") {
@@ -858,6 +870,18 @@ int main(int argc, char** argv) try {
                 });
                 CHECK(sample("X", out) == dp::Output{});
                 CHECK(messages.find("takeover.player EXIT") != std::string::npos);
+            } else if (axleCheck) {
+                const std::string reason = scenario == "parking_steerable" ? "STEERABLE_TRAILER" : "UNKNOWN_TRAILER_AXLES";
+                eventually([&] {
+                    CHECK(sample("") == dp::Output{});
+                    return readLogs(root, "core-").find("\"trailer_wheels\":6") != std::string::npos;
+                });
+                CHECK(sample("Z") == dp::Output{});
+                eventually([&] {
+                    CHECK(sample("Z") == dp::Output{});
+                    return messages.find("attempt.finished " + reason) != std::string::npos;
+                });
+                CHECK(messages.find("authorization.granted") == std::string::npos);
             } else if (scenario == "parking_attempts") {
                 exitOnIntrusion(signals, startReverse());
                 trailerX = -10;

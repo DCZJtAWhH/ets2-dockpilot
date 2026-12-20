@@ -234,7 +234,7 @@ static std::vector<dp::Id> attemptRecordings(dp::RecordingAttempt owner) {
         if (!dp::digits(name) || name.size() > 19 || name.front() == '0') continue;
         std::ifstream input(dp::recordingPath(name), std::ios::binary);
         auto header = dp::readRecord<dp::Header>(input);
-        if (!input || header.version != dp::Header::attemptVersion || header.stride != sizeof(dp::Telemetry)) continue;
+        if (!input || !header.attempt() || !header.validLayout()) continue;
         auto key = dp::readRecord<dp::RecordingAttempt>(input);
         if (input && key == owner) ids.push_back(std::stoull(name));
     }

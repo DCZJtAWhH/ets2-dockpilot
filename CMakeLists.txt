@@ -76,6 +76,8 @@ if(BUILD_TESTING)
     add_test(NAME guard COMMAND guard_test)
     add_test(NAME replay COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
         -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.ps1" "$<TARGET_FILE_DIR:host>")
+    add_test(NAME trailer COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
+        -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/trailer.ps1" "$<TARGET_FILE_DIR:host>")
     add_test(NAME export COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
         -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/diagnostics.ps1" "$<TARGET_FILE_DIR:host>")
     add_executable(observe_test tests/observe.cpp)

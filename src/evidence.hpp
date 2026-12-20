@@ -23,7 +23,32 @@ inline std::string evidence(Id id, const Observation& obs, const Frame& f, const
         R"(,"wheelbase_m":{},"hitch_m":{},"drawbar_m":{},"axle_z_m":{},"cargo_kg":{},"trailer_wheels":{})",
         value(g.wheelbase > 0, g.wheelbase), value(g.wheelbase > 0, g.hitch),
         value(g.drawbar > 0, g.drawbar), value(g.drawbar > 0, g.axleZ),
-        value(g.cargoKg >= 0, g.cargoKg), value(g.trailerWheels, g.trailerWheels));
+        value(g.cargoKg >= 0, g.cargoKg), value(g.config.countKnown || g.trailerWheels, g.trailerWheels));
+    const auto& c = g.config;
+    using ConfigSource = TrailerConfig::Source;
+    const auto source = c.source == ConfigSource::trailer ? "trailer" :
+                        c.source == ConfigSource::trailer0 ? "trailer.0" : "none";
+    const bool snapshot = c.source == ConfigSource::trailer || c.source == ConfigSource::trailer0;
+    const auto type = g.axleType();
+    const auto mean = g.meanZ();
+    fields += std::format(
+        R"(,"trailer_config_source":"{}","trailer_config_reason":"{}","trailer_axle_type":"{}")"
+        R"(,"trailer_position_mask":{},"trailer_steer_known_mask":{},"trailer_steerable_mask":{})"
+        R"(,"trailer_hook_x_m":{},"trailer_hook_y_m":{},"trailer_hook_z_m":{},"trailer_mean_z_m":{},"trailer_span_m":{})",
+        source, g.trailerReason(), type == AxleType::fixed ? "fixed" : type == AxleType::steerable ? "steerable" : "unknown",
+        value(snapshot, c.positions), value(snapshot, c.steerKnown), value(snapshot, c.steerable),
+        value(c.hookKnown, c.hook.x), value(c.hookKnown, c.hook.y), value(c.hookKnown, c.hook.z),
+        value(mean.has_value(), mean.value_or(0)), value(mean && c.hookKnown, mean.value_or(0) - c.hook.z));
+    fields += R"(,"trailer_positions_m":[)";
+    bool first = true;
+    for (unsigned i = 0; i < c.wheels.size(); ++i) {
+        if (!(c.positions & (1u << i))) continue;
+        const auto& p = c.wheels[i];
+        if (!first) fields += ',';
+        fields += std::format(R"({{"index":{},"x":{},"y":{},"z":{}}})", i, p.x, p.y, p.z);
+        first = false;
+    }
+    fields += ']';
     if (obs.rig) {
         const auto& r = *obs.rig;
         fields += std::format(

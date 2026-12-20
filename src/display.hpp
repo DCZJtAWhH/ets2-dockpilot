@@ -90,6 +90,9 @@ class Display {
         if (reason == "BLOCKED_TIMEOUT") return L"遇阻等待超时";
         if (reason == "MOVING") return L"请先停稳车组";
         if (reason == "TRAILER_DISCONNECTED") return L"挂车未连接";
+        if (reason == "STEERABLE_TRAILER") return L"暂不支持可转向挂车";
+        if (reason == "UNKNOWN_TRAILER_AXLES") return L"挂车轴型未知";
+        if (reason == "INVALID_TRAILER_GEOMETRY") return L"挂车几何数据缺失或无效";
         if (reason == "NO_JOB") return L"当前没有货运任务";
         if (reason == "INVALID_PROFILE") return L"缺少匹配的标定";
         if (reason == "UNSUPPORTED_BUILD") return L"当前游戏版本尚未适配";

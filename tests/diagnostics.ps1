@@ -91,7 +91,7 @@ if ($LASTEXITCODE -ne 0 -or $trace[-1].gaps -ne 0 -or $trace[-1].result -ne 'rej
 }
 
 $startup = $trace | Where-Object event -eq 'plugin.loaded'
-if ($startup.mod_version -ne '0.1.0' -or $startup.protocol_version -ne 7 -or
+if ($startup.mod_version -ne '0.1.0' -or $startup.protocol_version -ne 8 -or
     $startup.game_sdk_version -ne 65538 -or !($startup.PSObject.Properties.Name -contains 'game_build')) {
     throw 'missing version evidence'
 }
