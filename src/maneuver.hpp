@@ -4,6 +4,11 @@
 #include "tracking.hpp"
 
 namespace dp {
+struct PlanStart {
+    Id observation{}, captured{};
+    Rig rig{};
+};
+
 struct Decision {
     Command command;
     const char* reason{""};
@@ -12,6 +17,7 @@ struct Decision {
     Id plan{}, elapsedUs{}, changes{}, segment{}, retries{};
     Id saturationUs{}, remainingUs{}, resumeUs{}, blockedSince{};
     double ageSeconds{};
+    PlanStart planStart{};
 };
 
 class Maneuver {
@@ -19,6 +25,7 @@ class Maneuver {
     static constexpr Id timeLimit = Command::parkingLimitUs, waitLimit = Countdown::waitLimitUs;
     struct Tick {
         Command hold;
+        Id observation;
         const Telemetry& t;
         const Scene& scene;
         double age, dt;
@@ -37,6 +44,7 @@ class Maneuver {
     Id current{}, last{}, target{}, resumeRound{}, blocked{}, plan{}, elapsed{};
     std::vector<Box> obstruction;
     Route route;
+    PlanStart planStart;
     size_t segment{};
     bool prepared{}, braking{}, plannedLastTick{};
     Tracking tracking;
@@ -45,6 +53,15 @@ class Maneuver {
     Id progressAt{}, saturated{};
     const char* recovery{};
     double progress{}, bestError{INFINITY};
+
+    void describePlan(Decision& result) const {
+        result.plan = plan;
+        result.planStart = planStart;
+        result.elapsedUs = elapsed;
+        result.search = route.stats;
+        result.changes = route.segments.empty() ? 0 : route.segments.size() - 1;
+        result.segment = segment;
+    }
 
     bool predictedSafe(const Tick& tick, const Command& cmd, bool stopping = false) const {
         const auto& v = tick.scene.vehicle;
@@ -95,6 +112,13 @@ class Maneuver {
         braking = false;
     }
 
+    void startPlan(Id observation, const Telemetry& t, const Scene& scene) {
+        ++plan;
+        planStart = {observation, t.captured, scene.rig};
+        segment = 0;
+        startSegment();
+    }
+
     Decision makePlan(const Tick& tick, Id remaining, Id waitRemaining) {
         const auto& scene = tick.scene;
         const bool pull = std::abs(scene.rig.articulation) >= scene.vehicle.recoverable ||
@@ -104,9 +128,7 @@ class Maneuver {
         const auto deadline = std::min(start + std::chrono::seconds(4), budget);
         const auto timeout = waitRemaining < remaining ? "BLOCKED_TIMEOUT" : "EXPIRED";
         if (start >= budget) return tick.finish(timeout);
-        ++plan;
-        segment = 0;
-        startSegment();
+        startPlan(tick.observation, tick.t, scene);
         route = search.plan(scene, tick.age, response.angle(tick.t.steer), deadline, pull);
         const auto end = Clock::now();
         elapsed = std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
@@ -233,7 +255,7 @@ public:
     explicit Maneuver(Response limits, Search precomputed = {}) : search(std::move(precomputed)), response(limits) {}
     // ParkingSession may ask for one longitudinal correction after waiting
     // for a game prompt. Profile and follow it through the usual sweep checks.
-    bool refine(const Scene& scene, const Telemetry& t) {
+    bool refine(const Scene& scene, const Telemetry& t, Id observation, Decision& result) {
         const auto error = poseError(scene.rig.trailer, scene.target);
         const double length = std::abs(error.x);
         if (scene.reason != "clear" || !atTarget(scene.rig, scene.target) || length < .08 ||
@@ -241,19 +263,19 @@ public:
             std::abs(t.speedMps) > .02 || std::abs(t.steer) > .02) return false;
         auto end = advanceRig(scene.vehicle, scene.rig, -error.x, 0);
         if (!atTarget(end, scene.target)) return false;
-        startSegment();
-        ++plan;
-        elapsed = segment = 0;
+        startPlan(observation, t, scene);
+        elapsed = 0;
         prepared = true;
         route = {};
         route.stats.length = length;
         route.stats.minimum = INFINITY;
         route.segments.push_back({error.x > 0 ? -1 : 1, {{scene.rig}, {end, length}}});
+        describePlan(result);
         return true;
     }
 
     Decision next(Id instance, Id authorization, Id seq, const Telemetry& t, const Scene& scene, double age,
-                  Countdown countdown, Id lastObstruction = 0) {
+                  Countdown countdown, Id lastObstruction = 0, Id observation = 0) {
         if (!authorization) return {};
         const auto started = Clock::now();
         if (current != authorization) {
@@ -275,17 +297,13 @@ public:
         }
         Command hold{instance, authorization, seq, now, now + Command::lifetimeUs, 0, 0, 0, 1};
         feedback.reset();
-        Tick tick{hold, t, scene, age, std::min(.16, double(now - last) / 1e6), countdown, started};
+        Tick tick{hold, observation, t, scene, age, std::min(.16, double(now - last) / 1e6), countdown, started};
         const auto waitUntil = blocked ? blocked + waitLimit : 0;
         auto result = validAge ? decide(tick, remaining, ageUs) : tick.finish("STALE_TELEMETRY");
         if (result.command.direction)
             result.command.expires = Command::motionExpiry(authorization, now, waitUntil);
         last = now;
-        result.plan = plan;
-        result.elapsedUs = elapsed;
-        result.search = route.stats;
-        result.changes = route.segments.empty() ? 0 : route.segments.size() - 1;
-        result.segment = segment;
+        describePlan(result);
         result.retries = retries;
         result.tracking = feedback;
         result.saturationUs = saturated && now >= saturated ? now - saturated : 0;
