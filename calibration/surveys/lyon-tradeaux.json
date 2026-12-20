@@ -1,0 +1,36 @@
+{
+  "build": "1.62.4.2",
+  "city": "lyon",
+  "company": "tradeaux",
+  "truck": "vehicle.volvo.fh_2024",
+  "trailer": "vehicle.scs.box",
+  "reference_recording": "627767341919",
+  "origin_x": -22408,
+  "origin_z": 25932,
+  "manual_stop": {
+    "observation_id": 5538,
+    "trailer_sdk_local_m_rad": [-0.475067, 0.071411, 2.804334],
+    "truck_rear_local_m_rad": [-4.813405, 1.617861, 2.857329],
+    "cargo_kg": 5428.5,
+    "wheelbase_m": 3.824060,
+    "hitch_m": 0.460763,
+    "trailer_axle_z_m": null
+  },
+  "reference_view": {
+    "observation_id": 3714,
+    "arc_centroids_px": [[945.24,59.71],[1034.06,58.94],[973.95,139.79],[1092.94,138.36],[989.56,182.93],[1125.48,180.94]],
+    "ground_landmarks_px": {
+      "lamp_base": [783, 280],
+      "shutter_left": [930, 53],
+      "shutter_right": [1040, 53],
+      "container_near_left": [1117, 115]
+    }
+  },
+  "templates": {
+    "unload": [5538, 842, 64, 289, 45],
+    "engine": [5488, 842, 76, 223, 24],
+    "shutdown": [5519, 842, 76, 151, 24],
+    "skip": [3714, 1557, 542, 259, 21],
+    "cab": [5503, 205, 532, 310, 350]
+  }
+}

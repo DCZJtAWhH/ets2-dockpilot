@@ -1,6 +1,7 @@
 #include "recording.hpp"
 #include "decode.hpp"
 #include "parking.hpp"
+#include "survey.hpp"
 #include <iostream>
 #include <map>
 
@@ -8,6 +9,74 @@ namespace {
 using namespace dp;
 
 using winrt::Windows::Data::Json::JsonValueType;
+
+void reviewSurvey(std::string_view recording, const fs::path& path) {
+    JsonApartment apartment;
+    std::ifstream stream(path);
+    std::string text{std::istreambuf_iterator<char>(stream), {}};
+    auto config = JsonObject::Parse(winrt::to_hstring(text));
+    auto field = [&](const wchar_t* key) { return winrt::to_string(config.GetNamedString(key)); };
+    auto source = field(L"reference_recording");
+    Origin origin{config.GetNamedNumber(L"origin_x"), config.GetNamedNumber(L"origin_z")};
+    auto city = field(L"city"), company = field(L"company"), build = field(L"build");
+    auto truck = field(L"truck"), trailer = field(L"trailer");
+    auto compatible = [&](const Telemetry& t, const Frame& f, cv::Size window) {
+        return window == cv::Size(3840, 2160) && (f.image.size() == cv::Size(1920, 1080) || f.image.size() == window) &&
+            destination(t.city) == city && destination(t.company) == company && destination(t.geometry.build) == build &&
+            destination(t.geometry.truck) == truck && destination(t.geometry.trailer) == trailer;
+    };
+    auto normalized = [](const cv::Mat& input) {
+        cv::Mat image;
+        if (input.cols == 1920) return input;
+        cv::resize(input, image, {1920, 1080}, 0, 0, cv::INTER_AREA);
+        return image;
+    };
+    auto load = [&](const wchar_t* name) {
+        auto spec = config.GetNamedObject(L"templates").GetNamedArray(name);
+        auto value = [&](unsigned i) {
+            double n = spec.GetNumberAt(i);
+            if (!counter(n) || n > 2147483647) throw std::invalid_argument("invalid survey reference");
+            return static_cast<int>(n);
+        };
+        if (spec.Size() != 5 || !value(0)) throw std::invalid_argument("missing survey reference");
+        cv::Rect area(value(1), value(2), value(3), value(4));
+        if (area.width <= 0 || area.height <= 0 || area.x > 1920 - area.width || area.y > 1080 - area.height)
+            throw std::invalid_argument("invalid survey crop");
+        Patch patch;
+        replay(source, std::cout, value(0), nullptr, nullptr, [&](Id, const Observation& obs, const Frame& f, cv::Size size) {
+            if (!compatible(obs.sample, f, size)) throw std::invalid_argument("incompatible survey reference");
+            patch = {area.tl(), normalized(f.image)(area).clone()};
+            cv::Scalar mean, deviation;
+            cv::meanStdDev(patch.image, mean, deviation);
+            if (cv::norm(deviation) < 12) throw std::invalid_argument("blank survey crop");
+            return std::string{};
+        });
+        return patch;
+    };
+    survey::Templates patches{load(L"unload"), load(L"engine"), load(L"shutdown"), load(L"skip"), load(L"cab")};
+    survey::Sequence sequence;
+    replay(recording, std::cout, 0, nullptr, nullptr, [&](Id, const Observation& obs, const Frame& f, cv::Size size) {
+        if (f.image.empty()) {
+            sequence.update(obs, 0, {}, {});
+            return std::string{};
+        }
+        if (!compatible(obs.sample, f, size)) {
+            sequence = {};
+            return std::string(R"(,"survey":null)");
+        }
+        auto image = normalized(f.image);
+        auto prompt = patches.prompt(image);
+        auto detection = survey::detect(image, survey::correlation(image, patches.cab) >= 0.95);
+        auto onset = sequence.update(obs, f.captured, detection.side, prompt);
+        auto fields = survey::pixels(detection);
+        if (obs.rig) {
+            auto p = local(obs.sample.trailer, origin);
+            fields += std::format(R"(,"trailer_sdk_local_m_rad":[{},{},{}])", p.x, p.y, p.angle);
+        }
+        return std::format(R"(,"survey":{{"outlines":{},"side":"{}","prompt":"{}","acceptance_onset_us":{}{}}})",
+            detection.count, detection.side, prompt, onset ? std::to_string(onset) : "null", fields);
+    });
+}
 
 std::optional<Id> loggedId(const JsonObject& data, const wchar_t* key) {
     if (!data.HasKey(key) || data.GetNamedValue(key).ValueType() == JsonValueType::Null) return {};
@@ -175,6 +244,10 @@ static std::vector<dp::Id> attemptRecordings(dp::RecordingAttempt owner) {
 
 int main(int argc, char** argv) try {
     std::string_view action = argc > 1 ? argv[1] : "";
+    if (action == "survey" && argc == 4 && dp::digits(argv[2])) {
+        reviewSurvey(argv[2], argv[3]);
+        return std::cout ? 0 : 1;
+    }
     if (argc == 4 && (action == "replay-attempt" || action == "clear-attempt") &&
         dp::digits(argv[2]) && dp::digits(argv[3])) {
         dp::RecordingAttempt owner{std::stoull(argv[2]), std::stoull(argv[3])};
@@ -202,11 +275,13 @@ int main(int argc, char** argv) try {
         }
     }
     std::cerr << "Usage: dockpilot-replay replay RECORDING | decisions RECORDING | frame RECORDING OBSERVATION | "
-                 "precompute RECORDING OBSERVATION | clear RECORDING | "
+                 "survey RECORDING PROFILE.json | precompute RECORDING OBSERVATION | clear RECORDING | "
                  "replay-attempt RUN ATTEMPT | clear-attempt RUN ATTEMPT\n";
     return 2;
 } catch (const std::exception& error) {
-    if (argc > 1 && std::string_view(argv[1]) == "precompute")
+    if (argc > 1 && std::string_view(argv[1]) == "survey")
+        std::cerr << "Survey failed: " << error.what() << '\n';
+    else if (argc > 1 && std::string_view(argv[1]) == "precompute")
         std::cerr << "Precompute failed: " << error.what() << '\n';
     else
         std::cerr << "Recording unavailable, incomplete or incompatible\n";

@@ -148,10 +148,13 @@ inline void extractFrame(std::string_view recording, Id id, const std::vector<un
 }
 
 using DecisionReview = std::function<std::string(Id, const Observation&, const Frame&, const Scene&)>;
+// Offline surveys use stored pixels, independent of the installed driving profile.
+using SurveyReview = std::function<std::string(Id, const Observation&, const Frame&, cv::Size)>;
 
 inline void replay(std::string_view recording, std::ostream& out, Id selected = 0,
                    void (*precompute)(const fs::path&, const Scene&) = nullptr,
-                   DecisionReview (*decisions)(RecordingAttempt, Id, const fs::path&) = nullptr) {
+                   DecisionReview (*decisions)(RecordingAttempt, Id, const fs::path&) = nullptr,
+                   SurveyReview survey = {}) {
     const Id extract = precompute ? 0 : selected;
     std::ifstream input(recordingPath(recording), std::ios::binary, _SH_DENYWR);
     input.exceptions(std::ios::badbit | std::ios::failbit);
@@ -177,14 +180,14 @@ inline void replay(std::string_view recording, std::ostream& out, Id selected = 
     } else if (header.version != Header::legacyVersion || (header.stride != sizeof(Telemetry) && header.stride != m2Stride))
         throw std::invalid_argument("wrong recording version");
     auto folder = recordedWorld ? calibrationRoot() / std::to_string(recordedWorld) : dataRoot() / "profile";
-    auto calibration = extract ? Calibration{} : loadCalibration(folder);
+    auto calibration = extract || survey ? Calibration{} : loadCalibration(folder);
     if ((precompute || decisions) && (calibration.origin.x != header.origin.x || calibration.origin.z != header.origin.z))
         throw std::invalid_argument("recorded origin mismatch");
     DecisionReview review;
     if (decisions) review = decisions(owner, std::stoull(std::string(recording)), folder);
     const auto profileSize = calibration.profile.resolution;
     Observer observer(header.origin, std::move(calibration.profile));
-    auto world = extract ? WorldModel{} : loadWorld(header.origin, folder);
+    auto world = extract || survey ? WorldModel{} : loadWorld(header.origin, folder);
     Id id = previousObservation;
     while (input.peek() != EOF) {
         if (id >= 9007199254740991ULL) throw std::invalid_argument("invalid observation id");
@@ -220,17 +223,23 @@ inline void replay(std::string_view recording, std::ostream& out, Id selected = 
                 if (source.stored() != frame.image.size()) throw std::invalid_argument("wrong frame resolution");
                 dimensions = std::format(R"(,"original_width":{},"original_height":{},"stored_width":{},"stored_height":{})",
                                          source.width, source.height, frame.image.cols, frame.image.rows);
-                if (extract) {
+                if (extract && !survey) {
                     if (!cv::imencode(".png", frame.image, encoded)) throw std::runtime_error("cannot export PNG");
                 } else if (!profileSize.empty() && frame.image.size() != cv::Size(source.width, source.height)) {
                     // Template and ground coordinates refer to the original game window.
                     cv::resize(frame.image, frame.image, {source.width, source.height}, 0, 0, cv::INTER_LINEAR);
                 }
             }
-            if (extract) return extractFrame(recording, id, encoded);
+            if (extract && !survey) return extractFrame(recording, id, encoded);
         }
-        if (extract) throw std::invalid_argument("no frame");
+        if (extract && !bytes) throw std::invalid_argument("no frame");
         auto obs = observer.observe(frame, now);
+        if (survey) {
+            auto originalSize = compact ? cv::Size(source.width, source.height) : frame.image.size();
+            auto fields = survey(id, obs, frame, originalSize);
+            if (extract) return;
+            dimensions += fields;
+        }
         auto scene = world.observe(obs, frame, double(commandWindowUs) / 1e6);
         if (recordedWorld && scene.version && recordedWorld != scene.version)
             throw std::invalid_argument("recorded depot mismatch");

@@ -8,6 +8,8 @@ M3 增加了[空场低速演练](docs/control.md)。默认仍由玩家驾驶。�
 
 观测与录制可独立开启。后台在有货运任务且未暂停时尝试采集游戏前台窗口。只开启观测时画面仅在内存中处理。识别需要本地样本标定，见[录制、回放与实机验收](docs/observation.md)。后续范围见[开发计划](docs/development-plan.md)。
 
+首个实机样本已完成[里昂 Tradeaux 离线初标](docs/lyon-survey.md)。用 `dockpilot-replay survey` 复核六个弧角、提示变化及停靠认可时的车组位姿。该功能仅用于回放，不改变驾驶授权或正式支持清单。
+
 ## 构建和自动验证
 
 在 Windows 10 1903+ 或 Windows 11 x64 上使用 VS 2022 的 C++ 桌面工具、Windows SDK、CMake 3.22+ 和 Windows PowerShell。下载并解压 [SCS SDK 1.17](https://download.eurotrucksimulator2.com/scs_sdk_1_17.zip)，指向包含 `include/scssdk_telemetry.h` 的目录。另需 [OpenCV 4.12 Windows x64](https://github.com/opencv/opencv/releases/tag/4.12.0) 预编译包，指向包含 OpenCVConfig.cmake 的 build 目录。准备好后构建和运行期间均无需联网。
