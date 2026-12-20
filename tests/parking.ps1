@@ -95,6 +95,27 @@ function Test-AttemptResult($change, $expected = 'unknown') {
     } catch { "report-$change threw $($_.Exception.Message)" }
 }
 $failures = @()
+# On a view change, a pre-grant observation can have a known job and profile but no bay.
+foreach ($change in 'same','job_id','world_version','depot_id','rig_id') {
+    $inserted = $false
+    $lines | ForEach-Object {
+        $row = $_ | ConvertFrom-Json
+        if (!$inserted -and $row.attempt_id -eq $id -and $row.event -eq 'observation' -and
+            $row.data.target_id -and $row.mono_us -lt $grant.mono_us) {
+            $view = $_ | ConvertFrom-Json
+            $view.data.target_id = $null
+            $view.data.visual_reason = 'view_changed'
+            if ($change -ne 'same') { $view.data.$change = 999 }
+            $view | ConvertTo-Json -Depth 4 -Compress
+            $inserted = $true
+        }
+        if ($inserted) { ++$row.seq }
+        $row | ConvertTo-Json -Depth 4 -Compress
+    } | Set-Content -LiteralPath (Join-Path $copy.FullName $core.Name) -Encoding Ascii
+    if (!$inserted) { throw 'No pre-grant target observation' }
+    $expected = if ($change -eq 'same') { 'completed' } else { 'unknown' }
+    $failures += @(Test-AttemptResult "view-$change" $expected)
+}
 $motion = @($trace | Where-Object event -eq 'input.motion')
 foreach ($change in 'motionTime','shiftedTime','zeroTime','negativeTime','fractionTime','flagTime','sparseTime',
     'issuedBefore','issuedEqual') {
