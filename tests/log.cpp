@@ -2,6 +2,7 @@
 #include "files.hpp"
 #include <fstream>
 #include <atomic>
+#include <vector>
 
 using namespace dp;
 int main(int argc, char** argv) try {
@@ -136,6 +137,25 @@ int main(int argc, char** argv) try {
     CHECK(lines.find(R"("accepted":true,"parking_brake":false)") != std::string::npos);
     CHECK(lines.find(R"("accepted":true,"parking_brake":true)") != std::string::npos);
     CHECK(lines.find("core.stopped") != std::string::npos);
+
+    std::vector<std::string> rows;
+    {
+        Log log([&](std::string_view row) { rows.emplace_back(row); return true; }, {123, 789, "core"});
+        ControlData c{42, 1, {}, Telemetry{.captured = monoUs()}};
+        log.record("control.request", "", 42, {}, {}, c);
+        log.record("plan", "", 42);
+        ++c.command;
+        log.record("control.request", "", 42, {}, {}, c);
+        log.record("plan", "NO_SAFE_PLAN", 42);
+        ++c.command;
+        log.record("control.request", "", 42, {}, {}, c);
+        log.record("maneuver", "NO_SAFE_PLAN", 42);
+    }
+    CHECK(rows.size() == 6);
+    CHECK(rows[2].find("target_brake") == std::string::npos);
+    CHECK(rows[3].find(R"("context":[{"seq":3,)") != std::string::npos);
+    CHECK(rows[4].find("target_brake") != std::string::npos);
+    CHECK(rows[5].find("context") == std::string::npos);
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what();

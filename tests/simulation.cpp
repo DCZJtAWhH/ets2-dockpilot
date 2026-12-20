@@ -158,7 +158,11 @@ int main(int argc, char** argv) try {
         Message request{.instance = 42, .attempt = monoUs()};
         auto poll = [&] {
             ++request.seq;
-            return session.update(request);
+            auto c = session.update(request);
+            if (replan && c.authorization)
+                log.record("control.request", c.status.reason.data(), request.attempt, {}, {},
+                           ControlData{c.authorization, c.seq, {c.steer, c.throttle, c.brake}, obs.sample, c});
+            return c;
         };
         auto observe = [&](Id id) {
             auto now = obs.sample.captured = monoUs();
@@ -172,6 +176,8 @@ int main(int argc, char** argv) try {
         request.authorization = request.attempt;
         request.released = true;
         CHECK(poll().status.phase == Phase::planning);
+        // A second hold within the sampling interval leaves details for the obstruction to recover.
+        if (replan) CHECK(poll().status.phase == Phase::planning);
         observe(2);
         // Withhold the next poll until a fresher pose supersedes the planning hold.
         eventually([&] { return observed.load(); });

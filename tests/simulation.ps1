@@ -30,6 +30,7 @@ if ($LASTEXITCODE -or $origin.Count -ne 1 -or $moves.Count -ne 1 -or
     throw 'Tracking lost the original planning pose or invented a command for the superseded hold'
 }
 
+$env:DOCKPILOT_RECORD = '0'
 $command = & "$Bin/simulation_test.exe" superseded replan
 if ($LASTEXITCODE) { throw 'Could not replan between polls' }
 $trace = & "$Bin/dockpilot-diag.exe" export 19 | ConvertFrom-Json
@@ -57,6 +58,14 @@ if ($LASTEXITCODE -or $trigger.Count -ne 1 -or $trigger[0].data.world_reason -ne
     $trigger[0].reason_code -ne 'BLOCKED' -or $trace[-1].first_anomaly -ne 'BLOCKED' -or
     $null -ne $trigger[0].data.command_id -or $moves[0].data.observation_id -ne 4) {
     throw 'A transient obstruction must preserve its original observation before the next poll'
+}
+$requests = @($trace | Where-Object event -eq 'control.request')
+$history = $trigger[0].data.context
+if ($requests.Count -ne 3 -or $null -ne $requests[1].data.target_brake -or
+    $history.Count -ne 1 -or $history[0].seq -ne $requests[1].seq -or
+    $history[0].target_brake -ne 1 -or $requests[2].data.target_brake -ne 1 -or
+    @($trace | Where-Object { $_.data.context }).Count -ne 1) {
+    throw 'The first blocked observation must restore the sparse request once and preserve the next hold'
 }
 $export | Set-Content -LiteralPath "$env:LOCALAPPDATA/replan.jsonl" -Encoding Ascii
 $group = (& "$PSScriptRoot/../tools/report.ps1" -Exports $env:LOCALAPPDATA | ConvertFrom-Json).groups[0]
