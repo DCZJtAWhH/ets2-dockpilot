@@ -102,7 +102,7 @@ inline Row decode(std::string_view line, std::string_view run) {
     static const std::set<std::string> reasons{
         "", "M1_DISABLED", "INVALID_HELLO", "START_FAILED", "CORE_EXITED", "PIPE_LOST",
         "VERSION_MISMATCH", "SELF_CHECK_FAILED", "HEARTBEAT_TIMEOUT", "INVALID_HEARTBEAT",
-        "RESTART_LIMIT", "RECORD_INTERRUPTED", "INVALID_PROFILE", "WRITE_FAILED", "OBSERVER_ERROR",
+        "RESTART_LIMIT", "RECORD_INTERRUPTED", "INVALID_PROFILE", "WRITE_FAILED", "RECORDING_BACKLOG", "OBSERVER_ERROR",
         "EXIT", "DRIVING", "BRAKE", "NOT_READY", "FOCUS_LOST", "PAUSED", "RELOAD", "JOB_CHANGED",
         "STALE_TELEMETRY", "CORE_LOST", "INVALID_COMMAND", "EXPIRED", "SHIFT_FAILED", "PARK_FAILED",
         "NO_RESPONSE", "OVERSPEED", "TEST_STOP", "UNCONFIRMED", "WRONG_DIRECTION", "SUPERSEDED", "REVOKED",
@@ -150,7 +150,12 @@ inline Row decode(std::string_view line, std::string_view run) {
         if (json.GetNamedValue(L"sim_time").ValueType() != winrt::Windows::Data::Json::JsonValueType::Null)
             row.observation.simulation = number(json, L"sim_time");
     }
-    if (row.event == "maneuver") {
+    if ((row.event == "observation" || row.event == "recording.failed") &&
+        json.GetNamedValue(L"recording_id").ValueType() != winrt::Windows::Data::Json::JsonValueType::Null)
+        row.observation.recording = number(json, L"recording_id");
+    if (row.event == "recording.failed") {
+        row.observation.fields = typedFields(data, {L"observation_id"}, {});
+    } else if (row.event == "maneuver") {
         row.observation.fields = typedFields(data,
             {L"authorization_id", L"command_id", L"captured_us", L"observation_id", L"plan_id",
              L"search_stage", L"planning_us", L"nodes", L"collision_rejects", L"fold_rejects", L"pruned",
@@ -174,8 +179,6 @@ inline Row decode(std::string_view line, std::string_view run) {
              L"direction", L"issued_us", L"expires_us"},
             {L"parking_brake", L"connected", L"up", L"down", L"park", L"stop"});
     } else if (row.event == "observation") {
-        if (json.GetNamedValue(L"recording_id").ValueType() != winrt::Windows::Data::Json::JsonValueType::Null)
-            row.observation.recording = number(json, L"recording_id");
         row.observation.fields = observationFields(data);
         row.accepted = data.GetNamedBoolean(L"accepted", false);
         row.promptConflict = row.accepted != (data.GetNamedString(L"prompt") == L"acceptance");

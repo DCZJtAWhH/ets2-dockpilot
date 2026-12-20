@@ -116,7 +116,8 @@ int timeline(std::string_view run, Id attempt) {
         std::cout << row.encode(run);
         if (row.event == "plugin.loaded") openPlugins.insert(row.instance);
         if (row.event == "plugin.stopped") openPlugins.erase(row.instance);
-        if (!key) continue;
+        // A failed manual recording can have an ID without a single observation.
+        if (!key || (!row.attempt && row.event == "recording.failed")) continue;
         auto& status = attempts[key];
         if (row.attempt && (regressed || !status.completion.accept(row))) status.conflict = true;
         if (row.warning() && status.first.empty()) status.first = row.reason;

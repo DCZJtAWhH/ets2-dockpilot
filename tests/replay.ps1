@@ -52,6 +52,45 @@ foreach ($scenario in 'parking_slow_frame','parking_slow_start') {
         throw "a telemetry gap in $scenario did not suspend recording before exit"
     }
 }
+$slow = & .\host.exe parking_slow_disk
+if ($LASTEXITCODE) { throw 'slow recording disk interrupted driving or takeover' }
+$env:LOCALAPPDATA = Join-Path $Bin $slow
+$run = Get-ChildItem "$env:LOCALAPPDATA\DockPilot\logs" -Directory | Select-Object -First 1
+$trace = & .\dockpilot-diag.exe export $run.Name | ConvertFrom-Json
+$backlog = @($trace | Where-Object reason_code -eq 'RECORDING_BACKLOG')
+$exit = $trace | Where-Object event -eq 'takeover.player'
+if ($LASTEXITCODE -or $backlog.Count -ne 1 -or !$backlog[0].recording_id -or !$exit.attempt_id -or
+    $backlog[0].attempt_id -ne $exit.attempt_id -or $backlog[0].mono_us -ge $exit.mono_us) {
+    throw 'missing recording backlog evidence before player takeover'
+}
+$prefix = @(& .\dockpilot-replay.exe replay $backlog[0].recording_id | ConvertFrom-Json)
+if ($LASTEXITCODE -or !$prefix.Count -or $prefix[-1].frame_us -ge $backlog[0].mono_us -or
+    $prefix[-1].observation_id + 1 -ne $backlog[0].data.observation_id) {
+    throw 'expected a replayable recording ending before the backlog'
+}
+$failed = & .\host.exe parking_record_failure
+if ($LASTEXITCODE) { throw 'recording failure interrupted driving or takeover' }
+$env:LOCALAPPDATA = Join-Path $Bin $failed
+$run = Get-ChildItem "$env:LOCALAPPDATA\DockPilot\logs" -Directory | Select-Object -First 1
+$trace = & .\dockpilot-diag.exe export $run.Name | ConvertFrom-Json
+$failure = @($trace | Where-Object event -eq 'recording.failed')
+if ($LASTEXITCODE -or $failure.Count -ne 1 -or !$failure[0].recording_id -or
+    $failure[0].reason_code -ne 'WRITE_FAILED' -or $failure[0].data.observation_id -ne 1 -or
+    $trace[-1].unknown_attempts -ne 0 -or !($trace | Where-Object event -eq 'takeover.player') -or
+    ($trace | Where-Object { $_.data.world_reason -eq 'blocked' -and $_.recording_id })) {
+    throw 'failed recording must identify the first missing observation without creating an attempt'
+}
+# Only the recording failure survived, outside any driving attempt.
+$only = $failure[0]
+$only.attempt_id = $null
+$only.run_id = '123'
+$only.seq = 1
+$folder = New-Item -ItemType Directory -Path "$env:LOCALAPPDATA\DockPilot\logs\123"
+$only | ConvertTo-Json -Depth 4 -Compress | Set-Content -Encoding Ascii "$folder\core-$($only.instance_id)-0.jsonl"
+$trace = & .\dockpilot-diag.exe export 123 | ConvertFrom-Json
+if ($LASTEXITCODE -or $trace[0].recording_id -ne $only.recording_id -or $trace[-1].unknown_attempts -ne 0) {
+    throw 'standalone recording failure was counted as a driving attempt'
+}
 $root = & .\host.exe record
 if ($LASTEXITCODE) { throw 'record host failed' }
 $env:LOCALAPPDATA = Join-Path $Bin $root

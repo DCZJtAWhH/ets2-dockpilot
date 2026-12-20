@@ -64,11 +64,13 @@ int main(int argc, char** argv) try {
         log.record("plugin.loaded");
         eventually([&] { return writing.load(); });
         for (int i = 0; i < 10000; ++i) log.record("heartbeat");
+        log.record("recording.failed", "RECORDING_BACKLOG", 42, {}, {R"(,"observation_id":17)", {}, 51});
         log.record("attempt.finished", "M1_DISABLED", 42);
         CHECK(GetTickCount64() - start < 400);
     }
     CHECK(lines.find("\"attempt_id\":42") != std::string::npos);
     CHECK(lines.find("M1_DISABLED") != std::string::npos);
+    CHECK(lines.find("RECORDING_BACKLOG") != std::string::npos);
     CHECK(lines.find("\"dropped\":9") != std::string::npos);
     CHECK(lines.find("\"queue_peak\":") != std::string::npos);
     CHECK(lines.size() < 100000);
