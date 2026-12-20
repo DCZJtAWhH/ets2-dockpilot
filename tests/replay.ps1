@@ -10,9 +10,8 @@ $frames = foreach ($file in $recordings) {
     & "$site\dockpilot-replay.exe" replay $file.BaseName | ConvertFrom-Json
     if ($LASTEXITCODE) { throw 'catalog replay failed' }
 }
-if (!($frames | Where-Object { $_.world_version -eq 5 -and $_.world_reason -eq 'clear' })) {
-    throw 'replay did not load the recorded depot'
-}
+$clear = $frames | Where-Object { $_.world_version -eq 5 -and $_.world_reason -eq 'clear' } | Select-Object -First 1
+if (!$clear) { throw 'replay did not load the recorded depot' }
 $run = Get-ChildItem "$env:LOCALAPPDATA\DockPilot\logs" -Directory | Select-Object -First 1
 $trace = & .\dockpilot-diag.exe export $run.Name | ConvertFrom-Json
 $blocked = $trace | Where-Object { $_.event -eq 'observation' -and $_.attempt_id -and
@@ -24,6 +23,32 @@ if (!$replayed -or $replayed.world_reason -ne 'blocked' -or $replayed.available_
     $replayed.required_m -ne $blocked.data.required_m) {
     throw 'replay changed stopping clearance or failed to reproduce the intrusion'
 }
+$depot = "$site\calibration\5"
+$cache = "$depot\1.dps"
+& "$site\dockpilot-replay.exe" precompute $replayed.recording_id $replayed.observation_id
+if (!$LASTEXITCODE -or (Get-ChildItem $depot -Include *.dps,*.tmp -Recurse)) {
+    throw 'precomputed a blocked observation or left partial files'
+}
+$profile = "$depot\profile.txt"
+$settings = Get-Content -LiteralPath $profile -Raw
+Set-Content -LiteralPath $profile -Encoding Ascii -Value ($settings -replace '^0 ', '12 ')
+& "$site\dockpilot-replay.exe" precompute $clear.recording_id $clear.observation_id
+if (!$LASTEXITCODE -or (Test-Path $cache)) { throw 'accepted a different calibration origin' }
+Set-Content -LiteralPath $profile -Encoding Ascii -Value $settings
+& "$site\dockpilot-replay.exe" precompute $clear.recording_id 999999
+if (!$LASTEXITCODE -or (Test-Path $cache)) { throw 'used another observation when evidence was missing' }
+& "$site\dockpilot-replay.exe" precompute $clear.recording_id $clear.observation_id
+if ($LASTEXITCODE -or !(Test-Path -LiteralPath $cache) -or !(Get-Item -LiteralPath $cache).Length) {
+    throw 'cannot precompute the recorded target in the matching depot'
+}
+Set-Content -LiteralPath $cache -Encoding Ascii -Value 'keep'
+$ErrorActionPreference = 'Continue'
+$refusal = & "$site\dockpilot-replay.exe" precompute $clear.recording_id $clear.observation_id 2>&1
+$ErrorActionPreference = 'Stop'
+if (!$LASTEXITCODE -or (Get-Content -LiteralPath $cache) -ne 'keep' -or (Get-ChildItem $depot -Filter '*.tmp')) {
+    throw 'overwrote an existing cache or left partial files'
+}
+if ("$refusal" -notmatch 'cache') { throw 'reported a recording error for an existing cache' }
 $next = $trace | Where-Object { $_.event -eq 'observation' -and $_.data.world_version -eq 1 -and
     $_.data.frame_us } | Select-Object -First 1
 if (!$next -or $next.data.observation_id -le 1 -or $recordings.Count -lt 2) {
@@ -102,6 +127,10 @@ if ($LASTEXITCODE -or $data[0].speed_mps -ne -2.5 -or $data[0].truck_y_m -ne -21
     $data[0].sim_time -ne 42000 -or $data[0].visual_reason -ne 'no_frame' -or
     $data[0].destination_city -ne 'city' -or $data[0].destination_company -ne 'company') {
     throw 'did not reproduce the SDK sample'
+}
+& .\dockpilot-replay.exe precompute $attempt.BaseName $data[0].observation_id
+if (!$LASTEXITCODE -or (Get-ChildItem $env:LOCALAPPDATA -Filter '*.dps' -Recurse)) {
+    throw 'precomputed without a recorded image or verified target'
 }
 $run = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'DockPilot\logs') -Directory | Select-Object -First 1
 $timeline = & .\dockpilot-diag.exe export $run.Name $attempt.BaseName
