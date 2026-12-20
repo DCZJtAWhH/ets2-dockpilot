@@ -62,8 +62,8 @@ Profile camera() {
 struct Attempt {
     Observer observer{{100, 200}, camera()};
     WorldModel world;
-    Attempt() {
-        std::istringstream input(survey);
+    explicit Attempt(const std::string& calibration = survey) {
+        std::istringstream input(calibration);
         world = WorldModel(input, {100, 200});
     }
     Scene next(Telemetry t, const Frame& frame, Id delay = 0) {
@@ -80,6 +80,23 @@ int main() try {
     CHECK(scene.target.x == -11 && scene.target.y == 0);
     CHECK(scene.rig.truck.x == 4 && scene.rig.trailer.x == -3.5);
     CHECK(scene.vehicle.drawbar == 8);
+    // The centre is surveyed, but the rear corners lie west of the calibrated ground.
+    std::string partial(survey);
+    partial.replace(partial.find("20 20 -18"), 9, "80 20 -12");
+    partial.replace(partial.find("20 280 -18"), 10, "80 280 -12");
+    auto unseen = Attempt(partial).next(telemetry(10000), picture(10000));
+    CHECK(!unseen.targetId && unseen.reason == "unconfirmed");
+    for (auto dimensions : {"7 1.5", "5 2.5"}) {
+        std::string mismatch(survey);
+        mismatch.replace(mismatch.find("5 1.5 0.23"), 5, dimensions);
+        auto wrongSize = Attempt(mismatch).next(telemetry(10000), picture(10000));
+        CHECK(!wrongSize.targetId && wrongSize.reason == "unconfirmed" && wrongSize.matches == 1);
+    }
+    // Size alone cannot disambiguate two bays with the same position and direction.
+    std::string overlap(survey);
+    overlap.replace(overlap.find("2 -8 4 0 3 5"), 12, "2 -8 0 0 3 7");
+    auto ambiguous = Attempt(overlap).next(telemetry(10000), picture(10000));
+    CHECK(!ambiguous.targetId && ambiguous.reason == "ambiguous_target" && ambiguous.matches == 2);
     for (int i = 0; i < 7; ++i) {
         auto t = telemetry(20000 + i);
         if (!i) t.geometry.wheelbase = 3.7;
@@ -173,9 +190,7 @@ int main() try {
     std::string slope(survey);
     auto start = slope.find("380 20");
     slope.replace(start, slope.find("20 280", start) - start, "380 100 18 13\n380 200 18 -13\n");
-    std::istringstream tilted(slope);
-    Attempt angled;
-    angled.world = WorldModel(tilted, {100, 200});
+    Attempt angled(slope);
     cv::Point2f top[]{{20,20}, {380,20}, {380,280}, {20,280}};
     cv::Point2f oblique[]{{20,20}, {380,100}, {380,200}, {20,280}};
     Frame view{10000};
