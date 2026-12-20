@@ -85,6 +85,10 @@ class Display {
         }
     }
     static std::wstring_view explain(std::string_view reason) {
+        if (reason == "BLOCKED") return L"停车空间不足";
+        if (reason == "MOVING") return L"请先停稳车组";
+        if (reason == "TRAILER_DISCONNECTED") return L"挂车未连接";
+        if (reason == "NO_JOB") return L"当前没有货运任务";
         if (reason == "INVALID_PROFILE") return L"缺少匹配的标定";
         if (reason == "UNSUPPORTED_BUILD") return L"当前游戏版本尚未适配";
         if (reason == "UNSUPPORTED") return L"当前游戏与标定组合未经验证";

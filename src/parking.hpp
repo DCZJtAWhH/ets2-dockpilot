@@ -45,7 +45,7 @@ class ParkingSession {
         Countdown countdown{};
         Phase phase{};
         std::string_view lastReason{};
-        bool released{};
+        bool offered{}, released{};
         Status status{};
         std::optional<Work> pending;
         struct Result { Decision decision; Work work; };
@@ -169,15 +169,17 @@ public:
             active.status.phase = Phase::checking;
             changed.notify_one();
         }
-        if (!id) return {};
+        if (!id || request.instance != active.instance) return {};
         auto now = monoUs();
         auto& status = active.status;
         if (offline) stop("OBSERVER_ERROR");
         if (now - id >= 4000000 && !active.target) stop("VIEW_LOST");
         if (request.authorization && !active.grant) {
-            if (request.authorization != id || status.phase != Phase::ready) return {};
+            if (request.authorization != id || !active.offered) return {};
+            // A rejection may cross a grant in flight. Return only a stop
+            // with the original cause, so Guard can revoke immediately.
             active.grant = id;
-            status.phase = Phase::planning;
+            status.phase = failed() ? Phase::incomplete : Phase::planning;
         }
         if (request.authorization != active.grant) return {};
         active.released = request.released;
@@ -190,6 +192,7 @@ public:
         Command command{request.instance, active.grant, request.seq, now, now + Command::lifetimeUs, 0, 0, 0, 1};
         command.stop = active.grant && stopping();
         command.status = status;
+        if (status.phase == Phase::ready) active.offered = true;
         if (active.result) {
             auto [d, work] = std::move(*active.result);
             active.result.reset();
@@ -256,6 +259,7 @@ public:
         if (!active.grant) {
             if (obs.accepted) return stop("ALREADY_ACCEPTED");
             if (obs.prompt == "acceptance") return stop("OLD_PROMPT");
+            if (scene.reason == "blocked") return stop("BLOCKED");
             if (scene.reason != "clear" || obs.prompt != "none" || std::abs(t.speedMps) > .02)
                 return stop("NOT_READY");
             const auto& v = scene.vehicle;

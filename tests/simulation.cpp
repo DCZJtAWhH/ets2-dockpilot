@@ -3,6 +3,7 @@
 #include "maneuver.hpp"
 #include "files.hpp"
 #include "maneuver_log.hpp"
+#include "parking.hpp"
 #include <limits>
 
 using namespace dp;
@@ -102,6 +103,56 @@ struct Attempt {
 
 #include "placements.hpp"
 int main(int argc, char** argv) try {
+    if (argc > 1 && std::string_view(argv[1]) == "handover") {
+        Log log([](std::string_view) { return true; }, {17, 42, "core"});
+        ParkingSession session(log);
+        Guard guard;
+        Observation obs{};
+        auto& t = obs.sample;
+        t.available = (1u << channelCount) - 1;
+        t.job = t.connected = obs.view = 1;
+        t.paused = 0;
+        t.geometry.build = {"1.62.0.65535"};
+        obs.inspected = true;
+        obs.profileVersion = 7;
+        Scene scene;
+        scene.version = scene.targetId = 1;
+        scene.vehicle = {3.6, .4, 7, .6, .8, .12, .15, .85, 1.15, .1, {}, .35, .5};
+        Response response{1, {-.6, -.3, 0., .3, .6}, .175};
+        Message request{.instance = 42};
+        std::string reason;
+        auto input = [&](Command c, bool start = false) {
+            t.captured = monoUs();
+            return guard.tick(t.captured, t, {.start = start}, true, request.instance, c,
+                [&](ControlEvent e) { if (std::string_view(e.name) == "authorization.revoked") reason = e.reason; },
+                true);
+        };
+        auto observe = [&](Id id, bool blocked) {
+            t.captured = monoUs();
+            scene.reason = blocked ? "blocked" : "clear";
+            scene.available = blocked ? .2 : 2;
+            session.observe(request.attempt, id, obs, t.captured, scene, response, 1, {}, {}, "INVALID_PROFILE");
+        };
+        CHECK(input({}, true) == (Output{.brake = 1}));
+        request.attempt = guard.attempt();
+        ++request.seq;
+        CHECK(session.update(request).status.phase == Phase::checking);
+        t.serviceBrake = 1;
+        observe(1, false);
+        ++request.seq;
+        CHECK(input(session.update(request)) == (Output{.brake = 1}));
+        request.authorization = guard.authorization();
+        CHECK(request.authorization && request.authorization == request.attempt);
+        // New obstacle between the ready reply and delivery of the grant.
+        observe(2, true);
+        ++request.seq;
+        CHECK(input(session.update(request)) == (Output{.brake = 1}));
+        CHECK(!guard.authorization() && reason == "BLOCKED");
+        observe(3, false);
+        ++request.seq;
+        CHECK(session.update(request).stop);
+        return 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "saturation") {
         Attempt lost;
         for (int i = 0; i < 80; ++i) lost.step();

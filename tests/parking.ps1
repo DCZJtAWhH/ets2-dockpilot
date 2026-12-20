@@ -1,6 +1,22 @@
 param([string]$Bin)
 $ErrorActionPreference = 'Stop'
 Set-Location $Bin
+$checks = & .\host.exe parking_preconditions
+if ($LASTEXITCODE -ne 0) { throw 'Preflight diagnostics failed' }
+$env:LOCALAPPDATA = Join-Path $Bin $checks
+$checkRun = (Get-ChildItem "$env:LOCALAPPDATA\DockPilot\logs" -Directory | Select-Object -First 1).Name
+$all = & .\dockpilot-diag.exe export $checkRun | ConvertFrom-Json
+$requests = @($all | Where-Object event -eq 'attempt.requested')
+$expected = 'MOVING','TRAILER_DISCONNECTED','STALE_TELEMETRY','NO_JOB'
+if ($requests.Count -ne $expected.Count) { throw 'Missing rejected attempt' }
+foreach ($i in 0..($requests.Count - 1)) {
+    $refusal = & .\dockpilot-diag.exe export $checkRun $requests[$i].attempt_id | ConvertFrom-Json
+    if ($LASTEXITCODE -or $refusal[-1].result -ne 'rejected' -or $refusal[-1].gaps -or
+        $refusal[-1].final_reason -ne $expected[$i] -or $refusal[-1].first_anomaly -ne $expected[$i] -or
+        ($refusal | Where-Object { $_.data.authorization_id -or $_.event -eq 'input.applied' })) {
+        throw "Incorrect refusal evidence for $($expected[$i])"
+    }
+}
 $folder = & .\host.exe parking_catalog
 if ($LASTEXITCODE -ne 0) { throw 'Closed loop attempt failed' }
 $env:LOCALAPPDATA = Join-Path $Bin $folder

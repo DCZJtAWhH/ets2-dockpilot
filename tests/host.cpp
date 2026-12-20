@@ -1,4 +1,5 @@
 #include "check.hpp"
+#include "hint.hpp"
 #include "parking_signals.hpp"
 #include "control.hpp"
 #include <scssdk_telemetry.h>
@@ -207,7 +208,7 @@ dp::Output poll() {
     }
 }
 
-void telemetry(dp::Output feedback, int gear, float speed, bool parked) {
+void telemetry(dp::Output feedback, int gear, float speed, bool parked, bool coupled = true) {
     scs_telemetry_frame_start_t info{};
     info.simulation_time = GetTickCount64() * 1000;
     emit(SCS_TELEMETRY_EVENT_frame_start, &info);
@@ -215,6 +216,7 @@ void telemetry(dp::Output feedback, int gear, float speed, bool parked) {
         scs_value_t value{};
         value.type = input.type;
         if (parking && input.type == SCS_VALUE_TYPE_bool) value.value_bool.value = true;
+        if (parking && name == SCS_TELEMETRY_TRAILER_CHANNEL_connected) value.value_bool.value = coupled;
         if (parking && input.type == SCS_VALUE_TYPE_dplacement) {
             value.value_dplacement.position = {trailerX + (name.starts_with("truck") ? 9. : 5.), 0, 0};
             value.value_dplacement.orientation.heading = -.25f;
@@ -366,6 +368,27 @@ void catalog(const fs::path& root, std::string_view scenario) {
         list << i << " 7 " << i + 100 << " 21 " << build << " city company truck trailer keyboard 400 300 1 "
              << x << " 0 20\n";
     }
+}
+
+void rejectedStarts() {
+    auto reject = [](std::wstring_view detail, float speed, bool coupled, bool stale) {
+        CHECK(sample("") == dp::Output{});
+        telemetry({}, 1, speed, false, coupled);
+        if (stale) Sleep(170);
+        CHECK(SetEnvironmentVariableA("SIM_KEYS", "Z"));
+        CHECK(poll() == dp::Output{});
+        eventually([&] { return hint().find(detail) != std::wstring::npos; });
+        CHECK(hint().find(L"未启动") != std::wstring::npos);
+        CHECK(hint().find(L"玩家驾驶") != std::wstring::npos);
+    };
+    reject(L"请先停稳", .5f, true, false);
+    reject(L"挂车未连接", 0, false, false);
+    reject(L"遥测中断", 0, true, true);
+    scs_named_value_t empty{};
+    scs_telemetry_configuration_t config{SCS_TELEMETRY_CONFIG_job, &empty};
+    emit(SCS_TELEMETRY_EVENT_configuration, &config);
+    reject(L"没有货运任务", 0, true, false);
+    CHECK(messages.find("authorization.granted") == std::string::npos);
 }
 
 void blockedDuringHandover(ParkingSignals& signals) {
@@ -767,6 +790,7 @@ int main(int argc, char** argv) try {
             } else if (scenario == "parking_preload") preload(root);
             else if (scenario == "parking_camera") camera(signals);
             else if (scenario == "parking_handover_timeout") blockedDuringHandover(signals);
+            else if (scenario == "parking_preconditions") rejectedStarts();
             else if (scenario == "parking_old") stalePrompt(signals);
             else if (scenario == "parking_blind" || scenario == "parking_blocked" ||
                      scenario == "parking_contact" || scenario == "parking_intrusion")
