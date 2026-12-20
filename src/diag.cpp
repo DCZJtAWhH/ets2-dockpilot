@@ -5,6 +5,37 @@
 
 namespace {
 using namespace dp;
+
+// Only a completed attempt needs the full plugin handoff. Rejections and
+// historical observation-only recordings can lack a driving authorization.
+struct Completion {
+    static constexpr std::array<std::string_view, 6> order{
+        "attempt.requested", "authorization.granted", "safety.parked",
+        "authorization.revoked", "input.cleared", "attempt.finished"};
+    size_t next{};
+    std::string plugin;
+    std::string core;
+
+    bool accept(const Row& row) {
+        if (row.authorization && row.authorization != row.attempt) return false;
+        const bool step = std::ranges::find(order, row.event) != order.end();
+        if (row.process == "core") return !step && row.instance == core;
+        if (next == 0) {
+            if (row.event != order.front()) return false;
+            plugin = row.instance;
+            core = std::to_string(row.connection.peer);
+        }
+        if (!row.connection.peer || plugin.starts_with('0') || row.instance != plugin ||
+            std::to_string(row.connection.peer) != core) return false;
+        if (!step) return row.event != "observation";
+        if (next == order.size() || row.event != order[next] ||
+            row.authorization != (next ? row.attempt : 0) ||
+            row.reason != (next >= 3 ? "COMPLETED" : "")) return false;
+        ++next;
+        return true;
+    }
+};
+
 int timeline(std::string_view run, Id attempt) {
     std::vector<Row> rows;
     size_t gaps = 0;
@@ -27,12 +58,13 @@ int timeline(std::string_view run, Id attempt) {
     std::ranges::sort(rows, {}, [](auto& r) {
         return std::tie(r.mono, r.process, r.instance, r.seq);
     });
-    std::map<std::pair<std::string, std::string>, Id> previous;
+    std::map<std::pair<std::string, std::string>, const Row*> previous;
     std::set<std::string> peers;
     struct Attempt {
         bool requested{}, finished{}, rejected{}, observed{}, test{}, granted{}, takeover{}, accepted{}, parked{};
         std::string first, finalReason;
         Row::Target target{};
+        Completion completion;
         bool conflict{}, recognizedParked{};
 
         void observe(const Row& row) {
@@ -53,9 +85,12 @@ int timeline(std::string_view run, Id attempt) {
     std::set<std::string> openPlugins;
     for (const auto& row : rows) {
         auto& last = previous[{row.process, row.instance}];
-        if (row.seq <= last) continue;
-        if (row.seq != last + 1) ++gaps;
-        last = row.seq;
+        // Suppress identical copies only. Keep conflicting rows in the export so
+        // that a reused sequence cannot hide a revocation or a contradictory sample.
+        const bool regressed = last && row.seq <= last->seq;
+        if (regressed && row.seq == last->seq && row.encode(run) == last->encode(run)) continue;
+        if (row.seq != (last ? last->seq : 0) + 1) ++gaps;
+        if (!regressed) last = &row;
         auto key = row.attempt ? row.attempt : row.observation.recording;
         if (attempt && key && key != attempt) continue;
         if (row.connection.peer) peers.insert(std::to_string(row.connection.peer));
@@ -64,6 +99,7 @@ int timeline(std::string_view run, Id attempt) {
         if (row.event == "plugin.stopped") openPlugins.erase(row.instance);
         if (!key) continue;
         auto& status = attempts[key];
+        if (row.attempt && (regressed || !status.completion.accept(row))) status.conflict = true;
         if (row.warning() && status.first.empty()) status.first = row.reason;
         if (row.control) status.test = true;
         if (row.process == "plugin" && row.event == "authorization.granted") {
@@ -89,7 +125,8 @@ int timeline(std::string_view run, Id attempt) {
     for (auto& [id, status] : attempts) {
         if (status.observed && !status.requested) continue;
         if (status.finalReason == "COMPLETED" &&
-            (!status.parked || !status.requested || status.takeover || status.conflict))
+            (!status.parked || !status.requested || status.takeover || status.rejected || status.conflict ||
+             status.completion.next != Completion::order.size()))
             status.finished = false;
         if (!status.finished) ++unknown;
         if (!status.finished || !status.requested || (!status.test && !status.rejected)) ++gaps;

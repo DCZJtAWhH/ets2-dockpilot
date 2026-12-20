@@ -22,6 +22,8 @@ Get-ChildItem "$env:LOCALAPPDATA\DockPilot\recordings" -Filter *.dpr
 
 切换货场或低帧率暂停后恢复录制会生成新的 `recording_id`。新录制保留后台进程内连续的 `observation_id`，可直接按日志中的两个编号取帧。没有保存起始编号的旧文件仍从 1 编号，复核旧文件时请对照 `frame_us`。
 
+DPR4 逐帧保存指令有效期。使用相同标定回放时，入库尝试中的帧按 160 ms 指令窗口复核停车余量，手动画面按实际观测龄复核。DPR1 至 DPR3 未记录这个区别，回放沿用实际观测龄，可能低估入库期间的侵入风险。请对照当时导出的 `available_m`、`required_m` 和 `world_reason`。
+
 ## 用人工样本建立模板
 
 首次可以不放模板，保留图像供复查。固定游戏版本、窗口分辨率、UI 缩放和语言，用提取的完整窗口 PNG 原比例裁剪下列小图。保存在 `%LOCALAPPDATA%\DockPilot\profile`，使用同目录纯文本 `profile.txt` 指明位置。第一行依次是固定 SDK 原点 X₀、Z₀ 和整图宽高，其余各行依次给出以下五张模板在整图内的左上角像素 x、y。最后可另加一行正整数标定版本，省略时取 1。以下数字仅示意。

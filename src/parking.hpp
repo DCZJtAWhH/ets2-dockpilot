@@ -42,6 +42,7 @@ class ParkingSession {
         Id id{}, instance{}, grant{}, target{}, world{}, observation{}, captured{}, controlled{};
         Id logged{}, plan{}, segment{};
         Id obstruction{};
+        Countdown countdown{};
         Phase phase{};
         std::string_view lastReason{};
         bool released{};
@@ -87,6 +88,7 @@ class ParkingSession {
             }
             auto work = std::move(*active.pending);
             auto obstruction = std::exchange(active.obstruction, Id{});
+            auto countdown = active.countdown;
             active.pending.reset();
             lock.unlock();
             if (attempt != work.attempt) {
@@ -100,7 +102,7 @@ class ParkingSession {
                 drive.emplace(work.response, std::move(search));
             }
             auto decision = drive->next(work.instance, attempt, 0, work.sample, work.scene,
-                                        double(monoUs() - work.captured) / 1e6, obstruction);
+                                        double(monoUs() - work.captured) / 1e6, countdown, obstruction);
             if (std::string_view(decision.reason) == "ALIGNED") {
                 if (!aligned) aligned = work.captured;
                 decision.command.stop = false;
@@ -130,6 +132,7 @@ class ParkingSession {
                     decision.command.direction > 0 ? Phase::adjusting :
                     decision.command.direction < 0 ? Phase::reversing : Phase::planning;
                 status.seconds = unsigned((decision.resumeUs + 999999) / 1000000);
+                status.resumeRound = decision.command.status.resumeRound;
                 strcpy_s(status.reason.data(), status.reason.size(), decision.reason);
             }
             active.result.emplace(decision, std::move(work));
@@ -173,6 +176,7 @@ public:
         }
         if (request.authorization != active.grant) return {};
         active.released = request.released;
+        active.countdown = request.countdown;
         if (now - id >= 180000000) stop("EXPIRED");
         if (active.captured && now - active.captured >= Command::lifetimeUs) stop("VIEW_LOST");
         Command command{request.instance, active.grant, request.seq, now, now + Command::lifetimeUs, 0, 0, 0, 1};
@@ -270,6 +274,7 @@ public:
             if (!active.obstruction) active.obstruction = t.captured;
             active.pending.reset();
             status.phase = Phase::waiting;
+            status.resumeRound = 0;
             strcpy_s(status.reason.data(), status.reason.size(), "BLOCKED");
         }
         if (!active.released || active.controlled >= t.captured) return;

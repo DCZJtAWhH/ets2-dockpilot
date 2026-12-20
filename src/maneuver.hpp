@@ -21,6 +21,7 @@ class Maneuver {
         const Telemetry& t;
         const Scene& scene;
         double age, dt;
+        Countdown countdown;
         bool stopped() const { return std::abs(t.speedMps) <= .02; }
         Decision finish(const char* reason) const {
             auto command = hold;
@@ -31,7 +32,7 @@ class Maneuver {
 
     Search search;
     Response response;
-    Id current{}, last{}, target{}, resumeAt{}, blocked{}, plan{}, elapsed{};
+    Id current{}, last{}, target{}, resumeRound{}, blocked{}, plan{}, elapsed{};
     std::vector<Box> obstruction;
     Route route;
     size_t segment{};
@@ -76,7 +77,7 @@ class Maneuver {
     // telemetry sample already has a clear view.
     void obstructed(Id at) {
         if (!blocked) blocked = at;
-        resumeAt = 0;
+        resumeRound = 0;
         prepared = false;
         obstruction.clear();
     }
@@ -196,7 +197,7 @@ class Maneuver {
         const bool safe = scene.reason == "clear" &&
             clearance(scene, scene.rig) > stoppingDistance(scene.vehicle, t.speedMps, tick.age);
         if (!last && (!safe || !tick.stopped())) return tick.finish("NOT_READY");
-        if (!safe || (blocked && !prepared && (!tick.stopped() || stillBlocked(scene)))) return wait(tick);
+        if (!safe || (blocked && (!tick.stopped() || (!prepared && stillBlocked(scene))))) return wait(tick);
 
         if (route.segments.empty() || (blocked && !prepared)) {
             if (!tick.stopped()) return brake(tick, "UNCONFIRMED");
@@ -205,9 +206,11 @@ class Maneuver {
         }
         if (prepared && !profile(route, scene, tick.age)) return wait(tick);
         if (blocked) {
-            if (!resumeAt) resumeAt = t.captured + 3000000;
-            if (t.captured < resumeAt) return {tick.hold, "RESUMING"};
-            blocked = resumeAt = 0;
+            if (!resumeRound) resumeRound = t.captured;
+            // Require a new, safe scene captured after the full visible notice.
+            // Never advance tracking while a display acknowledgement is pending.
+            if (tick.countdown.remaining(resumeRound, t.captured)) return {tick.hold, "RESUMING"};
+            blocked = 0;
         }
         prepared = false;
         return follow(tick);
@@ -237,7 +240,7 @@ public:
     }
 
     Decision next(Id instance, Id authorization, Id seq, const Telemetry& t, const Scene& scene, double age,
-                  Id lastObstruction = 0) {
+                  Countdown countdown, Id lastObstruction = 0) {
         if (!authorization) return {};
         if (current != authorization) {
             *this = Maneuver(response, std::move(search));
@@ -249,7 +252,7 @@ public:
         auto remaining = now < authorization || now - authorization >= timeLimit ? 0 : timeLimit - (now - authorization);
         Command hold{instance, authorization, seq, now, now + Command::lifetimeUs, 0, 0, 0, 1};
         feedback.reset();
-        auto result = decide({hold, t, scene, age, std::min(.16, double(now - last) / 1e6)}, remaining);
+        auto result = decide({hold, t, scene, age, std::min(.16, double(now - last) / 1e6), countdown}, remaining);
         last = now;
         result.plan = plan;
         result.elapsedUs = elapsed;
@@ -260,7 +263,8 @@ public:
         result.tracking = feedback;
         result.saturationUs = saturated && now >= saturated ? now - saturated : 0;
         result.remainingUs = remaining;
-        result.resumeUs = resumeAt > now ? resumeAt - now : 0;
+        result.command.status.resumeRound = resumeRound;
+        if (blocked && resumeRound) result.resumeUs = countdown.remaining(resumeRound, now);
         result.ageSeconds = age;
         return result;
     }

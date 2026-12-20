@@ -12,6 +12,7 @@ struct Attempt {
     Guard guard;
     Maneuver drive{Response{1, {-.6, -.3, 0., .3, .6}, .175}};
     Id seq{};
+    Countdown display{};
     bool stuck{}, stuckGear{};
     double age{.02};
     bool weakStop{};
@@ -85,7 +86,9 @@ struct Attempt {
         rig.articulation = wrap(rig.truck.angle - rig.trailer.angle);
         if (std::abs(t.speedMps) > .02) CHECK(std::abs(rig.articulation) < v.hard);
         CHECK(clearance(scene, scene.rig) > stoppingDistance(scene.vehicle, t.speedMps, age));
-        auto decision = drive.next(42, guard.authorization(), ++seq, t, scene, age);
+        auto decision = drive.next(42, guard.authorization(), ++seq, t, scene, age, display);
+        auto round = decision.command.status.resumeRound;
+        if (round != display.round) display = {round, t.captured};
         if (decision.tracking) overshoot = std::max(overshoot, decision.tracking->overshoot);
         if (core && decision.command.seq)
             recordManeuver(*core, guard.attempt(), t.captured, decision, t, scene);

@@ -489,17 +489,19 @@ void stalePrompt(ParkingSignals& signals) {
     CHECK(sample("X", out) == dp::Output{});
 }
 
+void exitOnIntrusion(ParkingSignals& signals, dp::Output out) {
+    signals.intrusion.set();
+    eventually([&] {
+        out = sample("Z", out, -1);
+        return out.brake == 1 && hint().find(L"遇阻等待") != std::wstring::npos;
+    });
+    CHECK(!out.throttle && sample("X", out, -1) == dp::Output{});
+    signals.intrusion.set(false);
+}
+
 void interruptedView(ParkingSignals& signals, std::string_view scene) {
     auto out = startReverse();
-    if (scene == "parking_intrusion") {
-        signals.intrusion.set();
-        eventually([&] {
-            out = sample("Z", out, -1);
-            return out.brake == 1 && hint().find(L"遇阻等待") != std::wstring::npos;
-        });
-        CHECK(!out.throttle && sample("X", out, -1) == dp::Output{});
-        return;
-    }
+    if (scene == "parking_intrusion") return exitOnIntrusion(signals, out);
     bool blocked = scene == "parking_blocked";
     if (blocked) signals.blocked.set();
     else if (scene == "parking_blind") signals.blind.set();
@@ -532,11 +534,15 @@ void interruptedView(ParkingSignals& signals, std::string_view scene) {
         auto clear = GetTickCount64();
         signals.blocked.set(false);
         wait(L"3 秒后继续");
+        auto displayed = GetTickCount64();
         eventually([&] {
             out = sample("Z", out, -1);
+            if (GetTickCount64() - displayed < 3000)
+                CHECK(!out.throttle && out.brake == 1 && !out.up && !out.down && !out.park);
             return out.throttle > 0;
         });
         CHECK(GetTickCount64() - clear >= 3000);
+        CHECK(GetTickCount64() - displayed >= 3000);
         CHECK(sample("X", out, -1) == dp::Output{});
         return;
     }
@@ -561,7 +567,8 @@ int main(int argc, char** argv) try {
     if (scenario == "unwritable" || scenario == "no_frames" || scenario == "parking_unwritable")
         std::ofstream(root / "DockPilot") << "blocked";
     wchar_t record[2]{};
-    bool recording = scenario == "record" || scenario == "parking_record" ||
+    bool slowFrame = scenario == "parking_slow_frame" || scenario == "parking_slow_start";
+    bool recording = scenario == "record" || scenario == "parking_record" || slowFrame ||
         scenario == "parking_low_rate" || (scenario == "exercise" &&
         GetEnvironmentVariableW(L"DOCKPILOT_TEST_RECORD", record, 2) == 1 && record[0] == '1');
     CHECK(SetEnvironmentVariableW(L"DOCKPILOT_RECORD", recording ? L"1" : L"0"));
@@ -669,7 +676,25 @@ int main(int argc, char** argv) try {
         if (simulatedView && scenario != "parking_build") {
             ParkingSignals signals{GetCurrentProcessId()};
             if (scenario == "parking_camera") signals.alternateView.set();
-            if (scenario == "parking_record" || scenario == "parking_low_rate" || scenario == "parking_changed") {
+            if (slowFrame) {
+                // Queue a gap either before the first post-request sample or between two later samples.
+                signals.slowFrame.set();
+                eventually([&] {
+                    CHECK(sample("S") == dp::Output{});
+                    return !signals.slowFrame.visible();
+                });
+                auto out = sample("ZS", {.brake = 1});
+                if (scenario == "parking_slow_frame") out = sample("ZS", out);
+                CHECK(out == (dp::Output{.brake = 1}));
+                Sleep(75);
+                eventually([&] {
+                    out = sample("ZS", out);
+                    CHECK(out == (dp::Output{.brake = 1}));
+                    return messages.find("authorization.granted") != std::string::npos;
+                });
+                CHECK(sample("X", out) == dp::Output{});
+                CHECK(messages.find("takeover.player EXIT") != std::string::npos);
+            } else if (scenario == "parking_record" || scenario == "parking_low_rate" || scenario == "parking_changed") {
                 auto out = startReverse();
                 if (scenario == "parking_changed") {
                     // Same job and bay number but a different depot with identical local coordinates.
@@ -690,7 +715,7 @@ int main(int argc, char** argv) try {
                     CHECK(messages.find("takeover.player EXIT") != std::string::npos);
                     CHECK(readLogs(root, "core-").find("recording.suspended") != std::string::npos);
                 } else {
-                    CHECK(sample("X", out, -1) == dp::Output{});
+                    exitOnIntrusion(signals, out);
                     trailerX += 400;
                     eventually([&] {
                         CHECK(sample("") == dp::Output{});

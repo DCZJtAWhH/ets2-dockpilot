@@ -8,6 +8,19 @@
 #include "decode.hpp"
 
 namespace dp {
+// A slow frame can queue several physics steps together. Check every gap
+// within the current attempt, including the time since the newest sample.
+static bool lowRate(Id attempt, Id previous, const std::deque<Telemetry>& batch) {
+    constexpr Id maxGapUs = 66667;
+    previous = std::max(previous, attempt);
+    for (const auto& sample : batch) {
+        if (sample.captured < attempt) continue;
+        if (sample.captured - previous > maxGapUs) return true;
+        previous = sample.captured;
+    }
+    return monoUs() - previous > maxGapUs;
+}
+
 Command Monitor::update(const Message& request) {
     if (request.sample.captured > lastSample) {
         std::lock_guard lock(mutex);
@@ -47,8 +60,7 @@ Monitor::Monitor(Log& log, DWORD game) : parking(log), worker([this, &log, game]
                 batch.swap(pending);
             }
             auto attempt = parking.attempt();
-            if (record && attempt && attempt != suspended && latest.captured >= attempt &&
-                monoUs() - latest.captured > 66667 && (batch.empty() || batch.front().captured - latest.captured > 66667)) {
+            if (record && attempt && attempt != suspended && lowRate(attempt, latest.captured, batch)) {
                 suspended = attempt;
                 recording.reset();
                 recordingId = 0;
@@ -93,7 +105,8 @@ Monitor::Monitor(Log& log, DWORD game) : parking(log), worker([this, &log, game]
             for (const auto& t : batch) observer.push(t);
             auto now = monoUs();
             auto obs = observer.observe(frame, now);
-            auto scene = world.observe(obs, frame, attempt ? Command::lifetimeSeconds : 0.);
+            const Id commandWindowUs = attempt ? Command::lifetimeUs : 0;
+            auto scene = world.observe(obs, frame, double(commandWindowUs) / 1e6);
             obs.mask.release();
             auto vision = monoUs() - now;
             ++seq;
@@ -128,7 +141,7 @@ Monitor::Monitor(Log& log, DWORD game) : parking(log), worker([this, &log, game]
                                          site ? site->folder : fs::path{}, failure);
             if (changed) log.record("observation", "", attempt, {}, std::move(data));
             if (recording) {
-                try { recording->append(batch, now, frame, obs); }
+                try { recording->append(batch, now, frame, obs, commandWindowUs); }
                 catch (...) {
                     recording.reset();
                     record = false;

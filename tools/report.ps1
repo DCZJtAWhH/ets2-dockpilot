@@ -14,6 +14,39 @@ function Get-Distribution($Values) {
     }
 }
 
+function Test-CompletionOrder($Events, $Id) {
+    $order = 'attempt.requested','authorization.granted','safety.parked',
+        'authorization.revoked','input.cleared','attempt.finished'
+    $steps = @($Events | Where-Object { $_.event -in $order })
+    if (($steps.event -join ',') -cne ($order -join ',')) { return $false }
+    $plugin = $steps[0].instance_id
+    $core = $steps[0].data.peer_instance_id
+    if ($plugin -notmatch '^[1-9]\d*$' -or $core -notmatch '^[1-9]\d*$') { return $false }
+    foreach ($step in $steps) {
+        if ($step.process -ne 'plugin') { return $false }
+        if ($step.event -eq 'attempt.requested') {
+            if ($step.data.authorization_id) { return $false }
+        } elseif ($step.data.authorization_id -ne $Id) { return $false }
+        if ($step.event -in 'authorization.revoked','input.cleared','attempt.finished') {
+            if ($step.reason_code -cne 'COMPLETED') { return $false }
+        } elseif ($step.reason_code) { return $false }
+    }
+    $previous = $steps[0].mono_us
+    $sequence = @{ plugin=0; core=0 }
+    foreach ($event in $Events) {
+        if ($event.event -eq 'attempt.rejected' -or $event.mono_us -lt $previous -or
+            ($event.data.authorization_id -and $event.data.authorization_id -ne $Id)) { return $false }
+        if ($event.process -eq 'core') {
+            if ($event.instance_id -ne $core) { return $false }
+        } elseif ($event.process -ne 'plugin' -or $event.event -eq 'observation' -or
+            $event.instance_id -ne $plugin -or $event.data.peer_instance_id -ne $core) { return $false }
+        if ($event.seq -le $sequence[$event.process]) { return $false }
+        $sequence[$event.process] = $event.seq
+        $previous = $event.mono_us
+    }
+    return $true
+}
+
 function Read-Attempt($File) {
     $rows = @(Get-Content -LiteralPath $File -Encoding UTF8 | ConvertFrom-Json)
     $summary = $rows[-1]
@@ -26,13 +59,14 @@ function Read-Attempt($File) {
         throw 'Expected one dockpilot-diag export RUN ATTEMPT per JSONL file'
     }
     $plugin = $events | Where-Object process -eq 'plugin'
-    $request = $plugin | Where-Object event -eq 'attempt.requested'
-    $finish = $plugin | Where-Object event -eq 'attempt.finished'
+    $request = $plugin | Where-Object event -eq 'attempt.requested' | Select-Object -First 1
+    $finish = $plugin | Where-Object event -eq 'attempt.finished' | Select-Object -First 1
     $observations = $events | Where-Object { $_.event -eq 'observation' -and $_.process -eq 'core' }
     # Preserve unknown outcomes, even if a summary survives a damaged export.
     $complete = $summary.result -eq 'completed'
     $valid = $null -ne $request -and $null -ne $finish -and $finish.mono_us -ge $request.mono_us -and
         $finish.reason_code -eq $summary.final_reason
+    if ($complete) { $valid = $valid -and (Test-CompletionOrder $events $id) }
     if ($valid -and $complete) {
         $grant = $plugin | Where-Object event -eq 'authorization.granted'
         $accepted = $observations | Where-Object {

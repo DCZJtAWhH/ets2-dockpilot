@@ -59,8 +59,23 @@ if ((& $tool -Exports $exports | ConvertFrom-Json).groups[0].completed -ne 1) {
     throw 'Real completion missing from report'
 }
 $grant = $trace | Where-Object event -eq 'authorization.granted'
+function Test-DamagedAttempt($change) {
+    $changed = & .\dockpilot-diag.exe export $run.Name $id
+    $bad = $changed | ConvertFrom-Json
+    if ($LASTEXITCODE -or $bad[-1].result -ne 'unknown' -or $bad[-1].unknown_attempts -ne 1) {
+        "diag-$change"
+    }
+    # A surviving success summary must not override conflicting exported rows.
+    $changed[-1] = $raw[-1]
+    $changed | Set-Content -LiteralPath "$exports\attempt.jsonl" -Encoding Ascii
+    try {
+        if ((& $tool -Exports $exports | ConvertFrom-Json).groups[0].unknown -ne 1) {
+            "report-$change"
+        }
+    } catch { "report-$change threw $($_.Exception.Message)" }
+}
 $failures = @()
-foreach ($change in 'lost', 'other', 'missing', 'job', 'world', 'old', 'skip', 'deleted') {
+foreach ($change in 'lost', 'other', 'missing', 'job', 'world', 'old', 'skip', 'deleted', 'observer') {
     $modified = 0
     $lines | ForEach-Object {
         $row = $_ | ConvertFrom-Json
@@ -80,6 +95,7 @@ foreach ($change in 'lost', 'other', 'missing', 'job', 'world', 'old', 'skip', '
                     'missing' { $row.data.target_id = $null }
                     'job' { $row.data.job_id = 2 }
                     'world' { $row.data.world_version = 1 }
+                    'observer' { $row.instance_id = '4321' }
                 }
             } else { $_; return }
             ++$modified
@@ -87,29 +103,57 @@ foreach ($change in 'lost', 'other', 'missing', 'job', 'world', 'old', 'skip', '
         } else { $_ }
     } | Set-Content -LiteralPath (Join-Path $copy.FullName $core.Name) -Encoding Ascii
     if (!$modified) { throw "No matching observation for $change" }
-    $changed = & .\dockpilot-diag.exe export $run.Name $id
-    $bad = $changed | ConvertFrom-Json
-    if ($LASTEXITCODE -or $bad[-1].result -ne 'unknown' -or $bad[-1].unknown_attempts -ne 1) {
-        $failures += "diag-$change"
-    }
-    # A surviving success summary must not override conflicting exported rows.
-    $changed[-1] = $raw[-1]
-    $changed | Set-Content -LiteralPath "$exports\attempt.jsonl" -Encoding Ascii
-    if ((& $tool -Exports $exports | ConvertFrom-Json).groups[0].unknown -ne 1) {
-        $failures += "report-$change"
-    }
+    $failures += @(Test-DamagedAttempt $change)
 }
-if ($failures.Count) { throw "Inconsistent completion evidence accepted ($failures)" }
 
-# A parked event without its control evidence cannot stand in for plugin confirmation.
+# Keep the core evidence but break the plugin's authorization history.
 $lines | Set-Content -LiteralPath (Join-Path $copy.FullName $core.Name) -Encoding Ascii
 $plugin = Get-ChildItem $run.FullName -Filter 'plugin-*.jsonl' | Select-Object -First 1
-Get-Content $plugin.FullName | ForEach-Object {
-    $row = $_ | ConvertFrom-Json
-    if ($row.event -eq 'safety.parked') {
-        $row.data.PSObject.Properties.Remove('authorization_id')
+$pluginLines = Get-Content $plugin.FullName
+$changes = 'absent','null','different','instance','peer','loss','duplicate','reason','terminal','order',
+    'control','controlPeer','hiddenRevocation','sequence'
+foreach ($change in $changes) {
+    $modified = 0
+    $pluginLines | ForEach-Object {
+        $row = $_ | ConvertFrom-Json
+        if ($row.attempt_id -ne $id) { $_; return }
+        if ($row.event -eq 'safety.parked' -and $change -in 'absent','null','different','instance','peer','order') {
+            switch ($change) {
+                'absent' { $row.data.PSObject.Properties.Remove('authorization_id') }
+                'null' { $row.data.authorization_id = $null }
+                'different' { $row.data.authorization_id = $id + 1 }
+                'instance' { $row.instance_id = '1234' }
+                'peer' { $row.data.peer_instance_id = '1234' }
+                'order' { $row.event = 'authorization.revoked'; $row.reason_code = 'COMPLETED' }
+            }
+        } elseif ($row.event -eq 'safety.stopped' -and $change -eq 'loss') {
+            $row.event = 'authorization.revoked'
+            $row.reason_code = 'CORE_LOST'
+        } elseif ($row.event -eq 'safety.stopped' -and $change -eq 'duplicate') {
+            $row.event = 'attempt.requested'
+        } elseif ($row.event -eq 'safety.stopped' -and $change -eq 'control') {
+            $row.data.authorization_id = $id + 1
+        } elseif ($row.event -eq 'safety.stopped' -and $change -eq 'controlPeer') {
+            $row.data.peer_instance_id = '1234'
+        } elseif ($row.event -eq 'safety.stopped' -and $change -eq 'hiddenRevocation') {
+            $_
+            ++$row.mono_us
+            $row.event = 'authorization.revoked'
+            $row.reason_code = 'CORE_LOST'
+        } elseif ($row.event -eq 'safety.stopped' -and $change -eq 'sequence') {
+            $row.seq = $grant.seq
+        } elseif ($row.event -eq 'authorization.revoked' -and $change -eq 'reason') {
+            $row.reason_code = 'CORE_LOST'
+        } elseif ($row.event -eq 'authorization.revoked' -and $change -eq 'order') {
+            $row.event = 'safety.parked'
+            $row.reason_code = ''
+        } elseif ($row.event -eq 'attempt.finished' -and $change -eq 'terminal') {
+            $row.data.authorization_id = 0
+        } else { $_; return }
+        ++$modified
         $row | ConvertTo-Json -Depth 4 -Compress
-    } else { $_ }
-} | Set-Content -LiteralPath (Join-Path $copy.FullName $plugin.Name) -Encoding Ascii
-$bad = & .\dockpilot-diag.exe export $run.Name $id | ConvertFrom-Json
-if ($bad[-1].result -ne 'unknown') { throw 'Unattributed parking confirmation counted as success' }
+    } | Set-Content -LiteralPath (Join-Path $copy.FullName $plugin.Name) -Encoding Ascii
+    if (!$modified) { throw "No matching event for $change" }
+    $failures += @(Test-DamagedAttempt $change)
+}
+if ($failures.Count) { throw "Inconsistent completion evidence accepted ($failures)" }

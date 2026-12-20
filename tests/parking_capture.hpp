@@ -13,6 +13,10 @@ public:
     explicit GameCapture(DWORD game) : signals{game} {}
     Frame poll(bool enabled) {
         if (!enabled) return {};
+        if (signals.slowFrame.visible()) {
+            signals.slowFrame.set(false);
+            Sleep(150);
+        }
         if (signals.blind.visible()) return {};
         Frame f{monoUs(), cv::Mat(300, 400, CV_8UC3, cv::Scalar::all(80))};
         cv::rectangle(f.image, {70, 135}, {170, 165}, cv::Scalar::all(255), 3);

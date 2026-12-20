@@ -7,12 +7,23 @@ enum class Phase : uint32_t {
     waiting, resuming, accepted, incomplete, rejected, completed, takeover, player
 };
 
+struct Countdown {
+    static constexpr Id durationUs = 3000000;
+    Id round{}, shown{};
+    Id remaining(Id expected, Id now) const {
+        if (!expected || round != expected || shown < expected || now < shown) return durationUs;
+        return now - shown >= durationUs ? 0 : durationUs - (now - shown);
+    }
+    bool operator==(const Countdown&) const = default;
+};
+
 struct Status {
     Phase phase{};
     std::array<char, 32> reason{};
     unsigned seconds{}, view{}, requestedView{};
     double hard{}, reserve{};
     Id parkedSample{}; // Telemetry aligned with a clear, recognized frame after parking.
+    Id resumeRound{}; // First safe telemetry timestamp for this countdown.
     bool operator==(const Status&) const = default;
 };
 

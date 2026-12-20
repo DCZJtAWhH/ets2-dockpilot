@@ -8,7 +8,7 @@ struct Drive {
     Guard guard;
     Telemetry t{};
     Keys keys{true};
-    Id instance{23}, now{1000000}, seq{};
+    Id instance{23}, now{1000000}, seq{}, visibleRound{};
     bool focus{true}, parking{};
     std::vector<std::string> events, reasons;
     Id applied{}, feedback{};
@@ -25,7 +25,7 @@ struct Drive {
                 reasons.push_back(e.reason);
                 if (events.back() == "input.applied") applied = e.seq;
                 if (events.back() == "input.feedback") feedback = e.seq;
-            }, parking);
+            }, parking, true, visibleRound);
         now += 20000;
         return out;
     }
@@ -77,6 +77,28 @@ int main() try {
     auto driveCommand = authorized.request();
     driveCommand.status.phase = Phase::adjusting;
     CHECK(authorized.tick(driveCommand).throttle == .2f);
+    auto blocked = authorized;
+    auto obstruction = blocked.hold(Phase::waiting);
+    strcpy_s(obstruction.status.reason.data(), obstruction.status.reason.size(), "BLOCKED");
+    CHECK(blocked.tick(obstruction) == (Output{.brake = 1}));
+    const auto round = blocked.now;
+    for (auto visible : {Id{}, round - 1, round}) {
+        auto resume = blocked;
+        resume.visibleRound = visible;
+        // The first 20 ms callback requests display. The next sees it rendered.
+        for (unsigned i = 0; i <= 150; ++i) {
+            auto countdown = resume.hold(Phase::resuming);
+            countdown.status.resumeRound = round;
+            countdown.status.seconds = visible == round && i ? 3 - (i - 1) / 50 : 3;
+            CHECK(resume.tick(countdown) == (Output{.brake = 1}));
+        }
+        auto move = resume.request();
+        move.status.phase = Phase::adjusting;
+        move.status.resumeRound = round;
+        auto result = resume.tick(move);
+        if (visible == round) CHECK(result.throttle == .2f);
+        else CHECK(result == (Output{.brake = 1}));
+    }
     for (double turns : {-.17, .17, .83}) {
         auto folding = authorized;
         folding.t.trailer.turns = turns;

@@ -16,6 +16,9 @@ class Guard {
     unsigned originalBrakes{};
     Id released{};
     bool brakeVerified{};
+    bool awaitingResume{};
+    Countdown notice{};
+    Id lastRound{};
     Command current{};
     Output last{};
     Id applied{}, sampled{};
@@ -147,6 +150,21 @@ class Guard {
         else if (now - braking >= 3000000) alert("UNCONFIRMED", report);
         return out;
     }
+    void updateCountdown(const Status& state) {
+        if (state.phase == Phase::resuming) {
+            awaitingResume = true;
+            if (state.resumeRound != notice.round) {
+                lastRound = state.resumeRound;
+                notice = {lastRound};
+            }
+            return;
+        }
+        notice = {};
+        if (state.phase == Phase::waiting && std::string_view(state.reason.data()) == "BLOCKED")
+            awaitingResume = true;
+        if (state.phase == Phase::adjusting || state.phase == Phase::reversing)
+            awaitingResume = false;
+    }
     bool validPhase(const Command& c) const {
         const auto& reason = c.status.reason;
         if (reason.back()) return false;
@@ -159,8 +177,12 @@ class Guard {
             phase == Phase::ready || (phase == Phase::rejected && !code.empty()));
         if (c.stop) return hold && (phase == Phase::accepted || (phase == Phase::incomplete && !code.empty()));
         if (accepted) return false;
-        if (phase == Phase::resuming) return hold;
+        if (phase == Phase::resuming) {
+            const auto round = c.status.resumeRound;
+            return hold && round >= grant && round <= c.issued && (round == notice.round || round > lastRound);
+        }
         if (phase == Phase::planning || phase == Phase::waiting) return c.brake == 1;
+        if (awaitingResume && notice.remaining(c.status.resumeRound, c.issued)) return false;
         return phase == Phase::adjusting || phase == Phase::reversing;
     }
     const char* invalid(Id now, const Command& c) const {
@@ -217,6 +239,7 @@ public:
     Id attempt() const { return attemptId; }
     Id requested() const { return abortReason ? 0 : attemptId; }
     bool releasedBrake() const { return brakeVerified; }
+    Countdown countdown() const { return notice; }
     Status status() const {
         auto result = current.status;
         if (!current.seq) result.phase = Phase::checking;
@@ -242,7 +265,7 @@ public:
 
     template<class Emit>
     Output tick(Id now, const Telemetry& t, Keys keys, bool focused, Id instance, const Command& command,
-                Emit emit, bool parkingRequested = false, bool displayReady = true) {
+                Emit emit, bool parkingRequested = false, bool displayReady = true, Id visibleRound = 0) {
         bool pressed = !std::exchange(held, keys.start) && keys.start;
         auto reject = [&](const char* reason) {
             if (command.seq) emit(ControlEvent{"input.rejected", reason, attemptId, command.authorization, command.seq});
@@ -315,6 +338,10 @@ public:
             }
             if (auto reason = hazard(now, instance, t, focused)) revoke(reason, report);
             if (parkingMode && !displayReady) revoke("DISPLAY_UNAVAILABLE", report);
+            // Only count time after the UI has actually rendered this round.
+            if (notice.round && visibleRound == notice.round) {
+                if (!notice.shown) notice.shown = now;
+            } else notice.shown = 0;
             if (current.direction * t.speedMps > .02 && !last.brake && brakeVerified) drove = true;
             if (!responded(now, t)) {
                 revoke("NO_RESPONSE", report);
@@ -324,7 +351,10 @@ public:
                 if (auto reason = abortReason ? abortReason : invalid(now, command)) {
                     reject(reason);
                     revoke(reason, report);
-                } else current = command;
+                } else {
+                    current = command;
+                    if (parkingMode) updateCountdown(current.status);
+                }
             }
             if (current.stop && !abortReason) {
                 if (!parkingMode) revoke("TEST_STOP", report);

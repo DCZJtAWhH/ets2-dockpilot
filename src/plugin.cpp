@@ -87,9 +87,12 @@ Output drive(Keys keys, bool focused) {
                                 event.attempt, notice, event.reason);
         active->log(alarm ? SCS_LOG_TYPE_warning : SCS_LOG_TYPE_message, text.c_str());
     };
+    const auto visibleRound = active->display.visibleCountdown();
     const auto now = monoUs();
-    auto result = guard.tick(now, t, keys, focused, instance, command, emit, parkingMode, active->display.ready());
-    active->exchange.publish(instance, guard.requested(), guard.authorization(), parkingMode, guard.releasedBrake());
+    auto result = guard.tick(now, t, keys, focused, instance, command, emit, parkingMode, active->display.ready(),
+                             visibleRound);
+    active->exchange.publish(instance, guard.requested(), guard.authorization(), parkingMode, guard.releasedBrake(),
+                             guard.countdown());
     if (parkingMode) {
         auto status = guard.attempt() ? guard.status() : terminal;
         viewPulse = active->display.tick(now, attempt, status, keyboard.view(), focused, keyboard.exit, active->limited);
@@ -216,6 +219,7 @@ const char* serve(Session& session, Id run, Log& log, Connection& connection) {
         message.sample = {};
         message.attempt = message.testAuthorization = message.authorization = 0;
         message.released = false;
+        message.countdown = {};
         if (signal == WAIT_OBJECT_0) {
             ++message.seq;
             message.kind = Kind::stop;

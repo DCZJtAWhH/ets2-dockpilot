@@ -23,10 +23,14 @@ if ($report.groups.Count -ne 1 -or $group.attempts -ne 1 -or $group.rejected -ne
 
 function Write-Attempt([int]$Id, $Result, $Reason, $Depot, $Debug = $false, $Gaps = 0, $Job = $Id, $Lost = $false) {
     function New-Event($Name, $Time, $Data = @{}, $Source = 'plugin') {
+        if ($Source -eq 'plugin') {
+            $Data.peer_instance_id = '1'
+            if ($Name -ne 'attempt.requested' -and $Result -eq 'completed') { $Data.authorization_id = $Id }
+        }
         @{
-            schema_version=1; process=$Source; run_id='700'; attempt_id=$Id; mono_us=$Time
+            schema_version=1; process=$Source; run_id='700'; attempt_id=$Id; mono_us=$Time; seq=$Time
             game_build='1.62.4.2'; mod_version='2.0'; event=$Name; data=$Data; instance_id='1'
-            reason_code=if ($Name -eq 'attempt.finished') { $Reason } else { '' }
+            reason_code=if ($Name -in 'attempt.finished','authorization.revoked','input.cleared') { $Reason } else { '' }
         } | ConvertTo-Json -Compress
     }
     @(
@@ -44,6 +48,8 @@ function Write-Attempt([int]$Id, $Result, $Reason, $Depot, $Debug = $false, $Gap
                 rig_id=77;world_version=5;parking_brake=$true;connected=$true;speed_mps=0} core
             if ($Lost) { New-Event observation 3150 @{job_id=$Job;target_id=2;accepted=$false;depot_id=101;world_version=6} core }
             New-Event safety.parked 3200 @{parking_brake=$true;speed_mps=0;connected=$true}
+            New-Event authorization.revoked 3300
+            New-Event input.cleared 3400
         }
         if ($Reason -eq 'EXPIRED') { New-Event takeover.requested 3100 }
         if ($Result -eq 'takeover') { New-Event takeover.player 3400 }

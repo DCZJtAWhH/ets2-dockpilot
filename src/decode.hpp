@@ -142,6 +142,7 @@ inline Row decode(std::string_view line, std::string_view run) {
     if (json.GetNamedValue(L"attempt_id").ValueType() != winrt::Windows::Data::Json::JsonValueType::Null)
         row.attempt = number(json, L"attempt_id");
     row.control = data.HasKey(L"authorization_id");
+    if (present(L"authorization_id")) row.authorization = number(data, L"authorization_id");
     if (row.event == "observation" || row.control) {
         if (json.GetNamedValue(L"sim_time").ValueType() != winrt::Windows::Data::Json::JsonValueType::Null)
             row.observation.simulation = number(json, L"sim_time");

@@ -82,6 +82,7 @@ struct Row {
     ObservationData observation{};
     bool control{};
     bool accepted{}, parked{}, promptConflict{};
+    Id authorization{};
     struct Target {
         Id job{}, world{}, bay{}, depot{}, rig{};
         bool operator==(const Target&) const = default;

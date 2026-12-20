@@ -23,6 +23,7 @@ class Display {
     // The input callback owns camera state. Only the UI thread touches HWNDs.
     std::atomic<ULONGLONG> rendered{};
     std::atomic<Id> announced{};
+    std::atomic<Id> countdown{};
     Id active{}, notified{};
     unsigned original{};
     bool overridden{}, switched{};
@@ -155,6 +156,7 @@ class Display {
             RECT rect{};
             auto now = GetTickCount64();
             bool valid = gameArea(rect) && rect.right - rect.left >= 22 * size && rect.bottom - rect.top >= 6 * size;
+            Id visible{};
             if (valid && n.attempt && (!n.until || now < n.until)) {
                 auto text = caption(n);
                 auto width = std::min<int>(36 * size, rect.right - rect.left);
@@ -167,14 +169,17 @@ class Display {
                 if (valid) {
                     previous = std::move(text);
                     if (n.status.phase == Phase::switching) announced = n.attempt;
+                    if (n.status.phase == Phase::resuming) visible = n.status.resumeRound;
                 }
             } else if (IsWindowVisible(window)) ShowWindow(window, SW_HIDE);
+            countdown = visible;
             rendered = valid ? now : 0;
             MsgWaitForMultipleObjectsEx(0, nullptr, 100, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE);
         }
     }
 
 public:
+    Id visibleCountdown() const { return countdown.load(); }
     bool ready() const {
 #ifdef DOCKPILOT_FAKE_KEYS
         return true;
@@ -212,6 +217,7 @@ public:
                 // Fail closed on UI errors. The SDK continues to handle player input.
             }
         }
+        countdown = 0;
         rendered = 0;
         DestroyWindow(window);
         if (font) DeleteObject(font);

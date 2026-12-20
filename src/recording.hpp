@@ -24,9 +24,11 @@ inline fs::path recordingPath(std::string_view attempt) {
 
 // Local x64 debug format. Version and record size must match before decoding.
 struct Header {
+    static constexpr uint32_t legacyVersion = 0x31525044;
     static constexpr uint32_t catalogVersion = 0x32525044;
     static constexpr uint32_t continuedVersion = 0x33525044;
-    uint32_t version = 0x31525044, stride = sizeof(Telemetry);
+    static constexpr uint32_t contextVersion = 0x34525044;
+    uint32_t version = contextVersion, stride = sizeof(Telemetry);
     Origin origin;
 };
 
@@ -48,15 +50,14 @@ public:
         output.exceptions(std::ios::failbit | std::ios::badbit);
         output.open(path, std::ios::binary, _SH_DENYWR);
         Header header{.origin = origin};
-        if (previousObservation) header.version = Header::continuedVersion;
-        else if (world) header.version = Header::catalogVersion;
         output.write(reinterpret_cast<const char*>(&header), sizeof(header));
-        if (world || previousObservation) output.write(reinterpret_cast<const char*>(&world), sizeof(world));
-        if (previousObservation)
-            output.write(reinterpret_cast<const char*>(&previousObservation), sizeof(previousObservation));
+        output.write(reinterpret_cast<const char*>(&world), sizeof(world));
+        output.write(reinterpret_cast<const char*>(&previousObservation), sizeof(previousObservation));
     }
-    void append(const std::deque<Telemetry>& samples, Id now, const Frame& frame, const Observation& obs) {
+    void append(const std::deque<Telemetry>& samples, Id now, const Frame& frame, const Observation& obs,
+                Id commandWindowUs = 0) {
         Id count = samples.size();
+        output.write(reinterpret_cast<const char*>(&commandWindowUs), sizeof(commandWindowUs));
         output.write(reinterpret_cast<const char*>(&now), sizeof(now));
         output.write(reinterpret_cast<const char*>(&count), sizeof(count));
         for (const auto& t : samples) output.write(reinterpret_cast<const char*>(&t), sizeof(t));
@@ -106,12 +107,13 @@ inline void replay(std::string_view attempt, std::ostream& out, Id extract = 0) 
     constexpr uint32_t m2Stride = 296;
     static_assert(sizeof(Telemetry) >= m2Stride);
     Id recordedWorld{}, previousObservation{};
-    if (header.version == Header::catalogVersion || header.version == Header::continuedVersion) {
+    const bool context = header.version == Header::contextVersion;
+    if (context || header.version == Header::catalogVersion || header.version == Header::continuedVersion) {
         recordedWorld = readRecord<Id>(input);
-        if (header.version == Header::continuedVersion) previousObservation = readRecord<Id>(input);
-        if ((!recordedWorld && !previousObservation) || header.stride != sizeof(Telemetry))
+        if (context || header.version == Header::continuedVersion) previousObservation = readRecord<Id>(input);
+        if ((!context && !recordedWorld && !previousObservation) || header.stride != sizeof(Telemetry))
             throw std::invalid_argument("bad recording header");
-    } else if (header.version != Header{}.version || (header.stride != sizeof(Telemetry) && header.stride != m2Stride))
+    } else if (header.version != Header::legacyVersion || (header.stride != sizeof(Telemetry) && header.stride != m2Stride))
         throw std::invalid_argument("wrong recording version");
     auto folder = recordedWorld ? calibrationRoot() / std::to_string(recordedWorld) : dataRoot() / "profile";
     Observer observer(header.origin, extract ? Profile{} : loadCalibration(folder).profile);
@@ -120,6 +122,9 @@ inline void replay(std::string_view attempt, std::ostream& out, Id extract = 0) 
     while (input.peek() != EOF) {
         if (id >= 9007199254740991ULL) throw std::invalid_argument("invalid observation id");
         ++id;
+        const Id commandWindowUs = context ? readRecord<Id>(input) : 0;
+        if (commandWindowUs && commandWindowUs != Command::lifetimeUs)
+            throw std::invalid_argument("bad command window");
         Id now = readRecord<Id>(input);
         auto count = readRecord<Id>(input);
         if (count > 64) throw std::invalid_argument("bad sample count");
@@ -145,7 +150,7 @@ inline void replay(std::string_view attempt, std::ostream& out, Id extract = 0) 
         }
         if (extract) throw std::invalid_argument("no frame");
         auto obs = observer.observe(frame, now);
-        auto scene = world.observe(obs, frame);
+        auto scene = world.observe(obs, frame, double(commandWindowUs) / 1e6);
         if (recordedWorld && scene.version && recordedWorld != scene.version)
             throw std::invalid_argument("recorded depot mismatch");
         auto& t = obs.sample;

@@ -8,6 +8,7 @@ class Exchange {
     mutable std::mutex mutex;
     Id peer{}, attempt{}, grant{};
     bool parking{}, released{};
+    Countdown countdown{};
     Id sampledPeer{}, authorizedPeer{};
     Command pending{};
     Log* journal{};
@@ -66,6 +67,7 @@ public:
         peer = instance;
         attempt = grant = 0;
         parking = released = false;
+        countdown = {};
         pending = {};
     }
     void request(Message& message) {
@@ -74,6 +76,7 @@ public:
         message.testAuthorization = parking ? 0 : grant;
         message.authorization = parking ? grant : 0;
         message.released = parking && grant && released;
+        message.countdown = countdown;
     }
     bool offer(const Message& request, const Command& command) {
         std::lock_guard lock(mutex);
@@ -95,7 +98,8 @@ public:
         sampledPeer = peer;
         return {peer, std::exchange(pending, {})};
     }
-    void publish(Id instance, Id id, Id authorization, bool formal = false, bool brakeVerified = false) {
+    void publish(Id instance, Id id, Id authorization, bool formal = false, bool brakeVerified = false,
+                 Countdown visible = {}) {
         std::lock_guard lock(mutex);
         if (instance != peer) id = authorization = 0;
         if (grant != authorization || id != attempt) {
@@ -106,6 +110,7 @@ public:
         attempt = id;
         parking = formal;
         released = brakeVerified;
+        countdown = formal && authorization ? visible : Countdown{};
     }
 };
 }
