@@ -17,3 +17,16 @@ inline void checkWindowCorner(const std::string& fields) {
     CHECK(point >> x >> comma >> y);
     CHECK(comma == ',' && std::abs(x - 2285) < 12 && std::abs(y - 1470) < 8);
 }
+
+inline void paintOutline(cv::Mat& image, int x) {
+    auto row = [&](int y, int span, int width, int bend) {
+        for (int sign : {-1, 1}) {
+            cv::Point p{x + sign * span / 2, y};
+            cv::line(image, p + cv::Point(-width / 2, sign * bend),
+                     p + cv::Point(width / 2, -sign * bend), cv::Scalar::all(230), 2);
+        }
+    };
+    row(60, 90, 16, -2);
+    row(140, 120, 22, 3);
+    row(183, 136, 26, 4);
+}

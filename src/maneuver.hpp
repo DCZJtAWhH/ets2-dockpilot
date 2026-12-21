@@ -19,9 +19,15 @@ struct Decision {
     double ageSeconds{};
     PlanStart planStart{};
     const char* recoveryReason{};
+    int firstDirection{};
+    bool preferPull{};
 };
 
+enum class Strategy { reverse, pullForward };
+
 class Maneuver {
+    Strategy preference;
+    std::optional<AxleResponse> model;
     using Clock = std::chrono::steady_clock;
     static constexpr Id timeLimit = Command::parkingLimitUs, waitLimit = Countdown::waitLimitUs;
     struct Tick {
@@ -61,6 +67,8 @@ class Maneuver {
         result.elapsedUs = elapsed;
         result.search = route.stats;
         result.changes = route.changes;
+        result.preferPull = preference == Strategy::pullForward;
+        result.firstDirection = route.segments.empty() ? 0 : route.segments.front().direction;
         result.segment = segment;
     }
 
@@ -131,7 +139,8 @@ class Maneuver {
         const auto timeout = waitRemaining < remaining ? "BLOCKED_TIMEOUT" : "EXPIRED";
         if (start >= budget) return tick.finish(timeout);
         startPlan(tick.observation, tick.t, scene);
-        route = search.plan(scene, tick.age, response.angle(tick.t.steer), deadline, pull);
+        route = search.plan(scene, tick.age, response.angle(tick.t.steer), deadline, pull,
+                            plan == 1 && preference == Strategy::pullForward);
         const auto end = Clock::now();
         elapsed = std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
         plannedLastTick = true;
@@ -181,6 +190,8 @@ class Maneuver {
         const auto& leg = route.segments[segment];
         feedback = tracking.follow(leg, tick.scene, tick.t, tick.dt, response);
         const auto& f = *feedback;
+        if (model && std::abs(tick.scene.rig.axleAngle - f.expected.axleAngle) > model->angleTolerance)
+            return tick.finish("DEVIATION");
         if (auto reason = recovery ? recovery : failure(tick, leg.direction, f)) return recover(tick, reason);
         if (braking || f.arrived) {
             braking = true;
@@ -220,6 +231,9 @@ class Maneuver {
             return tick.finish("STALE_TELEMETRY");
         if (scene.targetId != target) return tick.finish("TARGET_CHANGED");
         if (!target || (scene.reason != "clear" && scene.reason != "blocked")) return tick.finish("UNCONFIRMED");
+        if (scene.vehicle.axle != model) return tick.finish("INVALID_PROFILE");
+        if (model ? !model->matches(t, scene.rig.axleAngle) : t.geometry.axleType() == AxleType::steerable)
+            return tick.finish("STEERABLE_TRAILER");
         if (!response.validFor(scene)) return tick.finish("INVALID_PROFILE");
         if (!(std::abs(scene.rig.articulation) < scene.vehicle.hard)) return tick.finish("FOLD_LIMIT");
         Id waitRemaining = remaining;
@@ -254,7 +268,8 @@ class Maneuver {
     }
 
 public:
-    explicit Maneuver(Response limits, Search precomputed = {}) : search(std::move(precomputed)), response(limits) {}
+    explicit Maneuver(Response limits, Search precomputed = {}, Strategy preferred = Strategy::reverse)
+        : preference(preferred), search(std::move(precomputed)), response(limits) {}
     // ParkingSession may ask for one longitudinal correction after waiting
     // for a game prompt. Profile and follow it through the usual sweep checks.
     bool refine(const Scene& scene, const Telemetry& t, Id observation, Decision& result) {
@@ -284,9 +299,10 @@ public:
         if (!authorization) return {};
         const auto started = Clock::now();
         if (current != authorization) {
-            *this = Maneuver(response, std::move(search));
+            *this = Maneuver(response, std::move(search), preference);
             current = authorization;
             target = scene.targetId;
+            model = scene.vehicle.axle;
         }
         if (lastObstruction) obstructed(lastObstruction);
         const auto now = t.captured;

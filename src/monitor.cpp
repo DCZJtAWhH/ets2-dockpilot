@@ -32,7 +32,7 @@ Command Monitor::update(const Message& request) {
     return parking.update(request);
 }
 
-Monitor::Monitor(Log& log, DWORD game, Id run) : parking(log), worker([this, &log, game, run](std::stop_token stop) {
+Monitor::Monitor(Log& log, DWORD game, Id run) : parking(log, astra::openAI()), worker([this, &log, game, run](std::stop_token stop) {
     try {
         JsonApartment apartment;
         GameCapture capture(game);
@@ -115,7 +115,12 @@ Monitor::Monitor(Log& log, DWORD game, Id run) : parking(log), worker([this, &lo
             auto now = monoUs();
             auto obs = observer.observe(frame, now);
             const Id commandWindowUs = attempt ? Command::lifetimeUs : 0;
-            auto scene = world.observe(obs, frame, double(commandWindowUs) / 1e6);
+            const auto locked = parking.lockedTarget(attempt, obs);
+            auto scene = world.observe(obs, frame, double(commandWindowUs) / 1e6, locked);
+            // The same task had a prompt-free baseline before the grant. Only a new
+            // calibrated game prompt can confirm docking when the outline is occluded.
+            if (locked && scene.targetId == locked && obs.reason == "no_marker" && obs.prompt == "acceptance")
+                obs.accepted = true;
             obs.mask.release();
             auto vision = monoUs() - now;
             ++seq;
@@ -168,7 +173,7 @@ Monitor::Monitor(Log& log, DWORD game, Id run) : parking(log), worker([this, &lo
                 lastLog = now;
                 previous = obs;
             }
-            if (attempt) parking.observe(attempt, seq, obs, frame.captured, std::move(scene),
+            if (attempt) parking.observe(attempt, seq, obs, frame, std::move(scene),
                                          response, world.calibratedView(), data,
                                          site ? site->folder : fs::path{}, failure, changed);
             if (changed && !data.fields.empty()) log.record("observation", "", attempt, {}, std::move(data));

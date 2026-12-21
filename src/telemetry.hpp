@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -105,10 +106,25 @@ struct Telemetry {
     int32_t engineGear{};
     uint32_t available{}, connected{}, parked{}, paused{1};
     RigGeometry geometry{};
+    struct WheelAngles {
+        uint32_t subscribed{}, valid{};
+        std::array<float, 12> radians{};
+        bool operator==(const WheelAngles&) const = default;
+    } angles{};
     bool has(Channel c) const { return (available & (1u << c)) != 0; }
     bool operator==(const Telemetry&) const = default;
 };
+inline bool matchesCode(const auto& code, std::string_view expected) {
+    return expected.size() < code.size() && !code[expected.size()] &&
+        std::equal(expected.begin(), expected.end(), code.begin());
+}
+
+inline bool matchesJob(const Telemetry& t, std::string_view city, std::string_view company) {
+    return t.job && matchesCode(t.city, city) && matchesCode(t.company, company);
+}
+
 static_assert(std::is_trivially_copyable_v<Telemetry>);
 static_assert(offsetof(Telemetry, geometry) == 296);
+static_assert(offsetof(Telemetry, angles) == 688);
 static_assert(offsetof(Telemetry, geometry) + offsetof(RigGeometry, config) == 504);
 }

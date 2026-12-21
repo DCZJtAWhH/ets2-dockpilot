@@ -1,3 +1,4 @@
+#include "arc_fixture.hpp"
 #include "check.hpp"
 #include "survey.hpp"
 
@@ -40,22 +41,20 @@ void greenClutter() {
 
 void markers() {
     cv::Mat image(1080, 1920, CV_8UC3, cv::Scalar::all(80));
-    auto row = [&](int x, int y, int span, int width, int bend) {
-        for (int sign : {-1, 1}) {
-            cv::Point p{x + sign * span / 2, y};
-            cv::line(image, p + cv::Point(-width / 2, sign * bend),
-                     p + cv::Point(width / 2, -sign * bend), cv::Scalar::all(230), 2);
-        }
-    };
-    auto paint = [&](int x) {
-        row(x, 60, 90, 16, -2);
-        row(x, 140, 120, 22, 3);
-        row(x, 183, 136, 26, 4);
-    };
-    paint(800);
+    paintOutline(image, 800);
     auto one = survey::detect(image, false);
     CHECK(one.count == 1);
     CHECK(one.verdict().status == "complete" && one.corners.size() == 6);
+    Profile profile;
+    profile.version = 7;
+    profile.resolution = image.size();
+    profile.views[0] = {{0,0}, image(cv::Rect(0,0,8,8)).clone()};
+    Observer observer({}, profile);
+    Telemetry t{.captured=10000, .job=1, .city={"lyon"}, .company={"tradeaux"}, .paused=0};
+    observer.push(t);
+    auto observed = observer.observe({10000, image}, 10000);
+    CHECK(observed.inspected && observed.marker && !observed.accepted && observed.candidates == 1);
+    CHECK(std::abs(observed.outline[0].y - 183) < 1 && std::abs(observed.outline[2].y - 60) < 1);
     auto marker = one.outline.marker();
     CHECK(std::abs(marker.x - 800) < 1 && std::abs(marker.y - 109) < 1);
     CHECK(std::abs(marker.angle + std::numbers::pi / 2) < 0.01);
@@ -76,7 +75,8 @@ void markers() {
         CHECK(five.verdict().status == "partial" && five.corners.size() == 5);
         CHECK(survey::pixels(five).find("center_px") == std::string::npos);
     }
-    paint(1150);
+    paintOutline(image, 1150);
+    CHECK(!observer.observe({20000, image}, 20000).marker);
     auto two = survey::detect(image, false);
     CHECK(two.verdict().status == "ambiguous" && two.count == 2);
     CHECK(survey::pixels(two).find("center_px") == std::string::npos);

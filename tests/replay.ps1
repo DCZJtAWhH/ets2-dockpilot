@@ -62,6 +62,13 @@ foreach ($event in 'authorization.granted','authorization.revoked') {
 $log | Set-Content -LiteralPath $plugin.FullName -Encoding Ascii
 $core = Get-ChildItem -LiteralPath $run.FullName -Filter 'core-*.jsonl' | Select-Object -First 1
 $events = Get-Content -LiteralPath $core.FullName
+# The advisory changes the search order only. Replay must use the recorded preference.
+$events -replace '"prefer_pull":false', '"prefer_pull":true' | Set-Content -LiteralPath $core.FullName -Encoding Ascii
+$advised = & "$site\dockpilot-replay.exe" decisions $replayed.recording_id | ConvertFrom-Json |
+    Where-Object observation_id -eq $plan.data.observation_id
+if ($LASTEXITCODE -or !$advised.prefer_pull -or $advised.decision -ne 'planning') {
+    throw 'lost preferred strategy during replay'
+}
 function Assert-UnknownPlan([string]$field, [string]$value) {
     $events | ForEach-Object {
         if ($_ -match '"event":"maneuver"' -and $_ -match ('"command_id":' + $plan.data.command_id + ',')) {

@@ -86,6 +86,15 @@ struct Attempt {
         rig.truck.angle = wrap(rig.truck.angle + ds * std::tan(t.steer * v.maxSteer) / v.wheelbase);
         auto next = offset(rig.truck, v.hitch);
         double slip = (next.y - pin.y) * std::cos(rig.trailer.angle) - (next.x - pin.x) * std::sin(rig.trailer.angle);
+        if (v.axle) {
+            // Independent Euler plant. These are synthetic gains, never a game profile.
+            const double along = (next.x - pin.x) * std::cos(rig.trailer.angle) +
+                                 (next.y - pin.y) * std::sin(rig.trailer.angle);
+            slip -= along * std::tan(.35 * rig.axleAngle);
+            const auto demand = rig.articulation * (ds > 0 ? -.5 : -.2);
+            rig.axleAngle += (demand - rig.axleAngle) * std::abs(ds) / .4;
+            t.angles.radians[4] = t.angles.radians[5] = float(rig.axleAngle);
+        }
         next.angle = wrap(rig.trailer.angle + slip / v.drawbar);
         rig.trailer = offset(next, -v.drawbar);
         rig.articulation = wrap(rig.truck.angle - rig.trailer.angle);
@@ -170,7 +179,7 @@ int main(int argc, char** argv) try {
             auto now = obs.sample.captured = monoUs();
             obs.rig = a.scene.rig;
             ObservationData data{evidence(id, obs, Frame{now}, a.scene), 0};
-            session.observe(request.attempt, id, obs, now, a.scene, response, 1, data, {}, "INVALID_PROFILE");
+            session.observe(request.attempt, id, obs, Frame{now}, a.scene, response, 1, data, {}, "INVALID_PROFILE");
         };
         CHECK(poll().status.phase == Phase::checking);
         observe(1);
@@ -241,7 +250,7 @@ int main(int argc, char** argv) try {
             scene.reason = blocked ? "blocked" : "clear";
             scene.available = blocked ? .2 : 2;
             ObservationData data{};
-            session.observe(request.attempt, id, obs, t.captured, scene, response, 1, data, {}, "INVALID_PROFILE");
+            session.observe(request.attempt, id, obs, Frame{t.captured}, scene, response, 1, data, {}, "INVALID_PROFILE");
         };
         CHECK(input({}, true) == (Output{.brake = 1}));
         request.attempt = guard.attempt();
@@ -514,6 +523,54 @@ int main(int argc, char** argv) try {
         for (int i = 0; i < 2500 && moving.guard.attempt(); ++i) moving.step();
         CHECK(moving.t.parked && std::abs(moving.scene.rig.trailer.x) < .3);
         return 0;
+    }
+    for (double sign : {-1., 1.}) {
+        Attempt recovery;
+        recovery.place({8, 0, 0}, sign * .75);
+        auto& rig = recovery.scene.rig;
+        rig.axleAngle = -sign * .44;
+        recovery.scene.vehicle.axle = AxleResponse{1, -.5, -.2, .4, .45, .35, .04, .08};
+        recovery.t.engineGear = -1;
+        recovery.t.steer = sign * .65;
+        TravelSegment leg{-1, {{rig}, {rig, 1.}}};
+        Tracking tracking;
+        auto correction = tracking.follow(leg, recovery.scene, recovery.t, .16,
+                                           Response{1, {-.6, -.3, 0., .3, .6}, .175});
+        // With this axle lock, a 0.39 rad tractor angle still increases the fold.
+        CHECK(sign * correction.steer * .6 > .40);
+    }
+    Attempt missingWheel;
+    missingWheel.t.geometry.config.steerable = 0x30;
+    auto rejected = missingWheel.step();
+    CHECK(rejected.command.stop && !rejected.command.direction && !missingWheel.output.throttle);
+
+    Attempt articulated;
+    articulated.t.geometry.config.steerable = 0x30;
+    articulated.t.angles.valid = articulated.t.angles.subscribed = 0x30;
+    articulated.scene.vehicle.axle = AxleResponse{1, -.5, -.2, .4, .45, .35, .04, .08};
+    articulated.place({8, .35, .05}, .1);
+    articulated.scene.rig.axleAngle = -.05;
+    articulated.drive = Maneuver{Response{1, {-.6, -.3, 0., .3, .6}, .175}, {}, Strategy::pullForward};
+    bool forward{}, reverse{};
+    for (int i = 0; i < 9000 && articulated.guard.attempt(); ++i) {
+        articulated.step();
+        forward |= articulated.t.speedMps > .02;
+        reverse |= articulated.t.speedMps < -.02;
+    }
+    CHECK(forward && reverse && articulated.t.parked && atTarget(articulated.scene.rig, articulated.scene.target));
+
+    for (bool forwardBlocked : {false, true}) {
+        Attempt advised;
+        advised.drive = Maneuver{Response{1, {-.6, -.3, 0., .3, .6}, .175}, {}, Strategy::pullForward};
+        if (forwardBlocked) advised.scene.obstacles.push_back({{20.3, 0, 0}, .2, 5});
+        bool pulled{}, reversed{};
+        for (int i = 0; i < 9000 && advised.guard.attempt(); ++i) {
+            advised.step();
+            pulled |= advised.t.speedMps > .02;
+            reversed |= advised.t.speedMps < -.02;
+        }
+        CHECK(pulled == !forwardBlocked && reversed);
+        CHECK(advised.t.parked && atTarget(advised.scene.rig, advised.scene.target));
     }
     refinementFeedback(false);
     refinementFeedback(true);

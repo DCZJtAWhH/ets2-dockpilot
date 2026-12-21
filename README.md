@@ -1,10 +1,10 @@
 # ETS2 DockPilot
 
-**首期交付目标**为里昂 Tradeaux 的真实任务全自动入库，使用[沃尔沃 FH 2024 4×2 和末轴可转向三轴厢式半挂车](docs/adr/0012-lyon-tradeaux-steerable-trailer.md)。按 [ADR 0013](docs/adr/0013-astra-assisted-parking.md)，Astra 在停稳时判读货场并建议入库策略，本地负责验证、规划和闭环驾驶。当前仅完成 Astra 只读回放验证，预览包尚不能驾驶这套车组。
+**首期交付目标**为里昂 Tradeaux 的真实任务全自动入库，使用[沃尔沃 FH 2024 4×2 和末轴可转向三轴厢式半挂车](docs/adr/0012-lyon-tradeaux-steerable-trailer.md)。按 [ADR 0013](docs/adr/0013-astra-assisted-parking.md)，Astra 在停稳时判读货场并建议入库策略，本地负责验证、规划和闭环驾驶。当前已实现[离线判读与闭环仿真](docs/lyon-m6.md)，实机标定与真实任务验收仍缺失，预览包尚不能驾驶这套车组。
 
 M7 提供[多货场档案与兼容清单](docs/catalog.md)、[离线开发预览包](docs/install.md)和[诊断、性能与独立任务汇总工具](docs/report.md)。预览包仅用于本地验证。默认手动驾驶，真实货场支持清单为空，Steam 实机运行和五场百次验收均待验证。
 
-M6 将[一次入库尝试](docs/parking.md)接入 SDK、识别、[车组与货场标定](docs/world.md)、[规划与控制](docs/maneuver.md)、提示与诊断。当前**没有经过实机验证的支持组合**，正式入库会拒启。仅测试宿主可用合成画面与模拟车组跑闭环。插件和后台需一起更新到协议 v8。回放工具保留旧录制已有的车组几何，缺失的[挂车轮轴属性](docs/observation.md#诊断挂车轮轴遥测)保持未知。
+M6 将[一次入库尝试](docs/parking.md)接入 SDK、识别、[车组与货场标定](docs/world.md)、[规划与控制](docs/maneuver.md)、提示与诊断。当前**没有经过实机验证的支持组合**，正式入库会拒启。仅测试宿主可用合成画面与模拟车组跑闭环。插件和后台需一起更新到协议 v9。回放工具保留旧录制已有的车组几何，缺失的[挂车轮轴属性](docs/observation.md#诊断挂车轮轴遥测)保持未知。
 
 M3 增加了[空场低速演练](docs/control.md)。默认仍由玩家驾驶。只有显式启用测试设备、完成键位配置并在停稳时按下启动键，才会获得一次受控测试授权。正式自动入库保持禁用。演练没有路线规划或障碍物检测，尚未实机验收。
 

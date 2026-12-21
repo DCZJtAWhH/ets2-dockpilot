@@ -49,6 +49,17 @@ inline std::string evidence(Id id, const Observation& obs, const Frame& f, const
         first = false;
     }
     fields += ']';
+    if (scene.vehicle.axle)
+        fields += std::format(R"(,"axle_model":{},"axle_angle_rad":{},"axle_sweep_error_m":{})",
+            scene.vehicle.axle->version, scene.rig.axleAngle, scene.vehicle.axle->sweepError);
+    const auto& a = t.angles;
+    fields += std::format(R"(,"trailer_angle_subscribed":{},"trailer_angle_mask":{},"trailer_angles_us":{},"trailer_angles_rad":[)",
+        a.subscribed, a.valid, value(a.valid, t.captured));
+    for (unsigned i = 0; i < a.radians.size() && i < g.trailerWheels; ++i) {
+        if (i) fields += ',';
+        fields += value(a.valid & (1u << i), a.radians[i]);
+    }
+    fields += ']';
     if (obs.rig) {
         const auto& r = *obs.rig;
         fields += std::format(

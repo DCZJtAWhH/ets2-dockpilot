@@ -84,6 +84,7 @@ int respond(Link& link, Id run, Id instance, Log& log, DWORD game) {
                 if (!request.testAuthorization) {
                     expected.authorization = request.authorization;
                     expected.released = request.released;
+                    expected.firstMotion = request.firstMotion;
                     expected.countdown = request.countdown;
                 }
             }
@@ -105,6 +106,7 @@ int respond(Link& link, Id run, Id instance, Log& log, DWORD game) {
         expected.testAuthorization = 0;
         expected.authorization = 0;
         expected.released = false;
+        expected.firstMotion = 0;
         expected.countdown = {};
         expected.command = {};
         expected.sample = {};

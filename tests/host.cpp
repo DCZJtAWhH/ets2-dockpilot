@@ -29,8 +29,14 @@ struct Channel {
     scs_context_t context;
 };
 std::map<std::string, Channel> channels;
+std::map<unsigned, Channel> angles;
 SCSAPI_RESULT channel(scs_string_t name, scs_u32_t index, scs_value_type_t type, scs_u32_t,
                       scs_telemetry_channel_callback_t callback, scs_context_t context) {
+    if (name == std::string_view(SCS_TELEMETRY_TRAILER_CHANNEL_wheel_steering) && index < 6 &&
+        type == SCS_VALUE_TYPE_float) {
+        angles[index] = {type, callback, context};
+        return SCS_RESULT_ok;
+    }
     if (index != SCS_U32_NIL) return SCS_RESULT_unsupported;
     channels[name] = {type, callback, context};
     return SCS_RESULT_ok;
@@ -39,6 +45,14 @@ void emit(scs_event_t id, const void* info = nullptr) {
     CHECK(events.contains(id));
     auto event = events.at(id);
     event.callback(id, info, event.context);
+}
+void emitWheelAngles() {
+    for (auto& [index, input] : angles) {
+        scs_value_t v{};
+        v.type = input.type;
+        v.value_float.value = index == 4 ? .03125f : index == 5 ? -.015625f : 0.f;
+        input.callback(SCS_TELEMETRY_TRAILER_CHANNEL_wheel_steering, index, &v, input.context);
+    }
 }
 void drive(std::string_view scenario = {}) {
     scs_named_value_t job[4]{};
@@ -108,6 +122,7 @@ void drive(std::string_view scenario = {}) {
         }
         input.callback(name.c_str(), SCS_U32_NIL, &value, input.context);
     }
+    emitWheelAngles();
     emit(SCS_TELEMETRY_EVENT_frame_end);
 }
 SCSAPI_VOID report(scs_log_type_t, scs_string_t text) {
@@ -243,6 +258,7 @@ void telemetry(dp::Output feedback, int gear, float speed, bool parked, bool cou
         if (name == SCS_TELEMETRY_TRUCK_CHANNEL_parking_brake) value.value_bool.value = parked;
         input.callback(name.c_str(), SCS_U32_NIL, &value, input.context);
     }
+    emitWheelAngles();
     emit(SCS_TELEMETRY_EVENT_frame_end);
 }
 

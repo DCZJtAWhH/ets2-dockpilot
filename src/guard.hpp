@@ -197,7 +197,7 @@ class Guard {
             return false;
         const auto phase = c.status.phase;
         const bool hold = !c.direction && !c.steer && c.brake == 1;
-        if (!grant) return hold && !c.stop && (phase == Phase::checking || phase == Phase::switching ||
+        if (!grant) return hold && !c.stop && (phase == Phase::checking || phase == Phase::interpreting || phase == Phase::switching ||
             phase == Phase::ready || (phase == Phase::rejected && !code.empty()));
         if (c.stop) return hold && (phase == Phase::accepted || (phase == Phase::incomplete && !code.empty()));
         if (firstAcceptance) return false;
@@ -266,6 +266,7 @@ public:
     Id authorization() const { return abortReason ? 0 : grant; }
     Id attempt() const { return attemptId; }
     Id requested() const { return abortReason ? 0 : attemptId; }
+    Id motionStarted() const { return firstMotion; }
     bool releasedBrake() const { return brakeVerified; }
     Countdown countdown() const { return notice; }
     Status status() const {
