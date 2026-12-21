@@ -58,6 +58,18 @@ def inputs(root, selected):
     return frames
 
 
+def request_response(client, model, content):
+    with client.responses.create(
+        model=model, store=False, stream=True, input=[{"role": "user", "content": content}]
+    ) as events:
+        for event in events:
+            if event.type == "response.completed":
+                return event.response
+            if event.type in ("error", "response.failed", "response.incomplete"):
+                break
+    return None
+
+
 def analyze_frame(client, model, prompt, pose, image):
     content = [
         {"type": "input_text", "text": prompt + "\n" + json.dumps(pose, allow_nan=False)},
@@ -67,17 +79,16 @@ def analyze_frame(client, model, prompt, pose, image):
     call = {"frames": 1, "model": None, "usd": None, "status": "error", "output": None}
     usage = None
     try:
-        response = client.responses.create(
-            model=model, store=False, input=[{"role": "user", "content": content}]
-        )
-        call["model"] = response.model
-        if response.usage:
-            usage = response.usage.model_dump()
-        if response.status == "completed" and response.model:
-            call.update(status="ok", output=response.output_text)
-    except APITimeoutError:
+        response = request_response(client, model, content)
+        if response is not None:
+            call["model"] = response.model
+            if response.usage:
+                usage = response.usage.model_dump()
+            if response.status == "completed" and response.model:
+                call.update(status="ok", output=response.output_text)
+    except (APITimeoutError, httpx.TimeoutException):
         call["status"] = "timeout"
-    except APIError:
+    except (APIError, httpx.RequestError, json.JSONDecodeError):
         pass
     call["ms"] = round((time.monotonic() - start) * 1000)
     return call, usage

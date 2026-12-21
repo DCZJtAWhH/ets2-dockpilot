@@ -1,6 +1,6 @@
 # ETS2 DockPilot
 
-**首期交付目标**为里昂 Tradeaux 的真实任务全自动入库，使用沃尔沃 FH 2024 4×2 和录制中的末轴可转向三轴厢式半挂车。车组配置、模型与验收条件见 [ADR 0012](docs/adr/0012-lyon-tradeaux-steerable-trailer.md)。当前预览包尚不能驾驶这套车组。
+**首期交付目标**为里昂 Tradeaux 的真实任务全自动入库，使用[沃尔沃 FH 2024 4×2 和末轴可转向三轴厢式半挂车](docs/adr/0012-lyon-tradeaux-steerable-trailer.md)。按 [ADR 0013](docs/adr/0013-astra-assisted-parking.md)，Astra 在停稳时判读货场并建议入库策略，本地负责验证、规划和闭环驾驶。当前仅完成 Astra 只读回放验证，预览包尚不能驾驶这套车组。
 
 M7 提供[多货场档案与兼容清单](docs/catalog.md)、[离线开发预览包](docs/install.md)和[诊断、性能与独立任务汇总工具](docs/report.md)。预览包仅用于本地验证。默认手动驾驶，真实货场支持清单为空，Steam 实机运行和五场百次验收均待验证。
 
