@@ -35,7 +35,7 @@ include(CTest)
 if(BUILD_TESTING)
     find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
-        add_test(NAME astra_offline COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests -p test_astra.py
+        add_test(NAME astra_offline COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests -p "test_astra*.py"
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     endif()
 

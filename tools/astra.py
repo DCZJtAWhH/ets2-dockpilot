@@ -7,6 +7,11 @@ import sys
 from pathlib import Path
 
 MODEL = "gpt-6.3-astra"
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def sample_tasks():
+    return json.loads((ROOT / "calibration/surveys/lyon-astra.json").read_text(encoding="utf8"))
 
 
 def number(value):
@@ -272,11 +277,13 @@ def validate_usage(call):
     if type(call["frames"]) is not int or call["frames"] != 1:
         raise ValueError("expected one image")
     for key in ("ms", "usd"):
+        if key == "usd" and call[key] is None:
+            continue
         if not number(call[key]) or call[key] < 0:
             raise ValueError(f"invalid {key}")
 
 
-def validate_call(call, source):
+def validate_call(call, source, requested):
     fields = {"model", "frames", "ms", "usd", "status", "output"}
     if not isinstance(call, dict) or call.keys() != fields:
         raise ValueError("invalid call record")
@@ -287,13 +294,13 @@ def validate_call(call, source):
         return
     if not text(call["model"]):
         raise ValueError("missing model")
-    if source == "real" and not call["model"].startswith(MODEL):
+    if source == "real" and not call["model"].startswith(requested):
         raise ValueError("unexpected model")
 
 
 def read_calls(path, tasks):
     if not path:
-        return "offline", {}
+        return "offline", MODEL, {}
     log = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_object)
     if not isinstance(log, dict) or log.get("source") not in ("real", "mock"):
         raise ValueError("expected real or mock calls")
@@ -301,15 +308,17 @@ def read_calls(path, tasks):
     keys = {f"{r}/{key}" for r, task in tasks.items() for key in task["scenes"]}
     if not isinstance(calls, dict) or not calls.keys() <= keys:
         raise ValueError("unknown sample")
+    requested = log.get("requested_model", MODEL)
+    if not text(requested):
+        raise ValueError("missing requested model")
     for call in calls.values():
-        validate_call(call, log["source"])
-    return log["source"], calls
+        validate_call(call, log["source"], requested)
+    return log["source"], requested, calls
 
 
 def report(root, path_calls):
-    path = Path(__file__).resolve().parents[1] / "calibration/surveys/lyon-astra.json"
-    tasks = json.loads(path.read_text(encoding="utf8"))
-    source, calls = read_calls(path_calls, tasks)
+    tasks = sample_tasks()
+    source, requested, calls = read_calls(path_calls, tasks)
     results = {}
     analyzed = []
     for recording, task in tasks.items():
@@ -332,10 +341,10 @@ def report(root, path_calls):
         "tasks": sum(t["split"] != "negative" for t in tasks.values()),
         "samples": sum(len(t["scenes"]) for t in tasks.values()),
         "source": source,
-        "requested_model": MODEL,
+        "requested_model": requested,
         "calls": len(analyzed),
         "failures": sum(a["failed"] for a in analyzed),
-        "usd": sum(a["usd"] for a in analyzed),
+        "usd": None if any(a["usd"] is None for a in analyzed) else sum(a["usd"] for a in analyzed),
         "verdicts": {v: sum(a["verdict"] == v for a in analyzed) for v in ("pass", "reject", "unverified")},
         "results": results,
     }

@@ -354,6 +354,16 @@ class AstraReplay(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.calls({"12258056496/4099": self.call(self.response(), model=None)}, "real")
 
+    def test_configured_model_and_unbilled_calls_survive_offline_review(self):
+        record = self.call(self.response(), model="astra-preview-01", usd=None)
+        log = {"source": "real", "requested_model": "astra-preview", "calls": {"627767341919/3714": record}}
+        path = self.root / "calls.json"
+        path.write_text(json.dumps(log), encoding="utf8")
+        result = self.report(None, "--calls", str(path))
+        self.assertEqual(result["requested_model"], "astra-preview")
+        self.assertIsNone(result["usd"])
+        self.assertEqual(result["calls"], 1)
+
     def test_unmatched_hazard_claims_are_flagged_for_review_in_both_directions(self):
         result = self.decision(
             self.response(
