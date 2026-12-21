@@ -3,6 +3,7 @@
 #include <scssdk_telemetry.h>
 #include <eurotrucks2/scssdk_telemetry_eut2.h>
 #include <cmath>
+#include <numbers>
 
 namespace dp {
 class Sampler {
@@ -40,6 +41,17 @@ class Sampler {
     scs_telemetry_unregister_from_event_t removeEvent{};
     scs_telemetry_unregister_from_channel_t removeChannel{};
 
+    static SCSAPI_VOID wheelAngle(scs_string_t, scs_u32_t index, const scs_value_t* value, scs_context_t ctx) {
+        auto& a = static_cast<Sampler*>(ctx)->current.angles;
+        if (index >= a.radians.size()) return;
+        a.valid &= ~(1u << index);
+        if (!value || value->type != SCS_VALUE_TYPE_float) return;
+        float turns = value->value_float.value;
+        if (!(std::abs(turns) <= .25f)) return;
+        a.radians[index] = turns * (2 * std::numbers::pi_v<float>);
+        a.valid |= 1u << index;
+    }
+
     static SCSAPI_VOID channel(scs_string_t name, scs_u32_t, const scs_value_t* value, scs_context_t ctx) {
         if (!value) return;
         auto& t = static_cast<Sampler*>(ctx)->current;
@@ -73,6 +85,7 @@ class Sampler {
     using Source = TrailerConfig::Source;
     void clearTrailer(Source source) {
         auto& g = current.geometry;
+        current.angles.valid = 0;
         g.trailer = {};
         g.trailerWheels = 0;
         g.drawbar = g.axleZ = 0;
@@ -211,6 +224,7 @@ class Sampler {
                 ++self.current.epoch;
                 self.clearTrailer(Source::detached);
             }
+            self.current.angles.valid &= attached ? self.current.geometry.wheelMask() : 0;
             self.coupled = attached;
             self.input = self.current;
             std::unique_lock lock(self.mutex, std::try_to_lock);
@@ -236,13 +250,21 @@ public:
                     channel, this) == SCS_RESULT_ok)
                 current.subscribed |= 1u << sub.field;
         }
+        for (unsigned i = 0; i < current.angles.radians.size(); ++i)
+            if (sdk.register_for_channel(SCS_TELEMETRY_TRAILER_CHANNEL_wheel_steering, i, SCS_VALUE_TYPE_float,
+                    SCS_TELEMETRY_CHANNEL_FLAG_each_frame | SCS_TELEMETRY_CHANNEL_FLAG_no_value,
+                    wheelAngle, this) == SCS_RESULT_ok)
+                current.angles.subscribed |= 1u << i;
         return true;
     }
     void unsubscribe() {
         while (registered) removeEvent(events[--registered]);
-        if (removeChannel)
-            for (auto sub : channels)
-                if (current.subscribed & (1u << sub.field)) removeChannel(sub.name, SCS_U32_NIL, sub.type);
+        if (!removeChannel) return;
+        for (unsigned i = 0; i < current.angles.radians.size(); ++i)
+            if (current.angles.subscribed & (1u << i))
+                removeChannel(SCS_TELEMETRY_TRAILER_CHANNEL_wheel_steering, i, SCS_VALUE_TYPE_float);
+        for (auto sub : channels)
+            if (current.subscribed & (1u << sub.field)) removeChannel(sub.name, SCS_U32_NIL, sub.type);
     }
     void begin(const scs_telemetry_frame_start_t& start) {
         current.captured = monoUs();
@@ -250,6 +272,7 @@ public:
             reset();
         current.sim = start.simulation_time;
         current.available = 0;
+        current.angles.valid = 0;
     }
     // The SDK's main thread always sees its own complete frame, even if the
     // worker occupied the publication lock when that frame ended.

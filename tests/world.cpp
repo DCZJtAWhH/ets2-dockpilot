@@ -76,6 +76,48 @@ struct Attempt {
 }
 
 int main() try {
+    // An offline axle calibration must use the pin and measured wheel angles,
+    // even when the static fixed-axle helper cannot supply a drawbar.
+    auto steerable = telemetry(10000);
+    auto& geometry = steerable.geometry;
+    geometry.config.steerable = 48;
+    for (unsigned i = 0; i < 6; ++i) geometry.config.wheels[i].x = i % 2 ? 1.f : -1.f;
+    geometry.updateTrailerModel();
+    steerable.angles.subscribed = steerable.angles.valid = 48;
+    steerable.angles.radians[4] = .08f;
+    steerable.angles.radians[5] = .1f;
+    std::string axleProfile = std::string(survey) + "AXLE1 17 -.5 -.2 .4 .45 .35 .04 .08 -3 4 5 6 1 .001\n";
+    Attempt measured(axleProfile);
+    auto measuredScene = measured.next(steerable, picture(10000));
+    CHECK(measuredScene.targetId && measuredScene.vehicle.axle && measuredScene.vehicle.axle->version == 17);
+    CHECK(std::abs(measuredScene.rig.axleAngle - .09) < 1e-6 && measuredScene.rig.trailer.x == -3.5);
+    auto anotherView = picture(10001);
+    anotherView.image.setTo(cv::Scalar::all(10));
+    auto switching = Attempt(axleProfile).next(steerable, anotherView);
+    CHECK(!switching.targetId && switching.reason == "unconfirmed" && switching.vehicle.axle);
+    auto hidden = picture(10002);
+    hidden.image.setTo(cv::Scalar::all(80));
+    auto lost = measured.observer.observe(hidden, 10002);
+    CHECK(!lost.marker && !measured.world.observe(lost, hidden).targetId);
+    for (double distance : {8., 2.5, 2.49}) {
+        // Separated, touching, or a nominal overlap smaller than the pose margin.
+        auto distant = lost;
+        distant.rig->truck.x += distance;
+        distant.rig->trailer.x += distance;
+        CHECK(!measured.world.observe(distant, hidden, .16, measuredScene.targetId).targetId);
+    }
+    auto retained = measured.world.observe(lost, hidden, .16, measuredScene.targetId);
+    CHECK(retained.targetId == 1 && retained.reason == "clear" && !retained.matches);
+    cv::rectangle(hidden.image, {231, 120}, {251, 132}, cv::Scalar::all(0), cv::FILLED);
+    CHECK(measured.world.observe(lost, hidden, .16, 1).reason == "blocked");
+    lost.reason = "ambiguous";
+    CHECK(!measured.world.observe(lost, hidden, .16, 1).targetId);
+    steerable.angles.valid = 16;
+    CHECK(!Attempt(axleProfile).next(steerable, picture(10000)).targetId);
+    steerable.angles.valid = 48;
+    geometry.config.wheels[4].z += .25f;
+    CHECK(!Attempt(axleProfile).next(steerable, picture(10000)).targetId);
+
     Attempt attempt;
     auto scene = attempt.next(telemetry(10000), picture(10000));
     CHECK(scene.targetId == 1);

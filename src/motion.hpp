@@ -33,12 +33,34 @@ inline bool atTarget(const Rig& rig, Pose target) {
         std::abs(rig.articulation) < .48;
 }
 
+struct AxleStep {
+    double slope{}, slopeBeta{}, nextAngle{};
+};
+
+// Midpoint lateral velocity and its partial derivative at fixed starting wheel angle.
+inline AxleStep predictAxle(const Vehicle& v, const Rig& rig, double ds) {
+    if (!v.axle) return {};
+    const auto& axle = *v.axle;
+    const auto gain = ds < 0 ? axle.reverseGain : axle.forwardGain;
+    const auto demand = std::clamp(gain * rig.articulation, -axle.maxAngle, axle.maxAngle);
+    const auto midDecay = std::exp(-.5 * std::abs(ds) / axle.relaxationMetres);
+    const double residual = rig.axleAngle - demand;
+    const auto slope = std::tan(axle.effectiveRatio * (demand + residual * midDecay));
+    const auto derivative = std::abs(demand) < axle.maxAngle ?
+        (1 + slope * slope) * axle.effectiveRatio * gain * (1 - midDecay) : 0.;
+    return {slope, derivative, demand + residual * midDecay * midDecay};
+}
+
 // Midpoint integration in signed tractor metres. The hitch velocity has
 // a lateral component d * curvature. Preserve any measured pin residual.
 inline Rig advanceRig(const Vehicle& v, Rig rig, double ds, double steer) {
     const double k = std::tan(steer) / v.wheelbase;
+    // Signed distance changes the gain, while the measured axle state survives a gear change.
+    const auto axle = predictAxle(v, rig, ds);
+    rig.axleAngle = axle.nextAngle;
     auto trailerRate = [&](double beta) {
-        return (std::sin(beta) + v.hitch * k * std::cos(beta)) / v.drawbar;
+        const auto along = std::cos(beta) - v.hitch * k * std::sin(beta);
+        return (std::sin(beta) + v.hitch * k * std::cos(beta) - along * axle.slope) / v.drawbar;
     };
     auto oldHook = offset(rig.trailer, v.drawbar);
     auto pin = offset(rig.truck, v.hitch);
@@ -70,7 +92,7 @@ inline bool sweep(const Scene& scene, Rig from, double ds, double steer,
     for (auto& b : v.bodies) {
         double radius = std::hypot(std::abs(b.forward - (b.trailer ? v.drawbar : 0)) + b.halfLength,
                                    std::abs(b.left) + b.halfWidth);
-        bound = std::max(bound, b.trailer ? pinRate * (1 + radius / v.drawbar) : 1 + curvature * radius);
+        bound = std::max(bound, b.trailer ? pinRate + v.yawBound(pinRate) * radius : 1 + curvature * radius);
     }
     int count = 1;
     while (count <= 32) {
@@ -79,7 +101,7 @@ inline bool sweep(const Scene& scene, Rig from, double ds, double steer,
         double gap = INFINITY;
         for (int i = 0; i < count; ++i) {
             auto mid = advanceRig(v, from, (i + .5) * step, steer);
-            if (!(std::abs(mid.articulation) + half * (curvature + pinRate / v.drawbar) < limit)) {
+            if (!(std::abs(mid.articulation) + half * (curvature + v.yawBound(pinRate)) < limit)) {
                 gap = -INFINITY;
                 break;
             }

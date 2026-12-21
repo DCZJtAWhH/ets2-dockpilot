@@ -38,10 +38,10 @@ class Search {
 
     static auto key(const Node& n) {
         auto bin = [](double value, double scale) { return std::round(value / scale); };
-        return std::array<double, 7>{
+        return std::array<double, 8>{
             bin(n.rig.truck.x, .25), bin(n.rig.truck.y, .25),
             bin(n.rig.truck.angle, .04), bin(n.rig.trailer.angle, .025),
-            double(n.direction), bin(n.steer, .05), double(n.shifts)};
+            double(n.direction), bin(n.steer, .05), double(n.shifts), bin(n.rig.axleAngle, .01)};
     }
 
     double estimate(const Scene& scene, const Node& node) const {
@@ -292,6 +292,12 @@ class Search {
         put(scene.calibratedYard);
         for (double x : {v.wheelbase, v.hitch, v.drawbar, v.maxSteer, v.steerRate, v.lag, v.creep,
                          v.recoverable, v.hard, v.margin}) put(x);
+        if (v.axle) {
+            const auto& a = *v.axle;
+            put(a.version);
+            for (double x : {a.forwardGain, a.reverseGain, a.relaxationMetres, a.maxAngle,
+                             a.effectiveRatio, a.angleTolerance, a.sweepError}) put(x);
+        }
         put(v.bodies.size());
         for (auto b : v.bodies) {
             put(b.trailer);
@@ -391,16 +397,18 @@ public:
     }
 
     Route plan(const Scene& scene, double ageSeconds, double initialSteer,
-               Clock::time_point deadline, bool pullFirst) {
+               Clock::time_point deadline, bool pullFirst, bool preferPull = false) {
         const auto start = Clock::now();
         if (scene.reason != "clear" || deadline <= start) return {};
         prepare(scene);
         if (calibration.empty()) return {};
         SearchStats stats{};
         constexpr unsigned caps[] = {2500, 4500, 6000, 8000};
-        for (unsigned stage = pullFirst ? 2u : 1u; stage <= 4 && Clock::now() < deadline; ++stage) {
+        for (unsigned slot = pullFirst ? 2u : 1u; slot <= 4 && Clock::now() < deadline; ++slot) {
+            // A suggestion may reorder the first two stages. Recovery can forbid reversing.
+            const auto stage = preferPull && !pullFirst && slot <= 2 ? 3u - slot : slot;
             stats.stage = stage;
-            auto end = start + (deadline - start) * stage / 4;
+            auto end = start + (deadline - start) * slot / 4;
             auto route = expand({scene, ageSeconds, stats, pullFirst, end}, initialSteer, caps[stage - 1]);
             if (Clock::now() >= deadline) break;
             if (!route.segments.empty()) return route;

@@ -65,6 +65,7 @@ class Display {
     }
     static std::wstring phaseName(const Notice& n, std::string_view reason) {
         switch (n.status.phase) {
+        case Phase::interpreting: return L"已制动，等待 Astra 判读";
         case Phase::checking: return L"检查入库条件";
         case Phase::switching: return n.retained ? L"保留玩家视角" : L"即将切换原生视角";
         case Phase::ready: return reason == "BRAKE_HELD" ? L"请松开行车制动" : L"复核起步条件";

@@ -10,7 +10,7 @@
 namespace dp {
 struct Origin { double x, z; };
 struct Pose { double x, y, angle; };
-struct Rig { Pose truck, trailer; double articulation; };
+struct Rig { Pose truck, trailer; double articulation; double axleAngle{}; };
 inline double wrap(double radians) {
     constexpr double pi = std::numbers::pi;
     return radians - 2 * pi * std::floor((radians + pi) / (2 * pi));
@@ -34,7 +34,7 @@ struct Observation {
     std::array<cv::Point2f, 4> outline{}; // Front pair first. Not part of the recording layout.
     std::string_view prompt = "none";
     bool inspected{}, accepted{};
-    std::optional<parking_arcs::Detection> arcs{}; // Read-only, never used to arm acceptance or select a bay.
+    std::optional<parking_arcs::Detection> arcs{}; // Normalized 1920 x 1080 evidence.
     cv::Mat mask{}; // Used by occupancy only for this observation.
 };
 struct Frame {
@@ -155,7 +155,23 @@ class Observer {
         else if (matches(f.image, profile.acceptance)) result.prompt = "acceptance";
         auto image = parking_arcs::normalized(f.image);
         if (!image.empty()) result.arcs = parking_arcs::detect(image, result.view == 2);
-        return locate(f.image, result);
+        auto reason = locate(f.image, result);
+        const auto& t = result.sample;
+        if (!result.arcs || !matchesJob(t, "lyon", "tradeaux")) return reason;
+        // A single complete set of arcs supplies the outline for projection.
+        // Never infer the missing end from the map or a different view.
+        if (result.arcs->verdict().status != "complete" || result.candidates) {
+            result.marker.reset();
+            return result.candidates ? "ambiguous" : "no_marker";
+        }
+        const auto& outline = result.arcs->outline;
+        const double scale = f.image.cols / 1920.;
+        auto marker = outline.marker();
+        result.marker = Marker{marker.x * scale, marker.y * scale, marker.angle};
+        result.candidates = 1;
+        result.outline = {outline.front.left * scale, outline.front.right * scale,
+                          outline.rear.right * scale, outline.rear.left * scale};
+        return "marker";
     }
 public:
     explicit Observer(Origin o, Profile p = {}) : origin(o), profile(std::move(p)) {}

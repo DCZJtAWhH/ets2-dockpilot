@@ -25,6 +25,9 @@ foreach ($scenario in 'parking_steerable', 'parking_unknown_axles') {
             [Math]::Abs($row.trailer_mean_z_m - 3.00731) -gt 0.00001 -or
             [Math]::Abs($row.trailer_span_m - 8.07309) -gt 0.00001 -or
             $null -ne $row.axle_z_m -or $null -ne $row.drawbar_m) { throw "Incorrect geometry for $scenario" }
+        if ($row.trailer_angle_mask -ne 63 -or $row.trailer_angles_us -ne $row.captured_us -or
+            [Math]::Abs($row.trailer_angles_rad[4] - 0.19634954) -gt 0.000001 -or
+            [Math]::Abs($row.trailer_angles_rad[5] + 0.09817477) -gt 0.000001) { throw 'Missing synchronized wheel angles' }
         if ($steer) {
             if ($row.trailer_axle_type -ne 'steerable' -or $row.trailer_config_reason -ne 'steerable' -or
                 $row.trailer_steer_known_mask -ne 63 -or $row.trailer_steerable_mask -ne 48) { throw 'Lost steering' }

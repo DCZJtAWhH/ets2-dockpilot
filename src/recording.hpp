@@ -37,18 +37,23 @@ struct Header {
     static constexpr uint32_t oldContext = 0x34525044;
     static constexpr uint32_t oldAttempt = 0x35525044;
     static constexpr uint32_t oldCompact = 0x36525044;
-    static constexpr uint32_t contextVersion = 0x37525044;
-    static constexpr uint32_t attemptVersion = 0x38525044;
-    static constexpr uint32_t compactVersion = 0x39525044;
+    static constexpr uint32_t staticContext = 0x37525044;
+    static constexpr uint32_t staticAttempt = 0x38525044;
+    static constexpr uint32_t staticCompact = 0x39525044;
+    static constexpr uint32_t contextVersion = 0x41525044; // DPRA
+    static constexpr uint32_t attemptVersion = 0x42525044;
+    static constexpr uint32_t compactVersion = 0x43525044;
     uint32_t version = contextVersion, stride = sizeof(Telemetry);
     Origin origin;
 
-    bool attempt() const { return version == attemptVersion || version == oldAttempt; }
-    bool compact() const { return version == compactVersion || version == oldCompact; }
+    bool attempt() const { return version == attemptVersion || version == staticAttempt || version == oldAttempt; }
+    bool compact() const { return version == compactVersion || version == staticCompact || version == oldCompact; }
     bool validLayout() const {
         switch (version) {
         case contextVersion: case attemptVersion: case compactVersion:
             return stride == sizeof(Telemetry);
+        case staticContext: case staticAttempt: case staticCompact:
+            return stride == offsetof(Telemetry, angles);
         case legacyVersion:
             if (stride == 296) return true; // M2, before RigGeometry
             [[fallthrough]];
@@ -73,7 +78,7 @@ struct Original {
     double score;
 };
 
-// DPR6 and DPR9 store the original window dimensions alongside each JPEG so a 1080p
+// DPR6, DPR9 and DPRC store the original window dimensions alongside each JPEG so a 1080p
 // recording of a 4K window cannot be mistaken for native 1080p calibration.
 struct WindowSize {
     int32_t width, height;
@@ -189,7 +194,7 @@ inline void replay(std::string_view recording, std::ostream& out, Id selected = 
     }
     const bool compact = header.compact();
     const bool context = compact || header.attempt() || header.version == Header::contextVersion ||
-                         header.version == Header::oldContext;
+                         header.version == Header::staticContext || header.version == Header::oldContext;
     if (context || header.version == Header::catalogVersion || header.version == Header::continuedVersion) {
         recordedWorld = readRecord<Id>(input);
         if (context || header.version == Header::continuedVersion) previousObservation = readRecord<Id>(input);
@@ -218,7 +223,7 @@ inline void replay(std::string_view recording, std::ostream& out, Id selected = 
         while (count--) {
             Telemetry sample{};
             input.read(reinterpret_cast<char*>(&sample), header.stride);
-            if (header.stride < sizeof(Telemetry)) sample.geometry.config.source = TrailerConfig::Source::legacy;
+            if (header.stride < offsetof(Telemetry, angles)) sample.geometry.config.source = TrailerConfig::Source::legacy;
             observer.push(sample);
         }
         auto original = readRecord<Original>(input);

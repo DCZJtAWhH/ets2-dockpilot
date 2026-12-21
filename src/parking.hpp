@@ -1,5 +1,6 @@
 #pragma once
 #include "maneuver_log.hpp"
+#include "astra.hpp"
 #include "files.hpp"
 #include <fstream>
 #include <utility>
@@ -35,19 +36,30 @@ class ParkingSession {
         Telemetry sample;
         Scene scene;
         Response response;
+        Strategy strategy;
         ObservationData evidence;
         fs::path folder;
     };
     struct Attempt {
         Id id{}, instance{}, grant{}, target{}, world{}, observation{}, captured{}, controlled{};
         Id logged{}, plan{}, segment{};
-        Id obstruction{}, waitUntil{};
+        Id obstruction{}, waitUntil{}, firstMotion{};
         Countdown countdown{};
         Phase phase{};
         std::string_view lastReason{};
         bool offered{}, released{};
         Status status{};
         std::optional<Work> pending;
+        struct Reading {
+            Id job, epoch, observation, captured;
+            unsigned view;
+            Rig rig;
+            astra::Target target;
+        };
+        std::optional<Reading> reading;
+        std::optional<astra::Request> request;
+        std::optional<astra::Reply> reply;
+        Strategy strategy{};
         struct Result { Decision decision; Work work; };
         std::optional<Result> result;
         void blocked(Id capturedAt) {
@@ -55,6 +67,7 @@ class ParkingSession {
             if (!waitUntil || deadline < waitUntil) waitUntil = deadline;
         }
     } active;
+    astra::Transport transport;
     Log& log;
     std::mutex mutex;
     std::condition_variable_any changed;
@@ -72,8 +85,14 @@ class ParkingSession {
         status.phase = active.grant ? Phase::incomplete : Phase::rejected;
         strcpy_s(status.reason.data(), status.reason.size(), reason);
         active.result.reset();
+        active.request.reset();
         active.pending.reset();
         if (!active.grant) log.record("attempt.rejected", reason, active.id);
+    }
+    bool currentReading(const astra::Request& request) const {
+        return active.id == request.attempt && active.instance == request.instance &&
+               active.status.phase == Phase::interpreting && active.reading &&
+               active.reading->observation == request.observation;
     }
     void compute(std::stop_token stopToken) {
         std::optional<Maneuver> drive;
@@ -82,8 +101,29 @@ class ParkingSession {
         while (!stopToken.stop_requested()) {
             std::unique_lock lock(mutex);
             if (!changed.wait(lock, stopToken, [&] {
-                return active.pending || (drive && active.grant != attempt);
+                return active.request || active.pending || (drive && active.grant != attempt);
             })) return;
+            if (active.request) {
+                auto request = std::move(*active.request);
+                active.request.reset();
+                lock.unlock();
+                auto reply = astra::interpret(request, [&](std::string body) {
+                    {
+                        std::lock_guard guard(mutex);
+                        if (stopToken.stop_requested() || !currentReading(request) ||
+                            monoUs() - active.captured >= Command::lifetimeUs)
+                            throw std::runtime_error("expired observation");
+                    }
+                    return transport(std::move(body));
+                });
+                lock.lock();
+                const bool current = currentReading(request);
+                if (current) active.reply = reply;
+                lock.unlock();
+                log.record("astra.review", !current ? "SUPERSEDED" : reply.strategy ? "" : reply.failure,
+                           request.attempt, {}, {reply.diagnostics(request), {}});
+                continue;
+            }
             if (!active.pending) {
                 lock.unlock();
                 drive.reset();
@@ -103,7 +143,7 @@ class ParkingSession {
                 std::ifstream cache(work.folder / (std::to_string(work.scene.targetId) + ".dps"),
                                     std::ios::binary);
                 if (!search.load(work.scene, cache)) search.prepare(work.scene);
-                drive.emplace(work.response, std::move(search));
+                drive.emplace(work.response, std::move(search), work.strategy);
             }
             auto decision = drive->next(work.instance, attempt, 0, work.sample, work.scene,
                                         double(monoUs() - work.captured) / 1e6, countdown, obstruction, work.observation);
@@ -132,8 +172,18 @@ class ParkingSession {
                     log.record("observation", "", attempt, {}, std::exchange(work.evidence, {}));
                 if (decision.recoveryReason)
                     log.record("recovery", decision.recoveryReason, attempt, {}, std::move(evidence));
-                else
+                else {
                     log.record("plan", decision.reason, attempt, {}, std::move(evidence));
+                    if (active.reading && decision.plan == 1 && decision.firstDirection) {
+                        const bool adopted = decision.firstDirection == active.reply->suggestion;
+                        auto fields = std::format(
+                            R"(,"request_observation":{},"observation_id":{},"target_id":{},"plan_id":{})"
+                            R"(,"first_direction":{},"adopted":{},"search_stage":{})",
+                            active.reading->observation, work.observation, active.target, decision.plan,
+                            decision.firstDirection, adopted, decision.search.stage);
+                        log.record("astra.route", adopted ? "" : "LOCAL_OVERRIDE", attempt, {}, {std::move(fields), {}});
+                    }
+                }
             }
             if (decision.blockedSince) active.blocked(decision.blockedSince);
             if (decision.command.stop) {
@@ -157,7 +207,7 @@ class ParkingSession {
         }
     }
 public:
-    explicit ParkingSession(Log& journal) : log(journal), worker([this](std::stop_token token) {
+    explicit ParkingSession(Log& journal, astra::Transport send = {}) : transport(std::move(send)), log(journal), worker([this](std::stop_token token) {
         try { compute(token); }
         catch (...) {
             std::lock_guard lock(mutex);
@@ -171,11 +221,22 @@ public:
         return active.id;
     }
 
+    // Only a granted, independently verified target can survive self-occlusion.
+    Id lockedTarget(Id id, const Observation& obs) {
+        std::lock_guard lock(mutex);
+        const auto& t = obs.sample;
+        if (!id || active.grant != id || !active.reading || failed() || !active.released ||
+            active.firstMotion <= id || active.firstMotion >= t.captured ||
+            active.reading->job != t.job || active.reading->epoch != t.epoch ||
+            active.reading->view != obs.view || !obs.inspected || t.paused) return 0;
+        return active.target;
+    }
+
     // Pipe owner. Never wait on capture, cache reads, or the route search.
     Command update(const Message& request) {
         std::unique_lock lock(mutex);
         auto id = request.testAuthorization ? 0 : request.attempt;
-        if (active.id != id) {
+        if (active.id != id || active.instance != request.instance) {
             active = {};
             active.id = id;
             active.instance = request.instance;
@@ -196,6 +257,7 @@ public:
         }
         if (request.authorization != active.grant) return {};
         active.released = request.released;
+        active.firstMotion = request.firstMotion;
         active.countdown = request.countdown;
         if (now - id >= Command::parkingLimitUs) stop("EXPIRED");
         // The driver may still be holding the brake, or a search may be running.
@@ -238,15 +300,21 @@ public:
     }
 
     // Vision owner. Only a new image and its aligned telemetry may release a hold.
-    void observe(Id id, Id seq, const Observation& obs, Id frame, Scene scene,
+    void observe(Id id, Id seq, const Observation& obs, const Frame& image, Scene scene,
                  const std::optional<Response>& response, unsigned view, ObservationData& evidence,
                  const fs::path& folder, const char* failure, bool logNow = false) {
         std::lock_guard lock(mutex);
         if (!id || id != active.id || failed()) return;
         const auto& t = obs.sample;
+        const auto frame = image.captured;
         if (t.captured >= id) {
-            if (auto reason = t.geometry.trailerFailure()) return stop(reason);
+            if (scene.vehicle.axle) {
+                if (!scene.vehicle.axle->matches(t, scene.rig.axleAngle)) return stop("STEERABLE_TRAILER");
+            } else if (auto reason = t.geometry.trailerFailure()) return stop(reason);
         }
+        if (active.reading && (active.reading->job != t.job || active.reading->epoch != t.epoch ||
+            !matchesJob(t, "lyon", "tradeaux") || t.paused || !t.has(coupling) || !t.connected ||
+            active.reading->view != obs.view)) return stop("TARGET_CHANGED");
         if (active.target && active.world != scene.version) return stop("TARGET_CHANGED");
         if (!response) return stop(failure);
         if (t.captured >= id && !supported(t, scene.version, obs.profileVersion)) return stop("UNSUPPORTED");
@@ -269,6 +337,7 @@ public:
             return stop("TARGET_CHANGED");
         if (!response->validFor(scene)) return stop("INVALID_PROFILE");
         if (!(scene.available > 0)) return stop("CONTACT_RISK");
+        if (active.reading && (scene.unknown || scene.moving)) return stop("BLOCKED");
         active.captured = captured;
         active.observation = seq;
         active.result.reset();
@@ -278,10 +347,43 @@ public:
             if (scene.reason == "blocked") return stop("BLOCKED");
             if (scene.reason != "clear" || obs.prompt != "none" || std::abs(t.speedMps) > .02)
                 return stop("NOT_READY");
+            if (matchesJob(t, "lyon", "tradeaux")) {
+                if (!scene.vehicle.axle) return stop("INVALID_PROFILE");
+                if (!transport) return stop("ASTRA_DISABLED");
+                const auto local = astra::verify(obs, scene, image.image.size());
+                if (!local) return stop("TARGET_CHANGED");
+                if (scene.unknown || scene.moving || !(scene.available > scene.required)) return stop("BLOCKED");
+                if (!active.reading && t.has(brake) && t.serviceBrake < .95) return;
+                if (!t.has(speed) || !t.has(brake) || !(t.serviceBrake >= .95) || t.paused || !t.has(coupling) ||
+                    !t.connected || !t.rearKnown || t.captured > frame || !obs.rig || !t.has(truckPose) || !t.has(trailerPose) ||
+                    !(std::abs(t.speedMps) <= .02)) return stop("NOT_READY");
+                if (!active.reading) {
+                    if (!logNow && !evidence.fields.empty())
+                        log.record("observation", "", id, {}, std::exchange(evidence, {}));
+                    active.reading.emplace(Attempt::Reading{t.job, t.epoch, seq, captured, view, scene.rig, *local});
+                    active.target = scene.targetId;
+                    active.world = scene.version;
+                    active.request.emplace(astra::Request{active.instance, id, seq, captured, view, scene.rig,
+                        t.speedMps, image.image, scene.groundMask, *local});
+                    status.phase = Phase::interpreting;
+                    changed.notify_one();
+                    return;
+                }
+                const auto& reading = *active.reading;
+                auto unchanged = [](Pose a, Pose b) {
+                    return std::hypot(a.x - b.x, a.y - b.y) <= .02 && std::abs(wrap(a.angle - b.angle)) <= .005;
+                };
+                if (!unchanged(reading.rig.truck, scene.rig.truck) || !unchanged(reading.rig.trailer, scene.rig.trailer) ||
+                    !local->matches(reading.target)) return stop("TARGET_CHANGED");
+                if (!active.reply || captured <= reading.captured || seq <= reading.observation) return;
+                if (!active.reply->strategy) return stop(active.reply->failure);
+                if (!local->matches(active.reply->target)) return stop("TARGET_CHANGED");
+                active.strategy = *active.reply->strategy;
+            }
             const auto& v = scene.vehicle;
             const double curvature = std::tan(v.maxSteer) / v.wheelbase;
             constexpr double inputDelay = Command::lifetimeSeconds, telemetryDelay = .15, speedLimit = 5. / 3.6;
-            status.reserve = (curvature + (1 + std::abs(v.hitch) * curvature) / v.drawbar) *
+            status.reserve = (curvature + v.yawBound(1 + std::abs(v.hitch) * curvature)) *
                              (v.stopMetres + (inputDelay + telemetryDelay + v.lag) * speedLimit);
             status.hard = v.hard;
             status.phase = Phase::ready;
@@ -316,7 +418,7 @@ public:
         if (!active.released || active.controlled >= t.captured) return;
         active.controlled = t.captured;
         active.pending.emplace(Work{active.instance, id, seq, captured, t, std::move(scene),
-                                    *response, logNow ? ObservationData{} : std::move(evidence), folder});
+                                    *response, active.strategy, logNow ? ObservationData{} : std::move(evidence), folder});
         changed.notify_one();
     }
 };

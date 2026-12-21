@@ -96,6 +96,7 @@ struct LoggedDecision {
     Row seen{}, original{};
     Id command{};
     double ageUs{}, length{};
+    bool preferPull{};
 
     void add(Row row, const JsonObject& data) {
         auto& event = row.event == "observation" ? seen : original;
@@ -105,6 +106,7 @@ struct LoggedDecision {
         if (event.reason.empty()) {
             if (!initialPlan(data)) return;
             length = data.GetNamedNumber(L"path_m");
+            if (data.HasKey(L"prefer_pull")) preferPull = data.GetNamedBoolean(L"prefer_pull");
         } else if (event.reason != "BLOCKED") return;
         command = number(data, L"command_id");
         ageUs = data.GetNamedNumber(L"age_us");
@@ -174,7 +176,8 @@ DecisionReview decisions(RecordingAttempt owner, Id recording, const fs::path& f
         if (!entry.authorized(grant, revoke) || !entry.matches(recording, obs, frame, scene)) return unknown;
         // Logs are sparse. Never carry a route or countdown across unobserved decisions.
         const auto& t = obs.sample;
-        auto d = Maneuver(*response).next(grant.connection.peer, grant.authorization, entry.command, t, scene,
+        const auto preference = entry.preferPull ? Strategy::pullForward : Strategy::reverse;
+        auto d = Maneuver(*response, {}, preference).next(grant.connection.peer, grant.authorization, entry.command, t, scene,
                                           entry.ageUs / 1e6, {}, scene.reason == "blocked" ? t.captured : 0);
         if (d.command.stop) return unknown;
         auto comparison = std::format(R"(,"original_command_id":{},"original_reason_code":"{}")"
@@ -183,8 +186,8 @@ DecisionReview decisions(RecordingAttempt owner, Id recording, const fs::path& f
         if (std::string_view(d.reason) == "BLOCKED")
             return comparison + R"(,"decision":"waiting","reason_code":"BLOCKED")";
         if (!d.plan || !d.search.length || entry.original.reason == "BLOCKED") return unknown;
-        return comparison + std::format(R"(,"decision":"planning","plan_id":{},"path_m":{},"original_path_m":{})",
-                                        d.plan, d.search.length, entry.length);
+        return comparison + std::format(R"(,"decision":"planning","plan_id":{},"path_m":{},"original_path_m":{},"prefer_pull":{})",
+                                        d.plan, d.search.length, entry.length, d.preferPull);
     };
 } catch (const winrt::hresult_error&) {
     return unknownDecision;

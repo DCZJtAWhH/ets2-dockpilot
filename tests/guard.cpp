@@ -63,6 +63,18 @@ int main() try {
     CHECK(!pending.guard.authorization());
     pending.t.serviceBrake = 1;
     CHECK(pending.tick(pending.hold(Phase::checking)) == (Output{.brake = 1}));
+    auto waiting = pending;
+    for (int i = 0; i < 1200; ++i) {
+        CHECK(waiting.tick(waiting.hold(Phase::interpreting)) == (Output{.brake=1}));
+        CHECK(!waiting.guard.authorization());
+    }
+    auto lateReply = waiting.hold(Phase::ready);
+    lateReply.status.reserve = .2;
+    lateReply.status.hard = 1.;
+    waiting.keys.driving = true;
+    CHECK(waiting.tick() == Output{});
+    waiting.keys = {};
+    CHECK(waiting.tick(lateReply) == Output{} && !waiting.guard.attempt() && !waiting.guard.authorization());
     auto premature = pending;
     auto adjust = premature.request();
     adjust.status.phase = Phase::adjusting;

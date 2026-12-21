@@ -13,14 +13,41 @@ struct Box {
     Pose center;
     double halfLength, halfWidth;
 };
+struct AxleResponse {
+    Id version{};
+    double forwardGain{}, reverseGain{}, relaxationMetres{}, maxAngle{}, effectiveRatio{};
+    double angleTolerance{}, sweepError{};
+    bool operator==(const AxleResponse&) const = default;
+
+    bool valid() const {
+        return version && maxAngle > 0 && maxAngle < 1.57 && effectiveRatio > 0 && effectiveRatio <= 1 &&
+               relaxationMetres > 0 && angleTolerance > 0 && sweepError > 0 &&
+               std::isfinite(forwardGain) && std::isfinite(reverseGain);
+    }
+    bool matches(const Telemetry& t, double measured) const {
+        const auto& g = t.geometry;
+        if (!version || g.trailerWheels != 6 || g.config.positions != 63 || g.config.steerKnown != 63 ||
+            g.config.steerable != 48 || g.additionalTrailer || !g.config.hookKnown ||
+            (t.angles.valid & 48) != 48 || (t.angles.subscribed & 48) != 48) return false;
+        if (!valid()) return false;
+        for (auto index : {4, 5})
+            if (!(std::abs(t.angles.radians[index]) <= maxAngle &&
+                  std::abs(t.angles.radians[index] - measured) <= angleTolerance)) return false;
+        return std::abs(measured) <= maxAngle;
+    }
+};
 struct Vehicle {
     double wheelbase{}, hitch{}, drawbar{}, maxSteer{}, steerRate{}, lag{}, creep{}, recoverable{}, hard{}, margin{};
     std::vector<Body> bodies;
     double stopMetres{}, stopSeconds{};
     double commandWindowSeconds{};
+    std::optional<AxleResponse> axle{};
 
     // Motion expires relative to capture, so processing time is already
     // inside the command window. Offline observations have no pending input.
+    double yawBound(double pinRate) const {
+        return pinRate / (drawbar * (axle ? std::cos(axle->effectiveRatio * axle->maxAngle) : 1.));
+    }
     double reactionDelay(double ageSeconds) const {
         return lag + std::max(ageSeconds, commandWindowSeconds);
     }
@@ -39,6 +66,7 @@ struct Scene {
     static constexpr double positionLimit = 0.5, headingLimit = 0.15;
     std::optional<unsigned> matches{};
     double positionError{}, headingError{};
+    cv::Mat groundMask{};
 };
 
 inline Pose offset(Pose p, double forward, double left = 0) {
@@ -77,16 +105,7 @@ inline double clearance(const Scene& scene, const Rig& rig) {
 
 // Worst measured stop in the applicable load bucket, including low-speed creep.
 inline double stoppingDistance(const Vehicle& v, double speed, double ageSeconds) {
-    return v.margin + std::max(v.creep, std::abs(speed)) * v.reactionDelay(ageSeconds) + v.stopMetres;
-}
-
-inline bool matchesCode(const auto& code, std::string_view expected) {
-    return expected.size() < code.size() && !code[expected.size()] &&
-        std::equal(expected.begin(), expected.end(), code.begin());
-}
-
-inline bool matchesJob(const Telemetry& t, const std::string& city, const std::string& company) {
-    return t.job && matchesCode(t.city, city) && matchesCode(t.company, company);
+    return v.margin + (v.axle ? v.axle->sweepError : 0.) + std::max(v.creep, std::abs(speed)) * v.reactionDelay(ageSeconds) + v.stopMetres;
 }
 
 inline bool matchesRig(const RigGeometry& g, const std::string& truck, const std::string& trailer) {
@@ -185,10 +204,24 @@ class WorldModel {
         previous = std::move(current);
     }
 
+    struct Layout {
+        double hookZ{}, wheelZ[3]{}, halfTrack{}, tolerance{.02};
+    } layout;
+
     bool compatible(const RigGeometry& g) const {
-        return !g.trailerFailure() && matchesRig(g, truck, trailer) &&
-            g.trailerWheels == wheels && std::abs(g.wheelbase - vehicle.wheelbase) < 0.02 &&
-            std::abs(g.hitch - vehicle.hitch) < 0.02 && std::abs(g.drawbar - vehicle.drawbar) < 0.02;
+        auto withinTolerance = [&](double a, double b) { return std::abs(a - b) < layout.tolerance; };
+        if (!matchesRig(g, truck, trailer) || g.trailerWheels != wheels ||
+            !withinTolerance(g.wheelbase, vehicle.wheelbase) || !withinTolerance(g.hitch, vehicle.hitch)) return false;
+        if (!vehicle.axle) return !g.trailerFailure() && withinTolerance(g.drawbar, vehicle.drawbar);
+        const auto& c = g.config;
+        if ((c.source != TrailerConfig::Source::trailer && c.source != TrailerConfig::Source::trailer0) ||
+            c.empty || !c.countKnown || !c.hookKnown || !withinTolerance(c.hook.z, layout.hookZ) ||
+            !withinTolerance(c.hook.x, 0) || c.positions != 63 || c.steerKnown != 63 || c.steerable != 48) return false;
+        for (unsigned i = 0; i < 6; ++i) {
+            if (!withinTolerance(c.wheels[i].z, layout.wheelZ[i / 2]) ||
+                !withinTolerance(c.wheels[i].x, i % 2 ? layout.halfTrack : -layout.halfTrack)) return false;
+        }
+        return true;
     }
 
     static Pose markerPose(const std::vector<cv::Point2d>& points) {
@@ -289,17 +322,30 @@ public:
         require(left < right && south < north);
         surveyed = {{(left + right) / 2, (north + south) / 2, 0}, (right - left) / 2, (north - south) / 2};
         read(ground[0], ground[1], ground[2], threshold, intrusion);
-        require(threshold > 0 && threshold < 64 && intrusion > 0 && (input >> std::ws).eof());
+        require(threshold > 0 && threshold < 64 && intrusion > 0);
+        if (!(input >> std::ws).eof()) {
+            std::string tag;
+            auto& a = v.axle.emplace();
+            read(tag, a.version, a.forwardGain, a.reverseGain, a.relaxationMetres, a.maxAngle, a.effectiveRatio,
+                 a.angleTolerance, a.sweepError, layout.hookZ, layout.wheelZ[0], layout.wheelZ[1], layout.wheelZ[2],
+                 layout.halfTrack, layout.tolerance);
+            require(tag == "AXLE1" && wheels == 6 && correction == 0 && a.valid() &&
+                    layout.hookZ < layout.wheelZ[0] && layout.wheelZ[0] < layout.wheelZ[1] &&
+                    layout.wheelZ[1] < layout.wheelZ[2] && layout.halfTrack > 0 &&
+                    layout.tolerance > 0 && layout.tolerance <= .02 && (input >> std::ws).eof());
+        }
         for (int c = 0; c < 3; ++c) require(ground[c] > threshold + 8 && ground[c] + threshold < 195);
     }
 
-    Scene observe(const Observation& obs, const Frame& frame, double commandWindowSeconds = 0) {
+    Scene observe(const Observation& obs, const Frame& frame, double commandWindowSeconds = 0, Id lockedTarget = 0) {
         Scene result;
         const auto& t = obs.sample;
         auto reject = [&](std::string_view reason) {
             previous.clear();
             Scene failed;
             failed.version = version;
+            failed.vehicle.axle = result.vehicle.axle;
+            failed.rig.axleAngle = result.rig.axleAngle;
             failed.matches = result.matches;
             failed.reason = reason;
             return failed;
@@ -309,12 +355,18 @@ public:
         if (!version || !matchesCode(g.build, build) || obs.profileVersion != profile) return reject("uncalibrated");
         if (!matchesJob(t, city, company)) return reject("wrong_job");
         if (!obs.rig || !t.rearKnown || !compatible(g) || g.cargoKg < 0) return reject("wrong_rig");
-        if (!obs.inspected || !obs.marker || obs.candidates != 1 || frame.image.size() != size ||
+        result.rig = *obs.rig;
+        if (vehicle.axle) {
+            result.rig.axleAngle = .5 * (t.angles.radians[4] + t.angles.radians[5]);
+            if (!vehicle.axle->matches(t, result.rig.axleAngle)) return reject("wrong_rig");
+            result.rig.trailer = offset(result.rig.trailer, -g.config.hook.z - vehicle.drawbar);
+        } else result.rig.trailer = offset(result.rig.trailer, -g.axleZ - correction);
+        result.vehicle = vehicle;
+        const bool obscured = lockedTarget && vehicle.axle && !obs.marker && !obs.candidates &&
+            obs.reason == "no_marker" && (!obs.arcs || obs.arcs->verdict().status != "ambiguous");
+        if (!obs.inspected || (!obscured && (!obs.marker || obs.candidates != 1)) || frame.image.size() != size ||
             view != obs.view || !t.has(speed) || obs.age > 200000 || obs.frameAge > 200000)
             return reject("unconfirmed");
-        result.rig = *obs.rig;
-        result.rig.trailer = offset(result.rig.trailer, -t.geometry.axleZ - correction);
-        result.vehicle = vehicle;
         result.vehicle.commandWindowSeconds = commandWindowSeconds;
         result.vehicle.drawbar += correction;
         const auto& rear = result.rig.truck;
@@ -330,8 +382,22 @@ public:
         result.vehicle.stopSeconds = stop->seconds;
         result.yard = yard;
         result.calibratedYard = yard;
+        result.groundMask = visible;
         result.obstacles = fixed;
         result.fixedCount = fixed.size();
+        if (obscured) {
+            auto bay = std::ranges::find(bays, lockedTarget, &Bay::id);
+            if (bay == bays.end()) return reject("no_target");
+            const Box outline{bay->marker, bay->halfLength, bay->halfWidth};
+            const auto coversMarker = [&](const Body& part) {
+                const auto pose = offset(part.trailer ? axle : rear, part.forward, part.left);
+                return separation({pose, part.halfLength, part.halfWidth}, outline) < -vehicle.margin;
+            };
+            if (!std::ranges::any_of(vehicle.bodies, coversMarker)) return reject("unconfirmed");
+            result.targetId = bay->id;
+            result.target = offset(bay->marker, -bay->setback);
+            return checkOccupancy(std::move(result), obs, frame, *bay);
+        }
         std::vector<cv::Point2d> corners(obs.outline.begin(), obs.outline.end());
         cv::perspectiveTransform(corners, corners, projection);
         for (auto p : corners) {
@@ -355,10 +421,14 @@ public:
         if (!selected) return reject("no_target");
         if (*result.matches != 1) return reject("ambiguous_target");
         if (!fitsOutline(*selected, marker, corners)) return reject("unconfirmed");
+        return checkOccupancy(std::move(result), obs, frame, *selected);
+    }
+private:
+    Scene checkOccupancy(Scene result, const Observation& obs, const Frame& frame, const Bay& selected) {
         auto age = double(std::max(obs.frameAge, obs.age)) / 1000000;
-        occupancy(result, obs, frame, age, *selected);
+        occupancy(result, obs, frame, age, selected);
         result.available = clearance(result, result.rig);
-        result.required = stoppingDistance(result.vehicle, t.speedMps, age);
+        result.required = stoppingDistance(result.vehicle, obs.sample.speedMps, age);
         result.reason = result.available > result.required ? "clear" : "blocked";
         return result;
     }

@@ -7,7 +7,7 @@ inline constexpr double speedGain = 1.4; // Pedal demand per m/s of speed error.
 
 enum class Phase : uint32_t {
     idle, checking, switching, ready, planning, adjusting, reversing,
-    waiting, resuming, accepted, incomplete, rejected, completed, takeover, player
+    waiting, resuming, accepted, incomplete, rejected, completed, takeover, player, interpreting
 };
 
 struct Countdown {

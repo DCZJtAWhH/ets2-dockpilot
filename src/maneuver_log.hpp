@@ -38,6 +38,7 @@ inline ObservationData maneuverData(Id observation, const Decision& d, const Tel
     pose("plan_truck", start.rig.truck, planned);
     pose("plan_trailer", start.rig.trailer, planned);
     add("plan_articulation_rad", start.rig.articulation, planned);
+    add("prefer_pull", d.preferPull, planned);
     add("search_stage", s.stage, planned && s.stage != 0);
     add("planning_us", d.elapsedUs, planned);
     add("nodes", s.nodes, planned);
@@ -68,6 +69,11 @@ inline ObservationData maneuverData(Id observation, const Decision& d, const Tel
 
     bool following = d.tracking.has_value();
     auto f = d.tracking.value_or(Feedback{});
+    if (scene.vehicle.axle) {
+        add("axle_model", scene.vehicle.axle->version);
+        add("axle_angle_rad", scene.rig.axleAngle);
+        add("axle_error_rad", scene.rig.axleAngle - f.expected.axleAngle, following);
+    }
     pose("reference_truck", f.expected.truck, following);
     pose("reference_trailer", f.expected.trailer, following);
     add("reference_articulation_rad", f.expected.articulation, following);

@@ -73,8 +73,10 @@ inline void gains(int direction, const Vehicle& v, std::vector<Knot>& path) {
         double dk = 1. / (v.wheelbase * std::cos(delta) * std::cos(delta));
         double beta = current.rig.articulation;
         double along = std::cos(beta) - v.hitch * k * std::sin(beta);
-        double yawBeta = along / v.drawbar;
-        double yawSteer = v.hitch * std::cos(beta) * dk / v.drawbar;
+        const auto axle = predictAxle(v, current.rig, ds);
+        const auto lateral = std::sin(beta) + v.hitch * k * std::cos(beta);
+        double yawBeta = (along * (1 - axle.slopeBeta) + lateral * axle.slope) / v.drawbar;
+        double yawSteer = v.hitch * (std::cos(beta) + axle.slope * std::sin(beta)) * dk / v.drawbar;
         double lag = std::max(current.speed, v.creep) * v.lag;
         double decay = std::exp(-length / lag);
         // Average first-order steering response over this interval.
@@ -196,10 +198,11 @@ public:
         const double beta = scene.rig.articulation;
         if (segment.direction < 0 && std::abs(beta) > .8 * v.recoverable) {
             result.referenceSpeed = std::min(.2, result.referenceSpeed);
-            // For reverse motion, |beta| shrinks when curvature has beta's
-            // sign and exceeds sin(beta) / (drawbar - hitch*cos(beta)).
-            double correction = std::atan2(v.wheelbase * std::abs(std::sin(beta)),
-                                           v.drawbar - v.hitch * std::cos(beta)) + .04;
+            // Solve tractor curvature = trailer yaw rate at the measured axle lock.
+            const auto slope = predictAxle(v, scene.rig, 0).slope;
+            const auto numerator = std::sin(beta) - slope * std::cos(beta);
+            const auto denominator = v.drawbar - v.hitch * (std::cos(beta) + slope * std::sin(beta));
+            double correction = std::atan2(v.wheelbase * std::abs(numerator), denominator) + .04;
             request = std::copysign(std::max(correction, beta > 0 ? request : -request), beta);
         }
         result.saturated = std::abs(request) > v.maxSteer;

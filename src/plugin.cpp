@@ -93,7 +93,7 @@ Output drive(Keys keys, bool focused) {
     auto result = guard.beginInput(now, t, keys, focused, instance, command, emit, parkingMode,
                                    active->display.ready(), visibleRound);
     active->exchange.publish(instance, guard.requested(), guard.authorization(), parkingMode, guard.releasedBrake(),
-                             guard.countdown());
+                             guard.countdown(), guard.motionStarted());
     if (parkingMode) {
         auto status = guard.attempt() ? guard.status() : terminal;
         viewPulse = active->display.tick(now, attempt, status, keyboard.view(), focused, keyboard.exit, active->limited);
@@ -226,6 +226,7 @@ const char* serve(Session& session, Id run, Log& log, Connection& connection) {
         message.sample = {};
         message.attempt = message.testAuthorization = message.authorization = 0;
         message.released = false;
+        message.firstMotion = 0;
         message.countdown = {};
         if (signal == WAIT_OBJECT_0) {
             ++message.seq;
