@@ -62,11 +62,17 @@ struct Scene {
     Id targetId{}, version{};
     std::string_view reason{"uncalibrated"};
     double available{}, required{};
-    size_t moving{}, unknown{}, fixedCount{};
+    size_t moving{}, unknown{}, fixedCount{}, occupiedCount{};
+    double intrusionMetres{};
     static constexpr double positionLimit = 0.5, headingLimit = 0.15;
     std::optional<unsigned> matches{};
     double positionError{}, headingError{};
     cv::Mat groundMask{};
+
+    std::string_view obstacleKind(size_t index) const {
+        if (index < fixedCount) return "fixed";
+        return index < fixedCount + occupiedCount ? "occupied" : "unknown";
+    }
 };
 
 inline Pose offset(Pose p, double forward, double left = 0) {
@@ -111,6 +117,28 @@ inline double stoppingDistance(const Vehicle& v, double speed, double ageSeconds
 inline bool matchesRig(const RigGeometry& g, const std::string& truck, const std::string& trailer) {
     return !g.additionalTrailer && matchesCode(g.truck, truck) && matchesCode(g.trailer, trailer);
 }
+
+struct AxleLayout {
+    double hookZ{}, wheelZ[3]{}, halfTrack{}, tolerance{.02};
+
+    bool valid() const {
+        return hookZ < wheelZ[0] && wheelZ[0] < wheelZ[1] && wheelZ[1] < wheelZ[2] &&
+               halfTrack > 0 && tolerance > 0 && tolerance <= .02;
+    }
+    bool matches(const RigGeometry& g) const {
+        const auto& c = g.config;
+        auto within = [&](double a, double b) { return std::abs(a - b) < tolerance; };
+        if (g.trailerWheels != 6 || g.additionalTrailer ||
+            (c.source != TrailerConfig::Source::trailer && c.source != TrailerConfig::Source::trailer0) ||
+            c.empty || !c.countKnown || !c.hookKnown || !within(c.hook.z, hookZ) ||
+            !within(c.hook.x, 0) || c.positions != 63 || c.steerKnown != 63 || c.steerable != 48) return false;
+        for (unsigned i = 0; i < 6; ++i) {
+            if (!within(c.wheels[i].z, wheelZ[i / 2]) ||
+                !within(c.wheels[i].x, i % 2 ? halfTrack : -halfTrack)) return false;
+        }
+        return true;
+    }
+};
 
 class WorldModel {
     struct Stop { double kg, metres, seconds; };
@@ -171,12 +199,13 @@ class WorldModel {
         auto tolerance = cv::Scalar::all(threshold);
         cv::inRange(image, ground - tolerance, ground + tolerance, road);
         cv::inRange(image, cv::Scalar::all(0), cv::Scalar::all(8), dark);
-        removeOutline(road, obs.mask, bay);
+        if (obs.marker) removeOutline(road, obs.mask, bay);
         // No extrapolation beyond the four surveyed ground points.
         if (yard.halfLength > surveyed.halfLength || yard.halfWidth > surveyed.halfWidth ||
             yard.center.x != surveyed.center.x || yard.center.y != surveyed.center.y) ++scene.unknown;
         scene.yard = surveyed;
         const auto span = intrusion * (scene.vehicle.reactionDelay(age) + scene.vehicle.stopSeconds);
+        scene.intrusionMetres = span;
         scene.yard.halfLength = std::max(0., scene.yard.halfLength - span);
         scene.yard.halfWidth = std::max(0., scene.yard.halfWidth - span);
         std::vector<Box> current;
@@ -200,28 +229,19 @@ class WorldModel {
             }
         };
         collect(~(road | dark), false);
+        scene.occupiedCount = current.size();
         collect(dark, true);
         previous = std::move(current);
     }
 
-    struct Layout {
-        double hookZ{}, wheelZ[3]{}, halfTrack{}, tolerance{.02};
-    } layout;
+    AxleLayout layout;
 
     bool compatible(const RigGeometry& g) const {
         auto withinTolerance = [&](double a, double b) { return std::abs(a - b) < layout.tolerance; };
         if (!matchesRig(g, truck, trailer) || g.trailerWheels != wheels ||
             !withinTolerance(g.wheelbase, vehicle.wheelbase) || !withinTolerance(g.hitch, vehicle.hitch)) return false;
         if (!vehicle.axle) return !g.trailerFailure() && withinTolerance(g.drawbar, vehicle.drawbar);
-        const auto& c = g.config;
-        if ((c.source != TrailerConfig::Source::trailer && c.source != TrailerConfig::Source::trailer0) ||
-            c.empty || !c.countKnown || !c.hookKnown || !withinTolerance(c.hook.z, layout.hookZ) ||
-            !withinTolerance(c.hook.x, 0) || c.positions != 63 || c.steerKnown != 63 || c.steerable != 48) return false;
-        for (unsigned i = 0; i < 6; ++i) {
-            if (!withinTolerance(c.wheels[i].z, layout.wheelZ[i / 2]) ||
-                !withinTolerance(c.wheels[i].x, i % 2 ? layout.halfTrack : -layout.halfTrack)) return false;
-        }
-        return true;
+        return layout.matches(g);
     }
 
     static Pose markerPose(const std::vector<cv::Point2d>& points) {
@@ -246,6 +266,16 @@ class WorldModel {
 
 public:
     unsigned calibratedView() const { return view; }
+    Id worldVersion() const { return version; }
+
+    // Calibration can compare recorded motion without a visible parking marker.
+    const Vehicle* axleModelFor(const Telemetry& t, double angle) const {
+        const auto& g = t.geometry;
+        if (!vehicle.axle || !matchesCode(g.build, build) || !matchesJob(t, city, company) ||
+            !compatible(g) || !(g.cargoKg >= 0 && g.cargoKg <= stops.back().kg) ||
+            !vehicle.axle->matches(t, angle)) return nullptr;
+        return &vehicle;
+    }
     bool matchesCatalog(Id worldId, const Profile& image, const Telemetry& t) const {
         return version == worldId && image.version == profile && image.resolution == size &&
                matchesCode(t.geometry.build, build) && matchesJob(t, city, company) &&
@@ -330,9 +360,7 @@ public:
                  a.angleTolerance, a.sweepError, layout.hookZ, layout.wheelZ[0], layout.wheelZ[1], layout.wheelZ[2],
                  layout.halfTrack, layout.tolerance);
             require(tag == "AXLE1" && wheels == 6 && correction == 0 && a.valid() &&
-                    layout.hookZ < layout.wheelZ[0] && layout.wheelZ[0] < layout.wheelZ[1] &&
-                    layout.wheelZ[1] < layout.wheelZ[2] && layout.halfTrack > 0 &&
-                    layout.tolerance > 0 && layout.tolerance <= .02 && (input >> std::ws).eof());
+                    layout.valid() && (input >> std::ws).eof());
         }
         for (int c = 0; c < 3; ++c) require(ground[c] > threshold + 8 && ground[c] + threshold < 195);
     }
@@ -419,7 +447,8 @@ public:
             result.target = offset(bay.marker, -bay.setback);
         }
         if (!selected) return reject("no_target");
-        if (*result.matches != 1) return reject("ambiguous_target");
+        if (*result.matches != 1 || (lockedTarget && lockedTarget != result.targetId))
+            return reject("ambiguous_target");
         if (!fitsOutline(*selected, marker, corners)) return reject("unconfirmed");
         return checkOccupancy(std::move(result), obs, frame, *selected);
     }

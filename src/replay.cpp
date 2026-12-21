@@ -2,6 +2,7 @@
 #include "decode.hpp"
 #include "parking.hpp"
 #include "survey.hpp"
+#include "calibration.hpp"
 #include <iostream>
 #include <map>
 
@@ -10,11 +11,41 @@ using namespace dp;
 
 using winrt::Windows::Data::Json::JsonValueType;
 
-void reviewSurvey(std::string_view recording, const fs::path& path) {
-    JsonApartment apartment;
+JsonObject readSurvey(const fs::path& path) {
     std::ifstream stream(path);
     std::string text{std::istreambuf_iterator<char>(stream), {}};
-    auto config = JsonObject::Parse(winrt::to_hstring(text));
+    return JsonObject::Parse(winrt::to_hstring(text));
+}
+
+void calibrate(std::string_view recording, const fs::path& path, const fs::path& model) {
+    JsonApartment apartment;
+    auto config = readSurvey(path);
+    auto field = [&](const wchar_t* key) { return winrt::to_string(config.GetNamedString(key)); };
+    auto rig = config.GetNamedObject(L"steerable_rig");
+    auto reference = config.GetNamedObject(L"manual_stop");
+    auto wheels = rig.GetNamedArray(L"wheel_z_m");
+    RigSurvey survey{number(rig, L"version"), {config.GetNamedNumber(L"origin_x"), config.GetNamedNumber(L"origin_z")},
+                     field(L"build"), field(L"city"), field(L"company"), field(L"truck"), field(L"trailer"),
+                     reference.GetNamedNumber(L"wheelbase_m"), reference.GetNamedNumber(L"hitch_m"),
+                     {rig.GetNamedNumber(L"hook_z_m"), {wheels.GetNumberAt(0), wheels.GetNumberAt(1), wheels.GetNumberAt(2)},
+                      rig.GetNamedNumber(L"half_track_m"), rig.GetNamedNumber(L"geometry_tolerance_m")}};
+    if (wheels.Size() != 3 || !survey.version || !survey.layout.valid() || survey.wheelbase <= 0 ||
+        std::abs(survey.hitch) >= survey.wheelbase || survey.build.empty() || survey.city.empty() ||
+        survey.company.empty() || survey.truck.empty() || survey.trailer.empty())
+        throw std::invalid_argument("invalid rig survey");
+    CalibrationRun run;
+    if (!model.empty()) {
+        std::ifstream input(model);
+        run.world = WorldModel(input, survey.origin);
+    }
+    replay(recording, std::cout, 0, nullptr, nullptr, {}, {.sample = [&](Id id, const Telemetry& t) {
+        run.write(std::cout, recording, id, survey, t);
+    }, .modelVersion = run.world.worldVersion()});
+}
+
+void reviewSurvey(std::string_view recording, const fs::path& path) {
+    JsonApartment apartment;
+    auto config = readSurvey(path);
     auto field = [&](const wchar_t* key) { return winrt::to_string(config.GetNamedString(key)); };
     auto source = field(L"reference_recording");
     Origin origin{config.GetNamedNumber(L"origin_x"), config.GetNamedNumber(L"origin_z")};
@@ -243,6 +274,14 @@ static std::vector<dp::Id> attemptRecordings(dp::RecordingAttempt owner) {
 
 int main(int argc, char** argv) try {
     std::string_view action = argc > 1 ? argv[1] : "";
+    if (action == "yard" && argc == 4 && dp::digits(argv[2]) && *argv[3]) {
+        dp::replay(argv[2], std::cout, 0, nullptr, nullptr, {}, {.yard = argv[3], .segment = dp::YardReview{}});
+        return std::cout ? 0 : 1;
+    }
+    if (action == "calibrate" && (argc == 4 || argc == 5) && dp::digits(argv[2])) {
+        calibrate(argv[2], argv[3], argc == 5 ? argv[4] : "");
+        return std::cout ? 0 : 1;
+    }
     if (action == "survey" && argc == 4 && dp::digits(argv[2])) {
         reviewSurvey(argv[2], argv[3]);
         return std::cout ? 0 : 1;
@@ -274,7 +313,8 @@ int main(int argc, char** argv) try {
         }
     }
     std::cerr << "Usage: dockpilot-replay replay RECORDING | decisions RECORDING | frame RECORDING OBSERVATION | "
-                 "survey RECORDING PROFILE.json | precompute RECORDING OBSERVATION | clear RECORDING | "
+                 "survey RECORDING PROFILE.json | calibrate RECORDING PROFILE.json [world.txt] | "
+                 "yard RECORDING DIRECTORY | precompute RECORDING OBSERVATION | clear RECORDING | "
                  "replay-attempt RUN ATTEMPT | clear-attempt RUN ATTEMPT\n";
     return 2;
 } catch (const std::exception& error) {
