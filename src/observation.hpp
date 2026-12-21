@@ -175,6 +175,7 @@ class Observer {
     }
 public:
     explicit Observer(Origin o, Profile p = {}) : origin(o), profile(std::move(p)) {}
+    const std::deque<Telemetry>& recentSamples() const { return history; }
     void push(Telemetry t) {
         if (!history.empty()) {
             const auto& last = history.back();

@@ -175,10 +175,30 @@ using DecisionReview = std::function<std::string(Id, const Observation&, const F
 // Offline surveys use stored pixels, independent of the installed driving profile.
 using SurveyReview = std::function<std::string(Id, const Observation&, const Frame&, cv::Size)>;
 
+struct CalibrationReview {
+    std::function<void(Id, const Telemetry&)> sample;
+    Id modelVersion{};
+    fs::path yard;
+    std::function<std::string(const Observation&, const Frame&, const Scene&,
+                              const std::deque<Telemetry>&, Origin)> segment;
+};
+
+inline std::string occupancyEvidence(const Scene& scene) {
+    if (!scene.targetId) return R"(,"occupancy":null,"intrusion_m":null)";
+    auto result = std::format(R"(,"intrusion_m":{},"occupancy":[)", scene.intrusionMetres);
+    for (size_t i = 0; i < scene.obstacles.size(); ++i) {
+        const auto& b = scene.obstacles[i];
+        if (i) result += ',';
+        result += std::format(R"({{"kind":"{}","x_m":{},"y_m":{},"heading_rad":{},"half_length_m":{},"half_width_m":{}}})",
+                              scene.obstacleKind(i), b.center.x, b.center.y, b.center.angle, b.halfLength, b.halfWidth);
+    }
+    return result + ']';
+}
+
 inline void replay(std::string_view recording, std::ostream& out, Id selected = 0,
                    void (*precompute)(const fs::path&, const Scene&) = nullptr,
                    DecisionReview (*decisions)(RecordingAttempt, Id, const fs::path&) = nullptr,
-                   SurveyReview survey = {}) {
+                   SurveyReview survey = {}, CalibrationReview analysis = {}) {
     const Id extract = precompute ? 0 : selected;
     std::ifstream input(recordingPath(recording), std::ios::binary, _SH_DENYWR);
     input.exceptions(std::ios::badbit | std::ios::failbit);
@@ -202,14 +222,26 @@ inline void replay(std::string_view recording, std::ostream& out, Id selected = 
             throw std::invalid_argument("bad recording header");
     }
     auto folder = recordedWorld ? calibrationRoot() / std::to_string(recordedWorld) : dataRoot() / "profile";
-    auto calibration = extract || survey ? Calibration{} : loadCalibration(folder);
+    const bool yard = !analysis.yard.empty();
+    if (yard) folder = analysis.yard;
+    const bool offline = extract || survey || analysis.sample;
+    auto calibration = offline ? Calibration{} : loadCalibration(folder);
+    if (yard) {
+        if (!calibration.profile.version) throw std::invalid_argument("missing yard profile");
+        // Raw SDK placements can be reprojected for an independent survey.
+        header.origin = calibration.origin;
+    }
     if ((precompute || decisions) && (calibration.origin.x != header.origin.x || calibration.origin.z != header.origin.z))
         throw std::invalid_argument("recorded origin mismatch");
     DecisionReview review;
     if (decisions) review = decisions(owner, std::stoull(std::string(recording)), folder);
     const auto profileSize = calibration.profile.resolution;
     Observer observer(header.origin, std::move(calibration.profile));
-    auto world = extract || survey ? WorldModel{} : loadWorld(header.origin, folder);
+    auto world = offline ? WorldModel{} : loadWorld(header.origin, folder);
+    if (yard && !world.worldVersion()) throw std::invalid_argument("missing yard calibration");
+    const auto version = analysis.sample ? analysis.modelVersion : world.worldVersion();
+    if (recordedWorld && version && recordedWorld != version)
+        throw std::invalid_argument("recorded depot mismatch");
     Id id = previousObservation;
     while (input.peek() != EOF) {
         if (id >= 9007199254740991ULL) throw std::invalid_argument("invalid observation id");
@@ -224,7 +256,8 @@ inline void replay(std::string_view recording, std::ostream& out, Id selected = 
             Telemetry sample{};
             input.read(reinterpret_cast<char*>(&sample), header.stride);
             if (header.stride < offsetof(Telemetry, angles)) sample.geometry.config.source = TrailerConfig::Source::legacy;
-            observer.push(sample);
+            if (analysis.sample) analysis.sample(id, sample);
+            else observer.push(sample);
         }
         auto original = readRecord<Original>(input);
         Frame frame{readRecord<Id>(input)};
@@ -232,6 +265,11 @@ inline void replay(std::string_view recording, std::ostream& out, Id selected = 
         if (bytes > 64 * segmentBytes) throw std::invalid_argument("bad frame size");
         WindowSize source{};
         if (bytes && compact) source = readRecord<WindowSize>(input);
+        if (analysis.sample) {
+            input.ignore(bytes);
+            if (static_cast<Id>(input.gcount()) != bytes) throw std::invalid_argument("short frame");
+            continue;
+        }
         if (extract && id != extract) {
             input.seekg(bytes, std::ios::cur);
             continue;
@@ -264,8 +302,8 @@ inline void replay(std::string_view recording, std::ostream& out, Id selected = 
             dimensions += fields;
         }
         auto scene = world.observe(obs, frame, double(commandWindowUs) / 1e6);
-        if (recordedWorld && scene.version && recordedWorld != scene.version)
-            throw std::invalid_argument("recorded depot mismatch");
+        if (yard) dimensions += occupancyEvidence(scene);
+        if (analysis.segment) dimensions += analysis.segment(obs, frame, scene, observer.recentSamples(), header.origin);
         if (precompute) {
             if (id == selected) return precompute(folder, scene);
             continue;

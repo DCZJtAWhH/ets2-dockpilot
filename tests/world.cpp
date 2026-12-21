@@ -108,10 +108,23 @@ int main() try {
     }
     auto retained = measured.world.observe(lost, hidden, .16, measuredScene.targetId);
     CHECK(retained.targetId == 1 && retained.reason == "clear" && !retained.matches);
+    // A bright obstruction over the mapped front marking is still occupancy when no outline is visible.
+    auto bright = picture(10003);
+    bright.image.setTo(cv::Scalar::all(80));
+    cv::rectangle(bright.image, {156, 144}, {168, 156}, cv::Scalar::all(255), cv::FILLED);
+    auto obscured = measured.observer.observe(bright, 10003);
+    CHECK(!obscured.marker && measured.world.observe(obscured, bright, .16, 1).reason == "blocked");
     cv::rectangle(hidden.image, {231, 120}, {251, 132}, cv::Scalar::all(0), cv::FILLED);
     CHECK(measured.world.observe(lost, hidden, .16, 1).reason == "blocked");
     lost.reason = "ambiguous";
     CHECK(!measured.world.observe(lost, hidden, .16, 1).targetId);
+    auto adjacent = picture(10004);
+    adjacent.image.setTo(cv::Scalar::all(80));
+    picture(10004).image(cv::Rect(60, 130, 120, 40)).copyTo(adjacent.image(cv::Rect(60, 90, 120, 40)));
+    auto moved = measured.observer.observe(adjacent, 10004);
+    CHECK(measured.world.observe(moved, adjacent).targetId == 2);
+    auto conflict = measured.world.observe(moved, adjacent, .16, 1);
+    CHECK(!conflict.targetId && conflict.reason == "ambiguous_target" && conflict.matches == 1);
     steerable.angles.valid = 16;
     CHECK(!Attempt(axleProfile).next(steerable, picture(10000)).targetId);
     steerable.angles.valid = 48;
