@@ -17,6 +17,14 @@ except ModuleNotFoundError as exc:
     raise unittest.SkipTest(str(exc)) from exc
 
 
+def event_stream(*events):
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        text="".join(f"data: {json.dumps(event)}\n\n" for event in events),
+    )
+
+
 class RunExperiment(unittest.TestCase):
     def setUp(self):
         work = Path("build/astra-tests")
@@ -89,24 +97,52 @@ class RunExperiment(unittest.TestCase):
         self.assertEqual(json.loads(log)["calls"]["627767341919/3714"]["status"], "error")
 
     @patch("httpx.HTTPTransport.handle_request")
-    def test_explicit_send_uses_dotenv_and_keeps_labels_local(self, send):
+    def test_timeout_while_reading_the_stream_is_recorded_without_retry(self, send):
+        def interrupted():
+            yield b'data: {"type":"response.output_text.delta","delta":"partial"}\n\n'
+            raise httpx.ReadTimeout("timed out")
+
         send.return_value = httpx.Response(
-            200,
-            json={
-                "id": "resp_test",
-                "object": "response",
-                "status": "completed",
-                "model": "astra-preview-01",
-                "usage": {"input_tokens": 35, "output_tokens": 6},
-                "output": [
-                    {
-                        "type": "message",
-                        "role": "assistant",
-                        "status": "completed",
-                        "content": [{"type": "output_text", "text": "{}"}],
-                    }
-                ],
-            },
+            200, headers={"content-type": "text/event-stream"}, content=interrupted()
+        )
+        summary = astra_run.main([*self.args, "--send"])
+        self.assertEqual(summary["failures"], 1)
+        send.assert_called_once()
+        log = json.loads((self.root / "calls.json").read_text())
+        self.assertEqual(log["calls"]["627767341919/3714"]["status"], "timeout")
+
+    @patch("httpx.HTTPTransport.handle_request")
+    def test_truncated_stream_discards_partial_text_without_retry(self, send):
+        send.return_value = event_stream(
+            {"type": "response.output_text.delta", "delta": "partial", "sequence_number": 1}
+        )
+        summary = astra_run.main([*self.args, "--send"])
+        send.assert_called_once()
+        self.assertEqual(summary["failures"], 1)
+        log = json.loads((self.root / "calls.json").read_text())
+        call = log["calls"]["627767341919/3714"]
+        self.assertEqual(call["status"], "error")
+        self.assertIsNone(call["output"])
+
+    @patch("httpx.HTTPTransport.handle_request")
+    def test_explicit_send_uses_dotenv_and_keeps_labels_local(self, send):
+        response = {
+            "id": "resp_test",
+            "object": "response",
+            "status": "completed",
+            "model": "astra-preview-01",
+            "usage": {"input_tokens": 35, "output_tokens": 6, "total_tokens": 41},
+            "output": [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "{}"}],
+                }
+            ],
+        }
+        send.return_value = event_stream(
+            {"type": "response.completed", "sequence_number": 1, "response": response}
         )
         astra_run.main([*self.args, "--send"])
         send.assert_called_once()
@@ -115,6 +151,7 @@ class RunExperiment(unittest.TestCase):
         self.assertEqual(request.headers["Authorization"], "Bearer test-secret")
         data = json.loads(request.content)
         self.assertEqual(data["model"], "astra-preview")
+        self.assertTrue(data["stream"])
         self.assertFalse(data["store"])
         content = data["input"][0]["content"]
         self.assertIn("truck_relative_m_rad", content[0]["text"])
@@ -124,6 +161,7 @@ class RunExperiment(unittest.TestCase):
         log = (self.root / "calls.json").read_text()
         self.assertNotIn("test-secret", log)
         call = json.loads(log)["calls"]["627767341919/3714"]
+        self.assertEqual(json.loads(log)["usage"]["627767341919/3714"]["total_tokens"], 41)
         self.assertEqual((call["model"], call["status"], call["output"]), ("astra-preview-01", "ok", "{}"))
         self.assertIsNone(call["usd"])
         with self.assertRaises(FileExistsError):
