@@ -1,2 +1,5 @@
 /build/
 /.metrics/
+.env
+.env.*
+!.env.example

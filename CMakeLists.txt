@@ -33,6 +33,12 @@ install(TARGETS dockpilot dockpilot-core dockpilot-diag dockpilot-replay RUNTIME
 
 include(CTest)
 if(BUILD_TESTING)
+    find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME astra_offline COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests -p "test_astra*.py"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+    endif()
+
     # Standalone read-only SDK probe, deliberately kept out of the preview package.
     add_library(axle-probe SHARED tools/axle-probe.cpp tools/axle-probe.def)
     add_executable(axle_probe_test tests/axle-probe.cpp)

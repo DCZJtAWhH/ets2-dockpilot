@@ -12,6 +12,8 @@ M3 增加了[空场低速演练](docs/control.md)。默认仍由玩家驾驶。�
 
 首个实机样本已完成[里昂 Tradeaux 离线初标](docs/lyon-survey.md)。用 `dockpilot-replay survey` 复核六个弧角、提示变化及停靠认可时的车组位姿。该功能仅用于回放，不改变驾驶授权或正式支持清单。
 
+[里昂只读场景评估](docs/lyon-astra.md)列出本地视觉基线、Astra 提示词和离线结果校验。可用 Python 3.10+ 标准库运行合成测试。可选的 [Astra 调用工具](docs/lyon-astra.md#可选的-astra-调用)读取本机 `.env`，仅在显式指定 `--send` 时发送画面。
+
 ## 构建和自动验证
 
 所有构建都放在仓库根目录的 `build/<名称>/` 下。以下命令使用 `build/vs/`，Ninja 可用 `build/ninja/`，专项构建可另选子目录。打包脚本默认读取 `build/vs/`，使用其他构建目录时传入 `-Build build/<名称>`。ZIP 默认写入对应构建目录的 `package/`。

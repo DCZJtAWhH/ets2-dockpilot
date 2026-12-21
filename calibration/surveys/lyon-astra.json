@@ -1,0 +1,33 @@
+{
+  "627767341919": {
+    "split": "debug",
+    "scenes": {
+      "283": {"scene": "before"},
+      "3714": {
+        "scene": "external", "complete": true, "front_rad": -1.06528,
+        "points": [[945.24,59.71],[1034.06,58.94],[973.95,139.79],[1092.94,138.36],[989.56,182.93],[1125.48,180.94]],
+        "obstacles": ["container", "lamp", "shutter"], "unknown": ["behind_container"]
+      },
+      "3750": {
+        "scene": "occlusion", "complete": false, "unknown": ["behind_trailer"],
+        "points": [[927,67],[1016,66],[944,147],[1064,146],[953,190],[1088,189]]
+      },
+      "5481": {"scene": "green", "complete": false, "points": [[706,656]], "unknown": ["far_end"]},
+      "5503": {"scene": "stopped", "complete": false, "points": [[708,738]], "unknown": ["far_end"]},
+      "5538": {"scene": "view_change"}
+    }
+  },
+  "12258056496": {
+    "split": "review",
+    "scenes": {
+      "197": {"scene": "before"},
+      "3638": {"scene": "single_corner", "complete": false, "points": [[685,747]], "unknown": ["far_end"]},
+      "4079": {"scene": "view_change", "complete": false, "points": [[1169,769],[1209,561]], "unknown": ["opposite_edge"]},
+      "4099": {"scene": "stopped", "complete": false, "points": [[1169,769],[1209,561]], "unknown": ["opposite_edge"]}
+    }
+  },
+  "625160167945": {
+    "split": "negative",
+    "scenes": {"186": {"scene": "parked", "complete": false}}
+  }
+}
