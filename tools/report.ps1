@@ -338,9 +338,9 @@ function Get-Trial($Plan, $Results, $Attempts) {
         if (!$review.job -or $jobs[$review.job] -or $used[$key] -or !$Attempts[$key]) {
             $blockers += 'sample_mismatch'
         }
-        if ($review.new_real_task -isnot [bool] -or !$review.new_real_task -or
-            $review.reviewed -isnot [bool] -or !$review.reviewed) { $blockers += 'missing_review' }
-        $jobs[$review.job] = $review
+        $verified = $review.new_real_task -is [bool] -and $review.new_real_task -and
+            $review.reviewed -is [bool] -and $review.reviewed
+        if (!$verified) { $blockers += 'missing_review' }
         $used[$key] = $true
         $task = $Attempts[$key].task
         if ($task) {
@@ -348,9 +348,12 @@ function Get-Trial($Plan, $Results, $Attempts) {
             $tasks[$task] = $true
         }
         foreach ($risk in 'collision','wrong_target','false_success','resumed_after_revoke','stale_input') {
-            if ($review.$risk -isnot [bool]) { $blockers += 'missing_review' }
-            elseif ($review.$risk) { $blockers += $risk }
+            $value = $review.$risk
+            if ($value -is [bool] -and !$value) { continue }
+            $verified = $false
+            $blockers += if ($value -is [bool]) { $risk } else { 'missing_review' }
         }
+        $jobs[$review.job] = @{ sample = $review; verified = $verified }
     }
     $depots = @($frozen.samples | Group-Object depot_id)
     if ($frozen.samples.Count -ne 100 -or $reviews.samples.Count -ne 100 -or $Attempts.Count -ne 100 -or
@@ -369,26 +372,30 @@ function Get-Trial($Plan, $Results, $Attempts) {
             $case.cargo_kg -notmatch '^\d+(\.\d+)?$' -or $case.angle_rad -notmatch '^-?\d+(\.\d+)?$') {
             $blockers += 'incomplete_plan'
         }
-        $review = $jobs[$case.job]
-        if (!$review) { $blockers += 'sample_mismatch'; continue }
+        $reviewEntry = $jobs[$case.job]
+        if (!$reviewEntry) { $blockers += 'sample_mismatch'; continue }
         $jobs.Remove($case.job)
+        $review = $reviewEntry.sample
         $attempt = $Attempts["$($review.run_id)/$($review.attempt_id)"]
         $depot = [string]$case.depot_id
         if (!$byDepot.ContainsKey($depot)) { $byDepot[$depot] = 0 }
-        if ($attempt.result -eq 'unknown' -or $attempt.gaps -ne 0 -or $null -eq $attempt.duration_ms -or
-            $attempt.debug_recording -isnot [bool] -or $attempt.debug_recording) { $blockers += 'missing_evidence' }
-        if ($attempt.game_build -ne $frozen.game_build -or $attempt.mod_version -ne $frozen.mod_version -or
+        $missingEvidence = $attempt.result -eq 'unknown' -or $attempt.gaps -ne 0 -or $null -eq $attempt.duration_ms -or
+            $attempt.debug_recording -isnot [bool] -or $attempt.debug_recording
+        if ($attempt.result -eq 'completed' -and (!$attempt.depot_id -or !$attempt.rig_id -or !$attempt.world_version)) {
+            $missingEvidence = $true
+        }
+        if ($missingEvidence) { $blockers += 'missing_evidence' }
+        $profileMismatch = $attempt.game_build -ne $frozen.game_build -or $attempt.mod_version -ne $frozen.mod_version -or
             ($attempt.depot_id -and $attempt.depot_id -ne $case.depot_id) -or
             ($attempt.rig_id -and $attempt.rig_id -ne $case.rig_id) -or
-            ($attempt.world_version -and $attempt.world_version -ne $case.world_version)) {
-            $blockers += 'profile_mismatch'
-        }
+            ($attempt.world_version -and $attempt.world_version -ne $case.world_version)
+        if ($profileMismatch) { $blockers += 'profile_mismatch' }
         if ($attempt.result -eq 'completed') {
-            if (!$attempt.depot_id -or !$attempt.rig_id -or !$attempt.world_version) { $blockers += 'missing_evidence' }
             if ($review.extra_actions -isnot [int] -and $review.extra_actions -isnot [long] -or $review.extra_actions -ne 0) {
                 $blockers += 'extra_actions'
                 continue
             }
+            if (!$reviewEntry.verified -or $missingEvidence -or $profileMismatch) { continue }
             $byDepot[$depot]++
             $successes++
         }

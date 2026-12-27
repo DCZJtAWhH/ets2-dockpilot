@@ -209,6 +209,19 @@ $trial = Get-Trial
 if ($trial.threshold_met -ne $true -or $trial.successes -ne 95 -or $trial.by_depot.'1' -ne 19) {
     throw 'boundary of 95/100 with five rejections scored incorrectly'
 }
+
+# A runtime-completed sample still needs independent evidence of no collision.
+foreach ($risk in $true, $null) {
+    $reviews[1].collision = $risk
+    $trial = Get-Trial
+    $blocker = if ($risk) { 'collision' } else { 'missing_review' }
+    if ($trial.threshold_met -or $trial.successes -ne 94 -or $trial.by_depot.'1' -ne 18 -or
+        $trial.blockers -notcontains $blocker) {
+        throw "Completed sample with collision or missing collision evidence counted as success ($blocker)"
+    }
+}
+$reviews[1].collision = $false
+
 # A surviving COMPLETED summary cannot replace target evidence on either side of the grant.
 foreach ($n in 2..4) {
     $path = "$exports/$n.jsonl"
@@ -270,9 +283,9 @@ $reviews[3].extra_actions = 1
 Write-Attempt 5 completed COMPLETED 1 $false 1
 Write-Attempt 6 completed COMPLETED 2
 $trial = Get-Trial
-if ($trial.threshold_met -ne $false -or $trial.blockers -notcontains 'missing_review' -or
-    $trial.blockers -notcontains 'missing_evidence' -or $trial.blockers -notcontains 'profile_mismatch' -or
-    $trial.blockers -notcontains 'extra_actions') {
+if ($trial.threshold_met -ne $false -or $trial.successes -ne 90 -or $trial.by_depot.'1' -ne 14 -or
+    $trial.blockers -notcontains 'missing_review' -or $trial.blockers -notcontains 'missing_evidence' -or
+    $trial.blockers -notcontains 'profile_mismatch' -or $trial.blockers -notcontains 'extra_actions') {
     throw 'unverified samples, extra actions, missing evidence or wrong depot accepted'
 }
 
