@@ -97,6 +97,7 @@ inline Rig advanceRig(const Vehicle& v, Rig rig, double ds, double steer) {
 struct SweepClearance {
     Pose trailer;
     double available, required;
+    std::optional<cv::Point2d> limitingObstacle{}; // Center of the mapped region, in yard coordinates.
 };
 
 inline bool sweep(const Scene& scene, Rig from, double ds, double steer,
@@ -117,8 +118,10 @@ inline bool sweep(const Scene& scene, Rig from, double ds, double steer,
                                    std::abs(b.left) + b.halfWidth);
         bound = std::max(bound, b.trailer ? pinRate + v.yawBound(pinRate) * radius : 1 + curvature * radius);
     }
+    constexpr int maxSubdivisions = 32;
     int count = 1;
-    while (count <= 32) {
+    while (count <= maxSubdivisions) {
+        const bool recordConflict = conflict && count == maxSubdivisions;
         const double step = ds / count;
         const double half = std::abs(step) * .5;
         double gap = INFINITY;
@@ -128,10 +131,11 @@ inline bool sweep(const Scene& scene, Rig from, double ds, double steer,
                 gap = -INFINITY;
                 break;
             }
-            gap = std::min(gap, clearance(scene, mid) - half * bound);
+            std::optional<cv::Point2d> limitingObstacle;
+            gap = std::min(gap, clearance(scene, mid, recordConflict ? &limitingObstacle : nullptr) - half * bound);
             if (!(gap > required)) {
-                if (conflict && count == 32 && std::isfinite(gap))
-                    *conflict = SweepClearance{trailerSdkPose(scene, mid.trailer), gap, required};
+                if (recordConflict && std::isfinite(gap))
+                    *conflict = SweepClearance{trailerSdkPose(scene, mid.trailer), gap, required, limitingObstacle};
                 break;
             }
         }

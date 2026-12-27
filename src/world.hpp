@@ -130,15 +130,30 @@ inline double separation(const Box& a, const Box& b) {
     return gap;
 }
 
-inline double clearance(const Scene& scene, const Rig& rig) {
+inline double clearance(const Scene& scene, const Rig& rig, std::optional<cv::Point2d>* limitingObstacle = nullptr) {
     double gap = INFINITY;
+    const Box* limitingBox{};
     const auto& yard = scene.yard;
     for (const auto& part : scene.vehicle.bodies) {
         Box body{offset(part.trailer ? rig.trailer : rig.truck, part.forward, part.left),
                  part.halfLength, part.halfWidth};
-        gap = std::min({gap, yard.halfLength - std::abs(body.center.x - yard.center.x) - extent(body, 0),
-                       yard.halfWidth - std::abs(body.center.y - yard.center.y) - extent(body, std::numbers::pi / 2)});
-        for (const auto& obstacle : scene.obstacles) gap = std::min(gap, separation(body, obstacle));
+        const auto yardGap = std::min(yard.halfLength - std::abs(body.center.x - yard.center.x) - extent(body, 0),
+                                      yard.halfWidth - std::abs(body.center.y - yard.center.y) - extent(body, std::numbers::pi / 2));
+        if (yardGap <= gap) {
+            gap = yardGap;
+            limitingBox = nullptr;
+        }
+        for (const auto& obstacle : scene.obstacles) {
+            const auto obstacleGap = separation(body, obstacle);
+            if (obstacleGap < gap) {
+                gap = obstacleGap;
+                limitingBox = &obstacle;
+            }
+        }
+    }
+    if (limitingObstacle) {
+        limitingObstacle->reset();
+        if (limitingBox) limitingObstacle->emplace(limitingBox->center.x, limitingBox->center.y);
     }
     return scene.vehicle.bodies.empty() ? 0 : gap;
 }

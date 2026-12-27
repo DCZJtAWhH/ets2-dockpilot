@@ -196,6 +196,24 @@ class ParkingSession {
     void recordObservation(Id attempt, ObservationData& evidence) {
         if (!evidence.fields.empty()) log.record("observation", "", attempt, {}, std::exchange(evidence, {}));
     }
+    void waitForObstruction(Id captured, ObservationData& evidence) {
+        active.blocked(captured);
+        if (active.candidate) {
+            if (!active.obstruction && !evidence.fields.empty()) {
+                evidence.change = ObservationData::Change::blocked;
+                log.record("observation", "BLOCKED", active.id, {}, std::exchange(evidence, {}));
+            }
+            active.obstruction = std::max({active.obstruction, captured, active.status.resumeRound});
+            active.pending.reset();
+        } else if (!active.obstruction) {
+            active.obstruction = captured;
+        }
+        auto& status = active.status;
+        status.phase = Phase::waiting;
+        status.seconds = 0;
+        status.resumeRound = 0;
+        strcpy_s(status.reason.data(), status.reason.size(), "BLOCKED");
+    }
     void logRoute(const Work& work, std::string_view check, Id elapsedUs, const astra::PlanRejection& rejected) {
         auto value = [](std::optional<double> v) { return v ? std::format("{}", *v) : "null"; };
         auto fields = roundFields(work, check) + std::format(
@@ -258,12 +276,12 @@ class ParkingSession {
             if (!active.grant || !active.released || (active.following && active.controlled >= t.captured)) return;
             if (scene.targetOccupied) scene.reason = "blocked";
             if ((active.following || active.waitUntil) && scene.reason == "blocked") {
-                active.blocked(t.captured);
-                if (!active.obstruction) active.obstruction = t.captured;
-                status.phase = Phase::waiting;
-                status.resumeRound = 0;
-                strcpy_s(status.reason.data(), status.reason.size(), "BLOCKED");
+                waitForObstruction(t.captured, evidence);
+                if (active.candidate) return;
             }
+            // A clear image may still share the cancelled notice's sample.
+            // A fresh telemetry timestamp gives the next notice a new identity.
+            if (active.candidate && t.captured <= active.obstruction) return;
             active.controlled = t.captured;
             active.pending.emplace(Work{active.instance, active.id, seq, captured, t, std::move(scene), response,
                                         logNow ? ObservationData{} : std::move(evidence), folder, obs,
@@ -448,8 +466,17 @@ class ParkingSession {
                 releaseCheckUs = monoUs() - began;
                 lock.lock();
                 if (active.grant != attempt || active.instance != work.instance || stopping() || !active.released ||
-                    active.observation != work.observation || active.candidate != candidate) continue;
-                if (const auto* bad = std::get_if<astra::PlanRejection>(&checked)) {
+                    active.candidate != candidate) continue;
+                const auto* bad = std::get_if<astra::PlanRejection>(&checked);
+                if (active.waitUntil && bad && bad->reason == astra::RejectPlan::unsafe && bad->conflict) {
+                    // A newer clear frame can supersede this route check, but
+                    // the witnessed obstruction still cancels the old notice.
+                    if (!active.obstruction) logRoute(work, "release", releaseCheckUs, *bad);
+                    waitForObstruction(work.sample.captured, work.evidence);
+                    continue;
+                }
+                if (active.observation != work.observation) continue;
+                if (bad) {
                     recordObservation(work.attempt, work.evidence);
                     logRoute(work, "release", releaseCheckUs, *bad);
                     if (bad->reason == astra::RejectPlan::timeout || bad->reason == astra::RejectPlan::target ||

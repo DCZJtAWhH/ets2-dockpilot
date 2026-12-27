@@ -62,6 +62,7 @@ if ($LASTEXITCODE -or $trigger.Count -ne 1 -or $trigger[0].data.world_reason -ne
 $requests = @($trace | Where-Object event -eq 'control.request')
 $history = $trigger[0].data.context
 if ($requests.Count -ne 3 -or $null -ne $requests[1].data.target_brake -or
+    $null -ne $requests[1].data.issued_us -or $null -ne $requests[1].data.direction -or
     $history.Count -ne 1 -or $history[0].seq -ne $requests[1].seq -or
     $history[0].target_brake -ne 1 -or $requests[2].data.target_brake -ne 1 -or
     @($trace | Where-Object { $_.data.context }).Count -ne 1) {

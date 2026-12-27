@@ -193,7 +193,10 @@ class Search {
                         auto error = [&](const SweepClearance& gap) {
                             return std::hypot(gap.trailer.x - action->trailer.x, gap.trailer.y - action->trailer.y);
                         };
-                        if (!*conflict || error(*blocked) < error(**conflict)) *conflict = blocked;
+                        const auto& prior = *conflict;
+                        const bool located = blocked->limitingObstacle.has_value();
+                        if (!prior || (located != prior->limitingObstacle.has_value() ? located : error(*blocked) < error(*prior)))
+                            *conflict = blocked;
                     }
                     ++stats.collision;
                     break;
