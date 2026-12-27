@@ -205,14 +205,14 @@ Monitor::Monitor(Log& log, DWORD game, Id run)
             if (attempt) parking.observe(attempt, seq, obs, frame, std::move(scene),
                                          response, world.calibratedView(), data,
                                          site ? site->folder : fs::path{}, failure, changed, world.additionalView());
-            if (changed && !data.fields.empty()) {
+            if (changed) {
                 if ((trial.batch || manual) && latest.captured) {
                     auto reason = now - latest.captured > 150000 || latest.paused ? "STALE_TELEMETRY" :
                         trial.batch ? trial.check(latest, true) : TrialPlan::rig(latest);
                     log.record("trial.preflight", reason ? reason : "", 0, {}, {{}, latest.sim, recordingId},
                                ControlData{0, 0, {}, latest});
                 }
-                log.record("observation", "", attempt, {}, std::move(data));
+                if (!data.fields.empty()) log.record("observation", "", attempt, {}, std::move(data));
             }
         }
     } catch (...) {

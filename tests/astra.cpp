@@ -19,6 +19,8 @@ struct Lyon {
     std::set<Id> observationLog;
     std::atomic<bool> recorded{}, chosen{}, leaked{}, unknownUsage{}, sourceSaved{}, rejectedRound{}, stoppedRound{};
     std::atomic<Id> blockedObservation{};
+    std::atomic<bool> measuredFirstStop{}, releaseObstructionObserved{};
+    std::atomic<unsigned> releaseObstructionLogs{};
     Log log{[this](std::string_view line) {
         if (line.find("private explanation") != line.npos || line.find("base64") != line.npos) leaked = true;
         if (line.find(R"("event":"observation")") != line.npos) {
@@ -57,6 +59,19 @@ struct Lyon {
                 fields.find(R"("astra_round":1)") != fields.npos &&
                 fields.find(R"("expected_x_m":10)") != fields.npos &&
                 fields.find(R"("actual_y_m":)") != fields.npos) stoppedRound = true;
+            if (row.event == "astra.route" && row.reason == "PLAN_CHANGED" &&
+                fields.find(R"("route_check":"stop")") != fields.npos &&
+                fields.find(R"("action":1)") != fields.npos && fields.find(R"("expected_x_m":10)") != fields.npos &&
+                fields.find(R"("failed_action":3)") != fields.npos && fields.find(R"("conflict_x_m":-1)") != fields.npos)
+                measuredFirstStop = true;
+            if (row.event == "astra.route" && row.reason == "PLAN_UNSAFE" &&
+                fields.find(R"("route_check":"release")") != fields.npos &&
+                fields.find(R"("astra_round":2)") != fields.npos &&
+                fields.find(R"("failed_action":1)") != fields.npos && fields.find(R"("conflict_x_m":27)") != fields.npos) {
+                const auto data = JsonObject::Parse(winrt::to_hstring(line)).GetNamedObject(L"data");
+                releaseObstructionObserved = observationLog.contains(number(data, L"observation_id"));
+                ++releaseObstructionLogs;
+            }
         }
         return true;
     }, source};
@@ -102,13 +117,14 @@ struct Lyon {
         scene.rig = {{14.6, 0, 0}, {8, 0, 0}, 0};
         scene.yard = {{}, 45, 32};
     }
-    void capture(ParkingSession& session, unsigned alternate, bool sameTelemetry) {
+    void capture(ParkingSession& session, unsigned alternate, bool sameTelemetry, bool logNow = false) {
         const auto now = simulatedTime ? simulatedTime.fetch_add(20000) + 20000 : monoUs();
         if (!sameTelemetry) obs.sample.captured = now;
         obs.rig = scene.rig;
         ObservationData data{evidence(observation + 1, obs, Frame{now, image}, scene), {}};
         session.observe(request.attempt, ++observation, obs, Frame{now, image}, scene,
-            Response{1, {-.6, -.3, 0., .3, .6}, .175}, 1, data, {}, "INVALID_PROFILE", false, alternate);
+            Response{1, {-.6, -.3, 0., .3, .6}, .175}, 1, data, {}, "INVALID_PROFILE", logNow, alternate);
+        if (logNow && !data.fields.empty()) log.record("observation", "", request.attempt, {}, std::move(data));
     }
     Command tick(ParkingSession& session, unsigned alternate = 0, bool sameTelemetry = false) {
         ++request.seq;
@@ -222,6 +238,40 @@ void fullPlanShiftsWithoutAskingAgain() {
     yard.obs.sample.engineGear = -1;
     driveDirection(yard, session, -1);
     CHECK(calls == 1);
+}
+
+void laterObstructionIdentifiesTheFailedActionAfterStopping() {
+    Lyon yard;
+    yard.request.attempt = yard.simulatedTime = 1000000;
+    std::atomic<unsigned> calls{};
+    std::atomic<bool> feedbackReceived{}, failedLaterAction{};
+    ParkingSession session(yard.log, [&](std::string body) {
+        if (++calls == 1) return actionsReply("full", {{1, {10, 0, 0}, 0}, {1, {12, 0, 0}, 0}, {-1, {}, 0}});
+        const auto previous = planningInput(std::move(body)).GetNamedObject(L"previous");
+        const auto failed = previous.GetNamedArray(L"failed_action");
+        const auto conflict = previous.GetNamedValue(L"conflict_m");
+        failedLaterAction = previous.GetNamedString(L"result") == L"rejected" &&
+            previous.GetNamedString(L"reason") == L"PLAN_CHANGED" && previous.GetNamedNumber(L"action") == 3 &&
+            failed.GetStringAt(0) == L"reverse" && failed.GetNumberAt(1) == 0 &&
+            conflict.ValueType() == winrt::Windows::Data::Json::JsonValueType::Array &&
+            conflict.GetArray().GetNumberAt(0) == -1 && conflict.GetArray().GetNumberAt(1) == 0 &&
+            previous.GetNamedNumber(L"available_m") < previous.GetNamedNumber(L"required_m");
+        feedbackReceived = true;
+        return completed("stop");
+    }, [&] { return yard.simulatedTime.load(); });
+    authorize(yard, session);
+    yard.obs.sample.engineGear = 1;
+    driveDirection(yard, session, 1);
+    yard.setStop(10);
+    yard.scene.obstacles = {{{-1, 0, 0}, .4, 3}};
+    yard.scene.occupiedCount = 1;
+    eventually([&] {
+        const auto c = yard.tick(session);
+        CHECK(!c.direction && !c.throttle && c.brake == 1);
+        return feedbackReceived.load();
+    });
+    CHECK(failedLaterAction && calls == 2);
+    eventually([&] { return yard.measuredFirstStop.load(); });
 }
 
 void firstDirectionNeedsTheLatestWholeRouteCheck() {
@@ -545,7 +595,6 @@ void settledObstructionReplansWithinTheSameHold() {
     });
     CHECK(rejected && calls == 2);
     yard.request.countdown = {round, yard.simulatedTime};
-    const auto firstNotice = round;
     const auto nearby = Box{{3.6, 0, 0}, .3, 3};
     const auto behind = Box{{-1, 0, 0}, .4, 3};
     yard.scene.reason = "blocked";
@@ -569,23 +618,34 @@ void settledObstructionReplansWithinTheSameHold() {
         CHECK(c.status.phase == Phase::waiting && !c.status.resumeRound);
     }
     yard.scene.reason = "clear";
-    yard.scene.obstacles = {behind, {{27, 0, 0}, .3, 3}};
-    yard.scene.occupiedCount = 2;
-    yard.scene.moving = 1;
-    for (int i = 0; i < 10; ++i) {
-        const auto c = yard.tick(session);
-        CHECK(!c.stop && !c.direction && c.brake == 1 && c.status.phase == Phase::waiting && calls == 2);
-    }
-    yard.scene.obstacles = {behind};
-    yard.scene.occupiedCount = 1;
-    yard.scene.moving = 0;
-    eventually([&] {
-        const auto c = yard.tick(session);
-        CHECK(!c.stop && !c.direction && !c.throttle && c.brake == 1 && calls == 2);
-        CHECK(c.authorization == yard.request.attempt);
-        if (c.status.phase == Phase::resuming) round = c.status.resumeRound;
-        return round > firstNotice;
-    });
+    auto blockLaterLeg = [&](bool changed) {
+        yard.scene.obstacles = {behind, {{27, 0, 0}, .3, 3}};
+        yard.scene.occupiedCount = 2;
+        yard.scene.moving = 1;
+        yard.capture(session, 0, false, changed);
+        if (changed) eventually([&] { return yard.releaseObstructionLogs.load() != 0; });
+        for (int i = 0; i < 10; ++i) {
+            const auto c = yard.tick(session);
+            CHECK(!c.stop && !c.direction && c.brake == 1 && c.status.phase == Phase::waiting && calls == 2);
+        }
+    };
+    auto clearLaterLeg = [&] {
+        const auto lastNotice = round;
+        yard.scene.obstacles = {behind};
+        yard.scene.occupiedCount = 1;
+        yard.scene.moving = 0;
+        eventually([&] {
+            const auto c = yard.tick(session);
+            CHECK(!c.stop && !c.direction && !c.throttle && c.brake == 1 && calls == 2);
+            CHECK(c.authorization == yard.request.attempt);
+            if (c.status.phase == Phase::resuming) round = c.status.resumeRound;
+            return round > lastNotice;
+        });
+    };
+    blockLaterLeg(true);
+    clearLaterLeg();
+    blockLaterLeg(false);
+    clearLaterLeg();
     yard.request.countdown = {round, yard.simulatedTime};
     while (yard.simulatedTime + 60000 < yard.request.countdown.shown + Countdown::durationUs) {
         yard.simulatedTime += 40000;
@@ -594,6 +654,8 @@ void settledObstructionReplansWithinTheSameHold() {
     }
     driveDirection(yard, session, 1);
     CHECK(calls == 2);
+    eventually([&] { return yard.chosen.load(); });
+    CHECK(yard.releaseObstructionLogs == 1 && yard.releaseObstructionObserved);
 }
 
 void validatesThenReleasesOnlyAfterGrant() {
@@ -914,6 +976,7 @@ int main() try {
     };
     run("release validated plan", validatesThenReleasesOnlyAfterGrant);
     run("full plan with shift", fullPlanShiftsWithoutAskingAgain);
+    run("later obstruction identifies the failed action after stopping", laterObstructionIdentifiesTheFailedActionAfterStopping);
     run("first direction rechecks the full route against the newest observation", firstDirectionNeedsTheLatestWholeRouteCheck);
     run("stage with left deviation", [] { stageUsesMeasuredArrival(-1); });
     run("stage with right deviation", [] { stageUsesMeasuredArrival(1); });

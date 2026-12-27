@@ -38,7 +38,7 @@ struct ObservationData {
     std::string fields;
     std::optional<Id> simulation;
     Id recording{};
-    enum class Change { none, target, acceptance, lost, parked, blocked } change{};
+    enum class Change { none, target, acceptance, lost, parked, blocked, routeCheck } change{};
 };
 
 inline std::string planTraceFields(PlanTrace trace) {
@@ -244,6 +244,9 @@ class Log {
         auto kind = priority(event, reason, change, control);
         if (kind == Priority::sample || (kind == Priority::fault && queue.size() >= 120) ||
             (kind != Priority::terminal && queue.size() >= 126)) return false;
+        // A route diagnostic cites the specific observation rather than any
+        // earlier observation of the same kind from this attempt.
+        if (change == ObservationData::Change::routeCheck) return true;
         for (size_t i = sampleLimit; i < queue.size(); ++i) {
             const auto& prior = queue[i];
             if (prior.attempt == attempt && event == prior.name && reason == prior.reason &&
@@ -274,7 +277,7 @@ class Log {
         std::string_view event = item.name;
         if (event == "authorization.granted") nextDetail = {};
         const bool revoked = event == "authorization.revoked";
-        const bool blocked = event == "observation" && item.observation.change == ObservationData::Change::blocked;
+        const bool blocked = event == "observation" && item.reason == "BLOCKED";
         const bool fault = (revoked || blocked || event == "control.request" || event.starts_with("astra.") ||
                             Row::isManeuverEvidence(event)) &&
                            Row::isWarning(item.reason) && item.reason != "TEST_STOP";
@@ -358,7 +361,7 @@ public:
     }
 
     // Only stable event names and reason codes from the runtime enter the log.
-    void record(const char* name, const char* reason = "", Id attempt = 0, Connection connection = {},
+    bool record(const char* name, const char* reason = "", Id attempt = 0, Connection connection = {},
                 ObservationData observation = {}, std::optional<ControlData> control = {}) {
         std::lock_guard lock(mutex);
         ++seq;
@@ -366,12 +369,13 @@ public:
         const bool reserved = queue.size() >= sampleLimit;
         if (reserved && !reserve(event, reason, attempt, observation.change, control)) {
             ++dropped;
-            return;
+            return false;
         }
         queue.push_back({name, reason, seq, attempt, connection, std::move(observation), control, reserved});
         GetSystemTime(&queue.back().utc);
         peak = std::max<Id>(peak, queue.size());
         changed.notify_one();
+        return true;
     }
 };
 }
