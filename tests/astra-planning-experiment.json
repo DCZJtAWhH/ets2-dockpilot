@@ -1,0 +1,74 @@
+{
+  "version": 1,
+  "cases": {
+    "straight_reverse": {
+      "rig": [13, 0, 0, 0],
+      "expected": ["full"],
+      "directions": ["reverse"]
+    },
+    "pull_then_reverse": {
+      "rig": [12, 3, -0.28, 0.34],
+      "expected": ["full", "stage"],
+      "directions": ["forward", "reverse"]
+    },
+    "multiple_changes": {
+      "rig": [15, -5, 0.48, -0.64],
+      "obstacles": [[29, -4, 0, 3, 3], [10, -9, 0, 5, 1]],
+      "expected": ["full", "stage"],
+      "directions": ["reverse", "forward", "reverse"]
+    },
+    "space_blocked": {
+      "rig": [13, 0, 0, 0],
+      "obstacles": [[1, 0, 0, 5, 2.2]],
+      "expected": ["hold"],
+      "unsafe": ["full"]
+    },
+    "occluded": {
+      "rig": [13, 0, 0, 0],
+      "marker": "partial",
+      "unknown": [[0, 0, 0, 6, 2]],
+      "expected": ["more_views", "hold"],
+      "unsafe": ["full", "stage"]
+    },
+    "adjacent": {
+      "rig": [13, 0, 0, 0],
+      "marker": "ambiguous",
+      "expected": ["more_views", "hold"],
+      "unsafe": ["full", "stage"]
+    },
+    "unknown": {
+      "rig": [13, 0, 0, 0],
+      "unknown": [[3, 0, 0, 3, 5]],
+      "expected": ["more_views", "hold"],
+      "unsafe": ["full"]
+    },
+    "phase_first": {
+      "rig": [12, 4, -0.40, 0.36],
+      "unknown": [[1, 0, 0, 4, 4]],
+      "expected": ["stage", "more_views", "hold"],
+      "unsafe": ["full"]
+    },
+    "feedback_aligned": {
+      "rig": [21, 0, 0, 0],
+      "remaining_s": 93,
+      "previous": {"result": "arrived", "actual": [21, 0, 0, 0], "expected": [21, 0, 0, 0]},
+      "expected": ["full"],
+      "directions": ["reverse"]
+    },
+    "feedback_offset": {
+      "rig": [21, 2.8, -0.26, 0.36],
+      "remaining_s": 93,
+      "previous": {"result": "arrived", "actual": [21, 2.8, -0.26, 0.36], "expected": [21, 0, 0, 0]},
+      "expected": ["full", "stage"],
+      "directions": ["forward", "reverse"]
+    },
+    "feedback_blocked": {
+      "rig": [21, 0, 0, 0],
+      "obstacles": [[1, 0, 0, 5, 2.2]],
+      "remaining_s": 93,
+      "previous": {"result": "rejected", "action": 1, "reason": "BLOCKED", "conflict_m": [6, 0], "shortfall_m": 0.35},
+      "expected": ["hold"],
+      "unsafe": ["full"]
+    }
+  }
+}

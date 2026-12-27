@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "cases": {
+    "clear_forward_stage": {
+      "rig": [15, 4, 0, 0],
+      "unknown": [[3, 0, 0, 5, 2.5]],
+      "expected": ["stage"],
+      "directions": ["forward"],
+      "unsafe": ["full"]
+    }
+  }
+}
