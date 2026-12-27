@@ -1,6 +1,6 @@
 #pragma once
 #include <windows.h>
-#include "control.hpp"
+#include "trial.hpp"
 #include <string>
 
 namespace dp {
@@ -25,7 +25,7 @@ inline std::wstring pipeName(Id run) {
 
 enum class Kind : uint32_t { hello, ready, ping, pong, stop, probe, rejected, pongLimited };
 struct Message {
-    uint32_t version = 9;
+    uint32_t version = 10;
     Kind kind = Kind::hello;
     Id run = 0;
     Id instance = 0;
@@ -38,6 +38,7 @@ struct Message {
     bool released{};
     Id firstMotion{};
     Countdown countdown{};
+    TrialPlan trial{};
     bool operator==(const Message&) const = default;
 };
 

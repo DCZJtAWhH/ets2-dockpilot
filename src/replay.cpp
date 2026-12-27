@@ -38,9 +38,10 @@ void calibrate(std::string_view recording, const fs::path& path, const fs::path&
         std::ifstream input(model);
         run.world = WorldModel(input, survey.origin);
     }
-    replay(recording, std::cout, 0, nullptr, nullptr, {}, {.sample = [&](Id id, const Telemetry& t) {
-        run.write(std::cout, recording, id, survey, t);
+    replay(recording, std::cout, 0, nullptr, nullptr, {}, {.sample = [&](Id id, const Telemetry& t, std::string_view owner) {
+        run.write(std::cout, recording, id, survey, t, owner);
     }, .modelVersion = run.world.worldVersion()});
+    run.finish(std::cout, recording);
 }
 
 void reviewSurvey(std::string_view recording, const fs::path& path) {

@@ -30,6 +30,7 @@ struct Channel {
 };
 std::map<std::string, Channel> channels;
 std::map<unsigned, Channel> angles;
+bool trial{}, heavy{}, missingWheel{};
 SCSAPI_RESULT channel(scs_string_t name, scs_u32_t index, scs_value_type_t type, scs_u32_t,
                       scs_telemetry_channel_callback_t callback, scs_context_t context) {
     if (name == std::string_view(SCS_TELEMETRY_TRAILER_CHANNEL_wheel_steering) && index < 6 &&
@@ -46,11 +47,13 @@ void emit(scs_event_t id, const void* info = nullptr) {
     auto event = events.at(id);
     event.callback(id, info, event.context);
 }
-void emitWheelAngles() {
+void emitWheelAngles(float previousSteer = 0) {
     for (auto& [index, input] : angles) {
+        if (missingWheel && index == 5) continue;
         scs_value_t v{};
         v.type = input.type;
         v.value_float.value = index == 4 ? .03125f : index == 5 ? -.015625f : 0.f;
+        if (trial) v.value_float.value = index >= 4 ? previousSteer * (index == 4 ? -.07f : -.08f) : 0.f;
         input.callback(SCS_TELEMETRY_TRAILER_CHANNEL_wheel_steering, index, &v, input.context);
     }
 }
@@ -59,26 +62,30 @@ void drive(std::string_view scenario = {}) {
     job[2].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_cargo_mass;
     job[2].value.type = SCS_VALUE_TYPE_float;
     job[2].value.value_float.value = 14500;
+    if (trial) job[2].value.value_float.value = heavy ? 10000.f : 5428.5f;
     job[0].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_destination_city_id;
     job[1].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_destination_company_id;
     for (int i = 0; i < 2; ++i) {
         job[i].value.type = SCS_VALUE_TYPE_string;
         job[i].value.value_string.value = i ? "company" : "city";
+        if (trial) job[i].value.value_string.value = i ? "tradeaux" : "lyon";
     }
     scs_telemetry_configuration_t config{SCS_TELEMETRY_CONFIG_job, job};
     emit(SCS_TELEMETRY_EVENT_configuration, &config);
     for (bool truck : {true, false}) {
-        const bool six = !truck && (scenario == "parking_steerable" || scenario == "parking_unknown_axles");
+        const bool six = !truck && (trial || scenario == "parking_steerable" || scenario == "parking_unknown_axles");
         scs_named_value_t wheels[22]{};
         wheels[0].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_id;
         wheels[0].value.type = SCS_VALUE_TYPE_string;
         wheels[0].value.value_string.value = truck ? "truck" : "trailer";
+        if (trial) wheels[0].value.value_string.value = truck ? "vehicle.volvo.fh_2024" : "vehicle.scs.box";
         wheels[1].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_count;
         wheels[1].value.type = SCS_VALUE_TYPE_u32;
         wheels[1].value.value_u32.value = six ? 6 : 4;
         wheels[2].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_hook_position;
         wheels[2].value.type = SCS_VALUE_TYPE_fvector;
         wheels[2].value.value_fvector.z = truck ? 1.0f : six ? -5.06578f : -3.0f;
+        if (trial) wheels[2].value.value_fvector.z = truck ? 1.039237f : -5.065781f;
         for (int i = 0; i < (six ? 6 : 4); ++i) {
             auto* w = &wheels[3 + i * 3];
             w[0].index = w[1].index = w[2].index = i;
@@ -88,7 +95,12 @@ void drive(std::string_view scenario = {}) {
             w[1].name = SCS_TELEMETRY_CONFIG_ATTRIBUTE_wheel_steerable;
             w[1].value.type = SCS_VALUE_TYPE_bool;
             w[1].value.value_bool.value = truck && i < 2;
-            if (six) {
+            if (trial) {
+                constexpr float z[]{1.541647f, 2.857392f, 4.622883f};
+                w[0].value.value_fvector.x = i % 2 ? .82f : -.82f;
+                w[0].value.value_fvector.z = truck ? (i < 2 ? -2.32406f : 1.5f) : z[i / 2];
+                if (!truck) w[1].value.value_bool.value = i >= 4;
+            } else if (six) {
                 w[0].value.value_fvector.x = i % 2 ? 1.f : -1.f;
                 w[0].value.value_fvector.z = 2.00731f + static_cast<float>(i / 2);
                 if (scenario == "parking_steerable") w[1].value.value_bool.value = i >= 4;
@@ -245,7 +257,11 @@ void telemetry(dp::Output feedback, int gear, float speed, bool parked, bool cou
         scs_value_t value{};
         value.type = input.type;
         if (parking && input.type == SCS_VALUE_TYPE_bool) value.value_bool.value = true;
-        if (parking && name == SCS_TELEMETRY_TRAILER_CHANNEL_connected) value.value_bool.value = coupled;
+        if ((parking || trial) && name == SCS_TELEMETRY_TRAILER_CHANNEL_connected) value.value_bool.value = coupled;
+        if (trial && input.type == SCS_VALUE_TYPE_dplacement) {
+            value.value_dplacement.position = {trailerX + (name.starts_with("truck") ? 0. : -6.105018), 0, 25932};
+            value.value_dplacement.orientation.heading = -.25f;
+        }
         if (parking && input.type == SCS_VALUE_TYPE_dplacement) {
             value.value_dplacement.position = {trailerX + (name.starts_with("truck") ? 9. : 5.), 0, 0};
             value.value_dplacement.orientation.heading = -.25f;
@@ -258,7 +274,10 @@ void telemetry(dp::Output feedback, int gear, float speed, bool parked, bool cou
         if (name == SCS_TELEMETRY_TRUCK_CHANNEL_parking_brake) value.value_bool.value = parked;
         input.callback(name.c_str(), SCS_U32_NIL, &value, input.context);
     }
-    emitWheelAngles();
+    // Synthetic countersteer, one frame after tractor feedback.
+    static float previousSteer{};
+    emitWheelAngles(previousSteer);
+    previousSteer = feedback.steer;
     emit(SCS_TELEMETRY_EVENT_frame_end);
 }
 
@@ -771,7 +790,9 @@ int main(int argc, char** argv) try {
     if (scenario == "parking_record_failure") std::ofstream(root / "DockPilot" / "recordings") << "blocked";
     if (scenario == "parking_unverified") simulatedView = false;
     bool partialPoll = scenario == "partial_input" || scenario == "restart_input";
-    bool simulation = parking || scenario == "takeover" || scenario == "exercise" ||
+    heavy = scenario == "trial_heavy";
+    trial = scenario == "trial" || heavy;
+    bool simulation = trial || parking || scenario == "takeover" || scenario == "exercise" ||
                       scenario == "duplicate" || scenario == "interruption" || partialPoll;
     fs::copy_file(simulation ? "simulated.dll" : "dockpilot.dll", plugin);
     bool faulty = scenario == "timeout" || scenario == "disconnect" || scenario == "version";
@@ -856,6 +877,165 @@ int main(int argc, char** argv) try {
     }
     expect("STANDBY");
     CHECK(children().size() == 1);
+    if (trial) {
+        fs::create_directories(root / "DockPilot");
+        std::ofstream(root / "DockPilot/trial.txt") << "M4 7 1 1 " << (heavy ? 10000. : 5428.5)
+            << " -22408 25932 -.25 5 1 .3 .12 .2 15 1 0";
+        CHECK(SetEnvironmentVariableW(L"DOCKPILOT_START_KEY", L"90"));
+        CHECK(inputInit(SCS_INPUT_VERSION_CURRENT, &input) == SCS_RESULT_ok);
+        CHECK(device.input_count == 6);
+        drive();
+        trailerX = -22408;
+        missingWheel = true;
+        CHECK(sample("") == dp::Output{});
+        CHECK(sample("Z") == dp::Output{});
+        CHECK(messages.find("WHEEL_MISSING") != std::string::npos);
+        CHECK(messages.find("authorization.granted") == std::string::npos);
+        eventually([&] {
+            CHECK(sample("") == dp::Output{});
+            return readLogs(root, "core-").find("WHEEL_MISSING") != std::string::npos;
+        });
+        CHECK(!fs::is_empty(root / "DockPilot/recordings")); // Manual fallback.
+        missingWheel = false;
+        CHECK(sample("") == dp::Output{});
+        CHECK(sample("Z") == dp::Output{}); // Correct vehicle alone cannot identify the save.
+        CHECK(messages.find("SAVE_NOT_VERIFIED") != std::string::npos);
+        auto run = fs::directory_iterator(root / "DockPilot/logs")->path().filename().string();
+        auto verify = [&](dp::Id instance) {
+            std::ofstream(root / "DockPilot/trial.ready") << run << " 7 1 1 1 " << instance;
+        };
+        verify(1); // Same game, job and epoch, but a previous plugin/core session.
+        Sleep(500);
+        CHECK(sample("") == dp::Output{});
+        CHECK(sample("Z") == dp::Output{});
+        for (auto& file : fs::directory_iterator(root / "DockPilot/logs" / run)) {
+            auto name = file.path().filename().string();
+            if (name.starts_with("core-")) verify(std::stoull(name.substr(5)));
+        }
+        Sleep(500);
+        CHECK(sample("") == dp::Output{});
+        CHECK(sample("Z", {.steer = .95f}) == dp::Output{});
+        CHECK(messages.find("STEER_LIMIT") != std::string::npos);
+        CHECK(sample("") == dp::Output{});
+        auto out = sample("Z");
+        CHECK(out.brake == 1);
+        int gear = 1;
+        float speed = 0;
+        bool left{}, right{}, centered{}, reverse{}, parked{};
+        for (int i = 0; i < 900 && !parked; ++i) {
+            Sleep(20);
+            trailerX += speed * .02;
+            out = sample("", out, gear, speed);
+            if (out.down) {
+                CHECK(!speed && out.brake);
+                --gear;
+            }
+            if (out.throttle) {
+                CHECK(!out.brake && gear && std::abs(out.steer) <= .12f);
+                speed = gear * std::min(.27f, std::abs(speed) + .03f);
+                if (gear < 0) reverse = true;
+            }
+            left |= out.steer > .05f;
+            right |= out.steer < -.05f;
+            centered |= left && !out.steer && !out.brake && speed > 0;
+            if (out.brake) speed = std::copysign(std::max(0.f, std::abs(speed) - (heavy ? .025f : .035f)), speed);
+            if (out.park) {
+                CHECK(!speed && reverse && left && right && centered);
+                parked = true;
+            }
+        }
+        CHECK(parked);
+        CHECK(sample("", out, gear, 0, true) == dp::Output{});
+        CHECK(sample("", {}, gear, 0, true) == dp::Output{});
+        CHECK(messages.find("TRIAL_COMPLETE") != std::string::npos);
+        trailerX = -22408;
+        CHECK(sample("") == dp::Output{});
+        auto restart = sample("Z");
+        CHECK(restart.brake == 1);
+        eventually([&] {
+            restart = sample("", restart);
+            return restart.throttle > 0;
+        });
+        trailerX += 4.1;
+        CHECK(sample("", restart, 1, .25f).brake == 1);
+        CHECK(messages.find("NO_CLEARANCE") != std::string::npos);
+        CHECK(sample("A") == dp::Output{});
+        CHECK(messages.find("takeover.player") != std::string::npos);
+        trailerX = -22408;
+        CHECK(sample("") == dp::Output{});
+        restart = sample("Z");
+        eventually([&] {
+            restart = sample("", restart);
+            return restart.throttle > 0;
+        });
+        missingWheel = true;
+        CHECK(sample("", restart, 1, .25f).brake == 1);
+        CHECK(sample("A") == dp::Output{});
+        missingWheel = false;
+        CHECK(sample("") == dp::Output{});
+        restart = sample("Z");
+        eventually([&] {
+            restart = sample("", restart);
+            return restart.throttle > 0;
+        });
+        if (heavy) {
+            Sleep(180);
+            CHECK(poll().brake == 1);
+            CHECK(sample("A") == dp::Output{});
+            CHECK(sample("") == dp::Output{});
+            restart = sample("Z");
+            eventually([&] {
+                restart = sample("", restart);
+                return restart.throttle > 0;
+            });
+            auto pid = children().at(0);
+            HANDLE coreProcess = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+            CHECK(coreProcess && TerminateProcess(coreProcess, 42));
+            CloseHandle(coreProcess);
+            eventually([&] {
+                restart = sample("", restart, 1, .25f);
+                return restart.brake == 1;
+            });
+            CHECK(sample("A") == dp::Output{});
+            expect("STANDBY");
+            CHECK(sample("") == dp::Output{});
+            CHECK(sample("Z") == dp::Output{});
+            dp::Id peer{};
+            for (auto& file : fs::directory_iterator(root / "DockPilot/logs" / run)) {
+                auto name = file.path().filename().string();
+                if (name.starts_with("core-")) peer = std::max(peer, std::stoull(name.substr(5)));
+            }
+            verify(peer);
+            Sleep(500);
+            CHECK(sample("") == dp::Output{});
+            restart = sample("Z");
+            eventually([&] {
+                restart = sample("", restart);
+                return restart.throttle > 0;
+            });
+        }
+        emit(SCS_TELEMETRY_EVENT_paused);
+        emit(SCS_TELEMETRY_EVENT_started);
+        CHECK(sample("") == dp::Output{});
+        CHECK(sample("Z") == dp::Output{});
+        eventually([&] { return readLogs(root, "core-").find("trial.recording") != std::string::npos; });
+        CHECK(!fs::is_empty(root / "DockPilot/recordings"));
+        fs::remove(root / "DockPilot/trial.txt");
+        fs::remove(root / "DockPilot/trial.ready");
+        Sleep(1300);
+        const auto closed = readLogs(root, "core-").rfind("trial.preflight");
+        for (int i = 0; i < 12; ++i) {
+            CHECK(sample("") == dp::Output{});
+            Sleep(35);
+        }
+        CHECK(readLogs(root, "core-").rfind("trial.preflight") == closed);
+        inputShutdown();
+        shutdown();
+        FreeLibrary(dll);
+        eventually([] { return children().empty(); });
+        std::cout << root.filename().string() << "\n";
+        return 0;
+    }
     if (parking) {
         CHECK(SetEnvironmentVariableW(L"DOCKPILOT_PARKING", L"1"));
         CHECK(SetEnvironmentVariableW(L"DOCKPILOT_START_KEY", L"90"));

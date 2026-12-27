@@ -1,6 +1,7 @@
 #include "decode.hpp"
 #include "monitor.hpp"
 #include "course.hpp"
+#include "trial_session.hpp"
 #include <utility>
 
 using namespace dp;
@@ -65,6 +66,7 @@ int respond(Link& link, Id run, Id instance, Log& log, DWORD game) {
     if (!link.send(expected)) return 4;
     Monitor monitor(log, game, run);
     Course course;
+    std::optional<TrialSession> trial;
     while (link.receive(request)) {
         ++expected.seq;
         expected.kind = Kind::stop;
@@ -78,6 +80,13 @@ int respond(Link& link, Id run, Id instance, Log& log, DWORD game) {
         } else {
             expected.kind = Kind::ping;
             expected.sample = request.sample;
+            if (request.trial.batch) {
+                log.recordDetails();
+                if (!request.trial.valid() || request.authorization ||
+                    request.attempt != request.testAuthorization) return 5;
+                expected.trial = request.trial;
+                expected.released = request.released;
+            }
             if (request.attempt) {
                 expected.testAuthorization = request.testAuthorization;
                 expected.attempt = request.attempt;
@@ -90,7 +99,10 @@ int respond(Link& link, Id run, Id instance, Log& log, DWORD game) {
             }
             if (request != expected) return 5;
             auto command = monitor.update(request);
-            if (request.testAuthorization)
+            if (request.trial.batch && request.testAuthorization) {
+                if (!trial) trial.emplace(log, run);
+                command = trial->next(request, monitor.failed() || log.degraded());
+            } else if (request.testAuthorization)
                 command = course.next(instance, request.testAuthorization, request.seq, request.sample);
             if (command.seq) {
                 expected.command = command;
@@ -108,6 +120,7 @@ int respond(Link& link, Id run, Id instance, Log& log, DWORD game) {
         expected.released = false;
         expected.firstMotion = 0;
         expected.countdown = {};
+        expected.trial = {};
         expected.command = {};
         expected.sample = {};
     }

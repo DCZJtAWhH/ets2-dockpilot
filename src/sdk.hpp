@@ -236,6 +236,8 @@ class Sampler {
     }
 public:
     bool subscribe(const scs_telemetry_init_params_v100_t& sdk, void (*onReset)()) {
+        auto& build = current.geometry.build;
+        strcpy_s(build.data(), build.size(), gameVersion().c_str());
         interrupt = onReset;
         removeEvent = sdk.unregister_from_event;
         removeChannel = sdk.unregister_from_channel;

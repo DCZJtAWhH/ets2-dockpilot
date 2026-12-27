@@ -176,7 +176,7 @@ using DecisionReview = std::function<std::string(Id, const Observation&, const F
 using SurveyReview = std::function<std::string(Id, const Observation&, const Frame&, cv::Size)>;
 
 struct CalibrationReview {
-    std::function<void(Id, const Telemetry&)> sample;
+    std::function<void(Id, const Telemetry&, std::string_view)> sample;
     Id modelVersion{};
     fs::path yard;
     std::function<std::string(const Observation&, const Frame&, const Scene&,
@@ -256,7 +256,7 @@ inline void replay(std::string_view recording, std::ostream& out, Id selected = 
             Telemetry sample{};
             input.read(reinterpret_cast<char*>(&sample), header.stride);
             if (header.stride < offsetof(Telemetry, angles)) sample.geometry.config.source = TrailerConfig::Source::legacy;
-            if (analysis.sample) analysis.sample(id, sample);
+            if (analysis.sample) analysis.sample(id, sample, identity);
             else observer.push(sample);
         }
         auto original = readRecord<Original>(input);

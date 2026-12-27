@@ -9,6 +9,7 @@
 #include <eurotrucks2/scssdk_eut2.h>
 #include <array>
 #include <atomic>
+#include <fstream>
 #include <memory>
 #include <mutex>
 
@@ -35,6 +36,7 @@ struct Session {
     }
     std::atomic<const char*> disabled{};
     std::atomic<bool> limited{};
+    std::atomic<Id> verifiedEpoch{}, verifiedJob{};
     bool reportedLimited{};
     Id gameSdk{};
     bool probe{};
@@ -48,6 +50,7 @@ bool parkingMode{};
 unsigned viewPulse{};
 std::optional<bool> binding;
 Keyboard keyboard;
+TrialPlan trial;
 unsigned nextInput{};
 Output output{};
 
@@ -55,7 +58,9 @@ Output drive(Keys keys, bool focused) {
     if (!active) return {};
     auto [instance, command] = active->exchange.take();
     auto& guard = active->guard;
+    guard.trial = trial.batch ? &trial : nullptr;
     auto& t = active->sampler.forInput();
+    guard.saveVerified = !active->limited && t.epoch && active->verifiedEpoch == t.epoch && active->verifiedJob == t.job;
     if (!focused || t.paused) active->armed = false;
     else if (!keys.start) active->armed = true;
     keys.start &= active->armed;
@@ -84,7 +89,7 @@ Output drive(Keys keys, bool focused) {
 #endif
         }
         if (name == "brake.handover") notice = "Release service brake when ready";
-        auto text = std::format("DockPilot {} {} {} {}", parkingMode ? "PARKING" : "TEST",
+        auto text = std::format("DockPilot {} {} {} {}", parkingMode ? "PARKING" : trial.batch ? "M4" : "TEST",
                                 event.attempt, notice, event.reason);
         active->log(alarm ? SCS_LOG_TYPE_warning : SCS_LOG_TYPE_message, text.c_str());
     };
@@ -184,6 +189,7 @@ const char* serve(Session& session, Id run, Log& log, Connection& connection) {
     if (!message.instance || message != response) return "SELF_CHECK_FAILED";
     connection.peer = message.instance;
     log.record("core.ready", "", 0, connection);
+    session.verifiedEpoch = 0;
     session.exchange.connect(message.instance);
     struct Disconnect {
         Exchange& exchange;
@@ -211,8 +217,7 @@ const char* serve(Session& session, Id run, Log& log, Connection& connection) {
     HANDLE signals[]{session.stop.value, core.process.value, cycle.value};
     LARGE_INTEGER due{};
     due.QuadPart = -200000; // Relative 20 ms in units of 100 ns.
-    auto build = gameVersion();
-    Id lastSent{}, lastBeat = monoUs();
+    Id lastSent{}, lastBeat = monoUs(), checked{};
     for (;;) {
         // Coarse scheduler ticks can make a nominal 20 ms IPC wait exceed
         // 30 ms. Keep stop and child exit first, and the normal timeout as fallback.
@@ -222,12 +227,12 @@ const char* serve(Session& session, Id run, Log& log, Connection& connection) {
         if (signal == WAIT_FAILED) return "PIPE_LOST";
         if (signal == WAIT_OBJECT_0 + 1) return disconnect();
         auto sample = session.sampler.latest();
-        if (sample.captured) strcpy_s(sample.geometry.build.data(), sample.geometry.build.size(), build.c_str());
         message.sample = {};
         message.attempt = message.testAuthorization = message.authorization = 0;
         message.released = false;
         message.firstMotion = 0;
         message.countdown = {};
+        message.trial = {};
         if (signal == WAIT_OBJECT_0) {
             ++message.seq;
             message.kind = Kind::stop;
@@ -236,6 +241,16 @@ const char* serve(Session& session, Id run, Log& log, Connection& connection) {
             return nullptr;
         }
         session.exchange.request(message);
+        if (message.trial.batch && monoUs() - checked >= 200000) {
+            checked = monoUs();
+            Id ownerRun{}, batch{}, test{}, epoch{}, job{}, instance{};
+            std::ifstream ready(dataRoot() / "trial.ready");
+            session.verifiedEpoch = (ready >> ownerRun >> batch >> test >> epoch >> job >> instance) &&
+                ownerRun == run && instance == message.instance &&
+                batch == message.trial.batch && test == message.trial.test && job == sample.job &&
+                epoch == sample.epoch ? epoch : 0;
+            session.verifiedJob = job;
+        }
         bool parking = message.attempt && !message.testAuthorization;
         if (!parking && sample.captured == lastSent && monoUs() - lastBeat < 200000) continue;
         ++message.seq;
@@ -350,7 +365,7 @@ SCSAPI_RESULT scs_telemetry_init(scs_u32_t version, const scs_telemetry_init_par
 
     auto session = std::make_shared<Session>();
     session->showDisplay = parkingMode;
-    if (binding) session->exchange.binding(*binding);
+    if (binding) session->exchange.binding(*binding, trial);
     auto context = std::make_unique<std::shared_ptr<Session>>(session);
     session->gameSdk = params->common.game_version;
     session->log = params->common.log;
@@ -396,10 +411,28 @@ SCSAPI_RESULT scs_input_init(scs_u32_t version, const scs_input_init_params_t* b
     if (std::string_view(params->common.game_id) != SCS_GAME_ID_EUT2) return SCS_RESULT_unsupported;
     const bool exercise = enabled(L"DOCKPILOT_TEST_DRIVE");
     const bool parking = enabled(L"DOCKPILOT_PARKING");
-    if (exercise || parking) {
+    trial = {};
+    try {
+        const auto path = dataRoot() / "trial.txt";
+        if (fs::exists(path)) {
+            auto age = fs::file_time_type::clock::now() - fs::last_write_time(path);
+            std::ifstream input(path);
+            std::string tag, extra;
+            auto& p = trial;
+            if (exercise || parking || age < decltype(age)::zero() || age > std::chrono::minutes(5) ||
+                !(input >> tag >> p.batch >> p.test >> p.start >> p.kg >> p.x >> p.z >> p.turns >>
+                  p.radius >> p.reserve >> p.speed >> p.steering >> p.articulation >> p.fps >> p.first >> p.review) ||
+                tag != "M4" || !p.valid() || input >> extra) {
+                trial = {};
+                params->common.log(SCS_LOG_TYPE_error, "DockPilot INVALID_TRIAL");
+                return SCS_RESULT_invalid_parameter;
+            }
+        }
+    } catch (...) { return SCS_RESULT_invalid_parameter; }
+    if (exercise || parking || trial.batch) {
         keyboard = {};
         binding = !(exercise && parking) && keyboard.configure(parking);
-        if (active) active->exchange.binding(*binding);
+        if (active) active->exchange.binding(*binding, trial);
         if (!*binding) {
             params->common.log(SCS_LOG_TYPE_error, "DockPilot INVALID_BINDINGS");
             return SCS_RESULT_invalid_parameter;
@@ -431,6 +464,7 @@ SCSAPI_RESULT scs_input_init(scs_u32_t version, const scs_input_init_params_t* b
 SCSAPI_VOID scs_input_shutdown() {
     resetInput({.inactive = true});
     binding.reset();
+    trial = {};
     parkingMode = false;
     initialized = false;
 }
