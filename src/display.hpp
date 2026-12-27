@@ -85,7 +85,7 @@ class Display {
         case Phase::player: return L"你已接管，自动入库已退出";
         case Phase::incomplete: return L"未完成";
         case Phase::rejected: return L"未启动";
-        case Phase::completed: return L"已完成，可自行卸货";
+        case Phase::completed: return L"游戏已认可停靠，驻车已确认，可自行卸货";
         default: return L"待命";
         }
     }

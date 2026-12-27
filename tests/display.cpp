@@ -101,7 +101,7 @@ int main() try {
     see({Phase::resuming, {}, 3}, L"3 秒");
     see({Phase::accepted}, L"核实驻车");
     tick({Phase::completed});
-    eventually([] { return hint().find(L"已完成") != std::wstring::npos; });
+    eventually([] { return hint().find(L"游戏已认可停靠，驻车已确认") != std::wstring::npos; });
     CHECK(hint().find(L"玩家驾驶") != std::wstring::npos);
     ++attempt;
     tick({Phase::checking});
