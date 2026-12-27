@@ -39,11 +39,7 @@ struct Request {
     std::string planningInput() const;
 };
 enum class Kind { full, stage, moreViews, hold };
-struct Action {
-    int direction;
-    Pose trailer; // SDK reference point, converted back to yard coordinates.
-    double articulation;
-};
+using Action = ParkingAction;
 struct Evidence {
     std::string status;
     std::vector<cv::Point2d> corners;

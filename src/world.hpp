@@ -68,6 +68,7 @@ struct Scene {
     std::optional<unsigned> matches{};
     double positionError{}, headingError{};
     cv::Mat groundMask{};
+    double trailerSdkToModel{}; // Signed longitudinal offset from the SDK origin.
 
     std::string_view obstacleKind(size_t index) const {
         if (index < fixedCount) return "fixed";
@@ -78,6 +79,16 @@ struct Scene {
 inline Pose offset(Pose p, double forward, double left = 0) {
     double c = std::cos(p.angle), s = std::sin(p.angle);
     return {p.x + c * forward - s * left, p.y + s * forward + c * left, p.angle};
+}
+
+inline Pose trailerModelPose(const Scene& scene, Pose sdk) {
+    sdk.angle = wrap(sdk.angle);
+    return offset(sdk, scene.trailerSdkToModel);
+}
+
+inline Pose trailerSdkPose(const Scene& scene, Pose model) {
+    model.angle = wrap(model.angle);
+    return offset(model, -scene.trailerSdkToModel);
 }
 
 // Orthogonal projections give a lower bound on true separation. Nonpositive means contact.
@@ -361,8 +372,9 @@ public:
         if (vehicle.axle) {
             result.rig.axleAngle = .5 * (t.angles.radians[4] + t.angles.radians[5]);
             if (!vehicle.axle->matches(t, result.rig.axleAngle)) return reject("wrong_rig");
-            result.rig.trailer = offset(result.rig.trailer, -g.config.hook.z - vehicle.drawbar);
-        } else result.rig.trailer = offset(result.rig.trailer, -g.axleZ - correction);
+            result.trailerSdkToModel = -g.config.hook.z - vehicle.drawbar;
+        } else result.trailerSdkToModel = -g.axleZ - correction;
+        result.rig.trailer = trailerModelPose(result, result.rig.trailer);
         result.vehicle = vehicle;
         const bool obscured = lockedTarget && vehicle.axle && !obs.marker && !obs.candidates &&
             obs.reason == "no_marker" && (!obs.arcs || obs.arcs->verdict().status != "ambiguous");

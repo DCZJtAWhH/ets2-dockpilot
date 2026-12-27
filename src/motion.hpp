@@ -21,6 +21,12 @@ struct Route {
     unsigned changes{};
 };
 
+struct ParkingAction {
+    int direction;
+    Pose trailer; // SDK reference in yard coordinates.
+    double articulation;
+};
+
 inline Pose poseError(Pose actual, Pose reference) {
     double c = std::cos(reference.angle), s = std::sin(reference.angle);
     double dx = actual.x - reference.x, dy = actual.y - reference.y;
@@ -29,12 +35,20 @@ inline Pose poseError(Pose actual, Pose reference) {
 
 struct Arrival {
     static constexpr double longitudinal = .23, lateral = .22, heading = .045, articulation = .48;
+    static constexpr double actionArticulationError = .06;
 };
 
 inline bool atTarget(const Rig& rig, Pose target) {
     auto e = poseError(rig.trailer, target);
     return std::abs(e.x) <= Arrival::longitudinal && std::abs(e.y) <= Arrival::lateral &&
         std::abs(e.angle) <= Arrival::heading && std::abs(rig.articulation) < Arrival::articulation;
+}
+
+inline bool atActionStop(const Scene& scene, const Rig& rig, const ParkingAction& action) {
+    const auto e = poseError(trailerSdkPose(scene, rig.trailer), action.trailer);
+    return std::abs(e.x) <= Arrival::longitudinal && std::abs(e.y) <= Arrival::lateral &&
+        std::abs(e.angle) <= Arrival::heading &&
+        std::abs(wrap(rig.articulation - action.articulation)) <= Arrival::actionArticulationError;
 }
 
 struct AxleStep {
