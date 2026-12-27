@@ -112,6 +112,24 @@ inline PlanRejection unsafe(unsigned action, const std::optional<SweepClearance>
     return blocked(action, conflict->available, conflict->required, reason);
 }
 
+inline std::optional<PlanRejection> occupancyCoverage(const Scene& scene) {
+    if (scene.fixedCount > scene.obstacles.size() || scene.occupiedCount > scene.obstacles.size() - scene.fixedCount)
+        return unavailable("occupancy");
+    const auto mappedUnknown = scene.obstacles.size() - scene.fixedCount - scene.occupiedCount;
+    if (scene.unknown <= mappedUnknown) return {};
+    const auto& visible = scene.yard;
+    const auto& mapped = scene.calibratedYard;
+    const auto intrusion = scene.intrusionMetres;
+    // The usual reaction margin also shrinks the yard. Only clipping to a
+    // surveyed view can account for an unknown region outside its boundary.
+    const bool unseenBoundary = mapped.halfLength > 0 && mapped.halfWidth > 0 &&
+        (visible.halfLength < std::max(0., mapped.halfLength - intrusion) ||
+         visible.halfWidth < std::max(0., mapped.halfWidth - intrusion) ||
+         visible.center.x != mapped.center.x || visible.center.y != mapped.center.y);
+    if (!unseenBoundary || scene.unknown - mappedUnknown > 1) return unavailable("unknown_space");
+    return {};
+}
+
 inline std::optional<PlanRejection> preflight(const PlanSnapshot& snapshot, const Response& response, Id now) {
     const auto& scene = snapshot.scene;
     const auto& obs = snapshot.observation;
@@ -138,14 +156,7 @@ inline std::optional<PlanRejection> preflight(const PlanSnapshot& snapshot, cons
     if (!v.axle->matches(t, scene.rig.axleAngle)) return unavailable("rear_axle_angles");
     if (!(std::abs(scene.rig.articulation) < v.hard)) return PlanRejection{RejectPlan::fold};
     if (scene.reason != "clear" && scene.reason != "blocked") return unavailable("occupancy");
-    if (scene.fixedCount > scene.obstacles.size() || scene.occupiedCount > scene.obstacles.size() - scene.fixedCount)
-        return unavailable("occupancy");
-    const auto mappedUnknown = scene.obstacles.size() - scene.fixedCount - scene.occupiedCount;
-    const auto& visible = scene.yard;
-    const auto& mapped = scene.calibratedYard;
-    const bool unseenBoundary = visible.halfLength < mapped.halfLength || visible.halfWidth < mapped.halfWidth;
-    if (scene.unknown > mappedUnknown && (!unseenBoundary || scene.unknown - mappedUnknown > 1))
-        return unavailable("unknown_space");
+    if (auto bad = occupancyCoverage(scene)) return bad;
     const auto age = double(now - snapshot.captured) / 1e6;
     const auto gap = clearance(scene, scene.rig);
     const auto required = stoppingDistance(scene.vehicle, 0, age);
@@ -186,7 +197,7 @@ inline PlanRejection cannotSolve(const ActionPlan& failure, const Proposal& prop
 }
 
 inline std::optional<PlanRejection> checkRoute(ValidatedPlan& plan, const Scene& scene, const Telemetry& sample,
-                                               double age, Clock::time_point deadline) {
+                                               double age, Clock::time_point deadline, Clock::time_point verifyUntil) {
     if (plan.route.segments.size() != plan.actions.size() || plan.actions.empty())
         return PlanRejection{RejectPlan::action};
     const auto& v = scene.vehicle;
@@ -211,14 +222,14 @@ inline std::optional<PlanRejection> checkRoute(ValidatedPlan& plan, const Scene&
     for (size_t i = 0; i < route.segments.size(); ++i) {
         auto& leg = route.segments[i];
         const auto actionId = static_cast<unsigned>(i + 1);
-        if (Clock::now() >= deadline) return PlanRejection{RejectPlan::timeout, actionId};
+        if (Clock::now() >= verifyUntil) return PlanRejection{RejectPlan::timeout, actionId};
         std::optional<SweepClearance> conflict;
         if (!profile(leg, scene, age, route.stats.minimum, &conflict)) return unsafe(actionId, conflict);
         seconds += estimatedSegmentSeconds(leg, v, direction, age);
         if (!std::isfinite(seconds)) return PlanRejection{RejectPlan::unsafe, actionId};
         direction = leg.direction;
         for (size_t j = 1; j < leg.knots.size(); ++j) {
-            if (Clock::now() >= deadline) return PlanRejection{RejectPlan::timeout, actionId};
+            if (Clock::now() >= verifyUntil) return PlanRejection{RejectPlan::timeout, actionId};
             const auto& a = leg.knots[j - 1];
             const auto& b = leg.knots[j];
             const auto ds = b.s - a.s;
@@ -236,10 +247,12 @@ inline std::optional<PlanRejection> checkRoute(ValidatedPlan& plan, const Scene&
 
 inline PlanValidation validatePlan(Search& search, const Proposal& proposal, const PlanSnapshot& source,
                                    const PlanSnapshot& latest, const Response& response, Id nowUs,
-                                   std::chrono::steady_clock::time_point deadline) {
+                                   std::chrono::steady_clock::time_point deadline,
+                                   std::chrono::steady_clock::time_point verifyUntil = std::chrono::steady_clock::time_point::max()) {
     using namespace plan_validation;
     deadline = std::min(deadline, roomInAttempt(latest.attempt, nowUs, Clock::now()));
-    if (Clock::now() >= deadline) return PlanRejection{RejectPlan::timeout};
+    verifyUntil = std::min(verifyUntil, deadline);
+    if (Clock::now() >= verifyUntil) return PlanRejection{RejectPlan::timeout};
     if (auto bad = preflight(latest, response, nowUs)) return *std::move(bad);
     PlanBinding binding(source);
     if (!binding.matches(latest) || !latest.instance) return PlanRejection{RejectPlan::identity};
@@ -252,26 +265,28 @@ inline PlanValidation validatePlan(Search& search, const Proposal& proposal, con
     const auto& sample = latest.observation.sample;
     const double age = double(nowUs - latest.captured) / 1e6;
     auto found = search.planActions(latest.scene, proposal.actions, proposal.targetId, proposal.kind == Kind::full,
-                                    age, response.angle(sample.steer), deadline);
+                                    age, response.angle(sample.steer), verifyUntil);
     if (found.failure != PlanFailure::none) return cannotSolve(found, proposal, latest.scene, age);
     ValidatedPlan plan{std::move(found.route), proposal.actions, proposal.kind, std::move(binding),
                        latest.number, latest.captured, source.scene.rig};
-    if (auto bad = checkRoute(plan, latest.scene, sample, age, deadline)) return *std::move(bad);
+    if (auto bad = checkRoute(plan, latest.scene, sample, age, deadline, verifyUntil)) return *std::move(bad);
     return plan;
 }
 
 // Refresh after solving and before releasing the first segment. Never emit a
 // route if rebasing on the fresh stopped pose invalidates any later action.
 inline PlanValidation recheckPlan(ValidatedPlan plan, const PlanSnapshot& latest, const Response& response, Id nowUs,
-                                  std::chrono::steady_clock::time_point deadline) {
+                                  std::chrono::steady_clock::time_point deadline,
+                                  std::chrono::steady_clock::time_point verifyUntil = std::chrono::steady_clock::time_point::max()) {
     using namespace plan_validation;
     const auto started = Clock::now();
     deadline = std::min(deadline, roomInAttempt(latest.attempt, nowUs, started));
-    if (Clock::now() >= deadline) return PlanRejection{RejectPlan::timeout};
+    verifyUntil = std::min(verifyUntil, deadline);
+    if (Clock::now() >= verifyUntil) return PlanRejection{RejectPlan::timeout};
     if (!plan.binding.matches(latest)) return PlanRejection{RejectPlan::identity};
     if (auto bad = preflight(latest, response, nowUs)) return *std::move(bad);
     if (latest.number < plan.observation || latest.captured < plan.captured ||
-        (latest.number == plan.observation) != (latest.captured == plan.captured) ||
+        (latest.number == plan.observation && latest.captured != plan.captured) ||
         !stoppedAtSamePose(plan.requestRig, latest.scene.rig, *latest.scene.vehicle.axle))
         return unavailable("fresh_stopped_pose");
 
@@ -293,7 +308,7 @@ inline PlanValidation recheckPlan(ValidatedPlan plan, const PlanSnapshot& latest
             steer = next.steer;
         }
     }
-    if (auto bad = checkRoute(plan, latest.scene, sample, age, deadline)) return *std::move(bad);
+    if (auto bad = checkRoute(plan, latest.scene, sample, age, deadline, verifyUntil)) return *std::move(bad);
     if (Clock::now() - started >= std::chrono::microseconds(Command::lifetimeUs - (nowUs - latest.captured)))
         return unavailable("synchronized_observation");
     plan.observation = latest.number;

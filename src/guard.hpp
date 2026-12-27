@@ -450,7 +450,9 @@ public:
                         if (!(status.reserve > 0 && status.reserve < status.hard && status.hard < 1.57))
                             return refuse("INVALID_PROFILE");
                         if (auto reason = calibratedAxle(t, status.rearAxle)) return refuse(reason);
-                        if (!supportedParking(t, status.parkingProfile, status.rearAxle.version)) return refuse("UNSUPPORTED");
+                        const auto* approved = approvedParking(t, status.parkingProfile, status.rearAxle.version);
+                        if (!approved) return refuse("UNSUPPORTED");
+                        if (!approved->permits(status)) return refuse("INVALID_PROFILE");
                         foldLimit = status.hard - status.reserve;
                         if (folding(t)) return refuse("FOLD_LIMIT");
                         rearAxle = status.rearAxle;

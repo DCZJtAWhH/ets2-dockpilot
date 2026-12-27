@@ -74,13 +74,22 @@ int timeline(std::string_view run, Id attempt) {
     std::set<std::string> peers;
     struct Attempt {
         bool requested{}, finished{}, duplicateTerminal{}, rejected{}, observed{}, test{}, takeover{}, parked{};
-        Id granted{}, motion{}, firstAcceptance{}, recognizedParked{};
+        Id granted{}, motion{}, firstAcceptance{}, recognizedParked{}, requestedView{}, viewStarted{}, sourceObservation{};
+        const Row* missingBay{};
         std::optional<Id> reportedAcceptance;
         std::string first, finalReason;
         Row::Target target{};
         Completion completion;
         bool conflict{};
 
+        void control(const Row& row) {
+            if (!row.commandHold && requestedView) conflict = true;
+            if (granted && row.requestedView && row.authorization == row.attempt && !requestedView) {
+                requestedView = row.requestedView;
+                viewStarted = row.issued;
+                sourceObservation = row.observationId;
+            }
+        }
         void observe(const Row& row) {
             observed = !row.attempt && row.observation.recording;
             if (!requested || finished) return;
@@ -94,6 +103,27 @@ int timeline(std::string_view run, Id attempt) {
             recognizedParked = row.accepted && row.parked ? row.captured : 0;
             // A view switch may hide the bay, but cannot change a known job or profile.
             const auto& next = row.target;
+            const bool synchronized = fresh(row.captured, row.mono) && row.frame >= row.captured && row.frame <= row.mono;
+            const bool inRequestedView = requestedView && row.view == requestedView &&
+                row.frame > viewStarted && row.observationId > sourceObservation &&
+                row.mono - viewStarted < Status::viewTimeoutUs;
+            const bool held = synchronized && row.heldBrake && row.promptFree;
+            if (granted && target.bay && row.requestedViewTransition && inRequestedView && held) {
+                auto expected = target;
+                expected.bay = 0;
+                if (next != expected || (missingBay && (row.captured < missingBay->captured ||
+                    row.frame <= missingBay->frame || row.observationId <= missingBay->observationId))) conflict = true;
+                missingBay = &row;
+                return;
+            }
+            if (missingBay) {
+                if (!inRequestedView || next != target || !held || row.accepted || row.captured < missingBay->captured ||
+                    row.frame <= missingBay->frame || row.observationId <= missingBay->observationId) conflict = true;
+                missingBay = nullptr;
+                requestedView = 0;
+            } else if (inRequestedView && held && next == target && !row.accepted) {
+                requestedView = 0;
+            }
             const bool switching = !next.bay && !granted;
             if (!switching && target.bay && target != next) conflict = true;
             auto match = [&](Id& known, Id observed) {
@@ -142,6 +172,7 @@ int timeline(std::string_view run, Id attempt) {
             status.motion = row.captured;
         }
         if (row.process == "core" && row.event == "observation") status.observe(row);
+        if (row.process == "core" && row.event == "control.request") status.control(row);
         if (row.maneuverEvidence() &&
             (row.invalidManeuverIdentity || (row.target.bay && row.target.bay != status.target.bay) ||
              (row.target.world && row.target.world != status.target.world))) status.conflict = true;
@@ -171,7 +202,7 @@ int timeline(std::string_view run, Id attempt) {
     for (auto& [id, status] : attempts) {
         if (status.observed && !status.requested) continue;
         if (status.finalReason == "COMPLETED" &&
-            (!status.parked || !status.requested || status.takeover || status.rejected || status.conflict ||
+            (!status.parked || !status.requested || status.takeover || status.rejected || status.conflict || status.requestedView ||
              status.firstAcceptance <= status.motion ||
              (status.reportedAcceptance && *status.reportedAcceptance != status.firstAcceptance) ||
              status.completion.next != Completion::order.size()))

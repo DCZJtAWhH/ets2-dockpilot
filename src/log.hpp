@@ -70,6 +70,13 @@ struct ControlData {
         result += planTraceFields(request.status.trace.round ? request.status.trace : trace);
         const auto model = request.status.rearAxle.version ? request.status.rearAxle.version : axleModel;
         if (model) result += std::format(R"(,"axle_model":{})", model);
+        if (request.seq) {
+            result += std::format(R"(,"direction":{},"stop":{},"issued_us":{},"expires_us":{})",
+                request.direction, request.stop, request.issued, request.expires);
+        }
+        if (request.seq || (detailed && t.captured)) {
+            result += std::format(R"(,"target_throttle":{},"target_brake":{})", output.throttle, output.brake);
+        }
         if (!detailed || !t.captured) return result;
         result += std::format(R"(,"connected":{},"sample_epoch":{},"sample_job":{})",
                               value(t.has(coupling), !!t.connected), t.epoch, t.job);
@@ -80,14 +87,10 @@ struct ControlData {
         result += std::format(
             R"(,"speed_mps":{},"gear":{})"
             R"(,"steering":{},"brake":{},"throttle":{},"parking_brake":{})"
-            R"(,"target_steering":{},"target_throttle":{},"target_brake":{},"up":{},"down":{},"park":{})",
+            R"(,"target_steering":{},"up":{},"down":{},"park":{})",
             value(t.has(speed), t.speedMps), value(t.has(gear), t.engineGear), value(t.has(steering), t.steer),
             value(t.has(brake), t.serviceBrake), value(t.has(throttle), t.accelerator),
-            value(t.has(parkingBrake), !!t.parked), output.steer, output.throttle, output.brake,
-            output.up, output.down, output.park);
-        if (request.seq)
-            result += std::format(R"(,"direction":{},"stop":{},"issued_us":{},"expires_us":{})",
-                request.direction, request.stop, request.issued, request.expires);
+            value(t.has(parkingBrake), !!t.parked), output.steer, output.up, output.down, output.park);
         return result;
     }
 };
@@ -102,7 +105,8 @@ struct Row {
     ObservationData observation{};
     bool control{};
     bool accepted{}, parked{}, promptConflict{}, clear{}, moving{};
-    Id authorization{}, captured{}, frame{};
+    Id authorization{}, captured{}, frame{}, observationId{}, view{}, requestedView{}, issued{};
+    bool requestedViewTransition{}, commandHold{}, heldBrake{}, promptFree{};
     std::optional<Id> reportedAcceptance{};
     bool invalidAcceptance{}, invalidManeuverIdentity{};
     struct Target {

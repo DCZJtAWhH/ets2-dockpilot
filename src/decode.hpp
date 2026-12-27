@@ -77,7 +77,7 @@ inline std::string observationFields(const JsonObject& data) {
          L"depot_id", L"rig_id", L"vision_us",
          L"gear", L"steering", L"brake", L"throttle", L"truck_x_m", L"truck_y_m", L"truck_rad",
          L"trailer_x_m", L"trailer_y_m", L"trailer_rad", L"articulation_rad", L"frame_us",
-         L"frame_age_us", L"width", L"height", L"view", L"candidates", L"score",
+         L"frame_age_us", L"width", L"height", L"view", L"requested_view", L"candidates", L"score",
          L"wheelbase_m", L"hitch_m", L"drawbar_m", L"axle_z_m", L"cargo_kg", L"trailer_wheels",
          L"axle_model", L"axle_angle_rad", L"axle_sweep_error_m",
          L"trailer_angle_subscribed", L"trailer_angle_mask", L"trailer_angles_us",
@@ -330,10 +330,23 @@ inline Row decode(std::string_view line, std::string_view run) {
     } else if (row.event == "observation") {
         row.observation.fields = observationFields(data);
         row.accepted = data.GetNamedBoolean(L"accepted", false);
-        row.promptConflict = row.accepted != (data.GetNamedString(L"prompt") == L"acceptance");
+        const auto prompt = data.GetNamedString(L"prompt");
+        row.promptFree = prompt == L"none";
+        row.promptConflict = row.accepted != (prompt == L"acceptance");
         auto id = [&](const wchar_t* key) { return present(key) ? number(data, key) : Id{}; };
         row.target = {id(L"job_id"), id(L"world_version"), id(L"target_id"), id(L"depot_id"), id(L"rig_id")};
         row.frame = id(L"frame_us");
+        row.observationId = id(L"observation_id");
+        row.view = id(L"view");
+        row.heldBrake = present(L"connected") && data.GetNamedBoolean(L"connected") &&
+            present(L"paused") && !data.GetNamedBoolean(L"paused") &&
+            present(L"speed_mps") && std::abs(data.GetNamedNumber(L"speed_mps")) <= .02 &&
+            present(L"brake") && data.GetNamedNumber(L"brake") >= .95 && data.GetNamedNumber(L"brake") <= 1;
+        const auto reason = data.GetNamedString(L"visual_reason");
+        row.requestedViewTransition = !row.target.bay && (row.view == 1 || row.view == 2) &&
+            row.view == id(L"requested_view") && !row.accepted && row.promptFree &&
+            data.GetNamedString(L"world_reason", L"") == L"unconfirmed" &&
+            (reason == L"view_changed" || reason == L"no_marker");
         if (row.accepted && present(L"required_m") && present(L"available_m")) {
             const auto required = data.GetNamedNumber(L"required_m");
             row.clear = data.GetNamedString(L"world_reason", L"") == L"clear" && required > 0 &&
@@ -354,6 +367,22 @@ inline Row decode(std::string_view line, std::string_view run) {
         fields += ']';
     }
     if (present(L"captured_us")) row.captured = number(data, L"captured_us");
+    if (row.event == "control.request") {
+        row.commandHold = present(L"direction") && data.GetNamedNumber(L"direction") == 0 &&
+            present(L"target_throttle") && data.GetNamedNumber(L"target_throttle") == 0 &&
+            present(L"target_brake") && data.GetNamedNumber(L"target_brake") == 1;
+        if (row.commandHold && !data.GetNamedBoolean(L"stop", true) &&
+            present(L"command_id") && number(data, L"command_id") &&
+            present(L"phase_id") && number(data, L"phase_id") == unsigned(Phase::switching) &&
+            present(L"view") && present(L"requested_view") && present(L"observation_id") && present(L"issued_us")) {
+            const auto view = number(data, L"view"), requested = number(data, L"requested_view");
+            row.issued = number(data, L"issued_us");
+            row.observationId = number(data, L"observation_id");
+            if ((view == 1 || view == 2) && (requested == 1 || requested == 2) && view != requested &&
+                row.issued && row.issued <= row.mono && row.observationId)
+                row.requestedView = requested;
+        }
+    }
     if (row.event == "control.request" && present(L"first_acceptance_us")) {
         // Preserve malformed evidence as a conflict instead of dropping the entire request.
         auto value = data.GetNamedValue(L"first_acceptance_us");

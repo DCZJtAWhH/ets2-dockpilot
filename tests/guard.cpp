@@ -105,6 +105,19 @@ void calibratedSteerableParking() {
     unlisted.status.parkingProfile.world = 5;
     CHECK(wrongProfile.tick(unlisted) == Output{});
     wrongProfile.checkRejection(unlisted.seq, "UNSUPPORTED");
+    const auto rejectsWiderProfile = [&](auto widen) {
+        auto held = checking;
+        auto widened = ready;
+        widen(widened.status);
+        CHECK(held.tick(widened) == Output{});
+        held.checkRejection(widened.seq, "INVALID_PROFILE");
+        CHECK(!held.guard.authorization());
+    };
+    rejectsWiderProfile([](Status& s) { s.rearAxle.maxAngle = .46; });
+    rejectsWiderProfile([](Status& s) { s.rearAxle.tolerance = .05; });
+    rejectsWiderProfile([](Status& s) { s.rearAxle.maxCargoKg = 10001; });
+    rejectsWiderProfile([](Status& s) { s.hard = 1.21; });
+    rejectsWiderProfile([](Status& s) { s.reserve = .14; });
     CHECK(vehicle.tick(ready) == (Output{.brake = 1}));
     CHECK(vehicle.guard.authorization() == vehicle.guard.attempt() && vehicle.guard.authorization());
     auto movement = vehicle.request();
