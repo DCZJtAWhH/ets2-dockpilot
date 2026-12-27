@@ -70,14 +70,19 @@ struct ControlData {
         result += planTraceFields(request.status.trace.round ? request.status.trace : trace);
         const auto model = request.status.rearAxle.version ? request.status.rearAxle.version : axleModel;
         if (model) result += std::format(R"(,"axle_model":{})", model);
-        if (request.seq) {
+        // Keep the control fields needed to verify Astra view transitions even
+        // when the rest of the telemetry sample is deferred to fault context.
+        const bool detailedSample = detailed && t.captured;
+        const bool viewEvidence = request.seq && (request.status.phase == Phase::switching ||
+            (request.status.trace.round && !request.direction && output.brake == 1 && output.throttle == 0));
+        if (request.seq && (detailedSample || viewEvidence)) {
             result += std::format(R"(,"direction":{},"stop":{},"issued_us":{},"expires_us":{})",
                 request.direction, request.stop, request.issued, request.expires);
         }
-        if (request.seq || (detailed && t.captured)) {
+        if (detailedSample || viewEvidence) {
             result += std::format(R"(,"target_throttle":{},"target_brake":{})", output.throttle, output.brake);
         }
-        if (!detailed || !t.captured) return result;
+        if (!detailedSample) return result;
         result += std::format(R"(,"connected":{},"sample_epoch":{},"sample_job":{})",
                               value(t.has(coupling), !!t.connected), t.epoch, t.job);
         if (model || t.angles.subscribed)

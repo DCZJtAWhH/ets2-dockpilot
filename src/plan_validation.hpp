@@ -98,8 +98,9 @@ inline PlanRejection unavailable(std::string_view field) {
 }
 
 inline PlanRejection blocked(unsigned action, double available, double required,
+                             std::optional<cv::Point2d> limitingObstacle,
                              RejectPlan reason = RejectPlan::unsafe) {
-    PlanRejection result{reason, action};
+    PlanRejection result{reason, action, limitingObstacle};
     if (std::isfinite(available)) result.available = available;
     if (std::isfinite(required)) result.required = required;
     return result;
@@ -108,8 +109,7 @@ inline PlanRejection blocked(unsigned action, double available, double required,
 inline PlanRejection unsafe(unsigned action, const std::optional<SweepClearance>& conflict,
                             RejectPlan reason = RejectPlan::unsafe) {
     if (!conflict) return {reason, action};
-    // A failed sample supplies a clearance bound, not a witnessed obstacle point.
-    return blocked(action, conflict->available, conflict->required, reason);
+    return blocked(action, conflict->available, conflict->required, conflict->limitingObstacle, reason);
 }
 
 inline std::optional<PlanRejection> occupancyCoverage(const Scene& scene) {
@@ -158,9 +158,10 @@ inline std::optional<PlanRejection> preflight(const PlanSnapshot& snapshot, cons
     if (scene.reason != "clear" && scene.reason != "blocked") return unavailable("occupancy");
     if (auto bad = occupancyCoverage(scene)) return bad;
     const auto age = double(now - snapshot.captured) / 1e6;
-    const auto gap = clearance(scene, scene.rig);
+    std::optional<cv::Point2d> limitingObstacle;
+    const auto gap = clearance(scene, scene.rig, &limitingObstacle);
     const auto required = stoppingDistance(scene.vehicle, 0, age);
-    if (!(gap > required)) return blocked(0, gap, required);
+    if (!(gap > required)) return blocked(0, gap, required, limitingObstacle);
     if (scene.reason == "blocked" || scene.targetOccupied) return PlanRejection{RejectPlan::unsafe};
     return {};
 }
@@ -187,9 +188,10 @@ inline PlanRejection cannotSolve(const ActionPlan& failure, const Proposal& prop
         case PlanFailure::reverseUnrecoverable: return {RejectPlan::fold, action};
         case PlanFailure::noSolution: {
             const auto stop = atRequestedStop(scene, proposal.actions.at(action - 1));
-            const auto gap = clearance(scene, stop);
+            std::optional<cv::Point2d> limitingObstacle;
+            const auto gap = clearance(scene, stop, &limitingObstacle);
             const auto required = stoppingDistance(scene.vehicle, 0, age);
-            if (gap <= required) return blocked(action, gap, required);
+            if (gap <= required) return blocked(action, gap, required, limitingObstacle);
             return unsafe(action, failure.conflict, RejectPlan::noRoute);
         }
         default: return {RejectPlan::action, action};
@@ -213,9 +215,6 @@ inline std::optional<PlanRejection> checkRoute(ValidatedPlan& plan, const Scene&
     const auto finalAction = static_cast<unsigned>(plan.actions.size());
     if (plan.kind == Kind::full && !atTarget(stop.rig, scene.target, v.arrival))
         return PlanRejection{RejectPlan::target, finalAction};
-    if (plan.kind == Kind::stage && !hasAdjustmentSpace(scene, stop, age))
-        return PlanRejection{RejectPlan::stageSpace, finalAction};
-
     route.stats.minimum = INFINITY;
     double seconds = sample.parked ? double(Command::unparkTimeoutUs) / 1e6 : 0;
     auto direction = sample.engineGear;
@@ -241,6 +240,8 @@ inline std::optional<PlanRejection> checkRoute(ValidatedPlan& plan, const Scene&
         if (!(seconds < std::chrono::duration<double>(deadline - Clock::now()).count()))
             return PlanRejection{RejectPlan::timeout, actionId};
     }
+    if (plan.kind == Kind::stage && !hasAdjustmentSpace(scene, stop, age))
+        return PlanRejection{RejectPlan::stageSpace, finalAction};
     return {};
 }
 }

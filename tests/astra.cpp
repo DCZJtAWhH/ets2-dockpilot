@@ -18,13 +18,19 @@ struct Lyon {
     Source source{18, 42, "core"};
     std::set<Id> observationLog;
     std::atomic<bool> recorded{}, chosen{}, leaked{}, unknownUsage{}, sourceSaved{}, rejectedRound{}, stoppedRound{};
+    std::atomic<Id> blockedObservation{};
     Log log{[this](std::string_view line) {
         if (line.find("private explanation") != line.npos || line.find("base64") != line.npos) leaked = true;
         if (line.find(R"("event":"observation")") != line.npos) {
             if (line.find(R"("axle_model":1)") != line.npos) sourceSaved = true;
             JsonApartment apartment;
-            auto data = JsonObject::Parse(winrt::to_hstring(line)).GetNamedObject(L"data");
-            if (data.HasKey(L"observation_id")) observationLog.insert(number(data, L"observation_id"));
+            const auto row = JsonObject::Parse(winrt::to_hstring(line));
+            const auto data = row.GetNamedObject(L"data");
+            if (data.HasKey(L"observation_id")) {
+                const auto id = number(data, L"observation_id");
+                observationLog.insert(id);
+                if (row.GetNamedString(L"reason_code") == L"BLOCKED") blockedObservation = id;
+            }
         }
         if (line.find("astra.review") != line.npos || line.find("astra.route") != line.npos) {
             JsonApartment apartment;
@@ -96,15 +102,18 @@ struct Lyon {
         scene.rig = {{14.6, 0, 0}, {8, 0, 0}, 0};
         scene.yard = {{}, 45, 32};
     }
-    Command tick(ParkingSession& session, unsigned alternate = 0, bool sameTelemetry = false) {
-        ++request.seq;
-        if (!observation) session.update(request);
+    void capture(ParkingSession& session, unsigned alternate, bool sameTelemetry) {
         const auto now = simulatedTime ? simulatedTime.fetch_add(20000) + 20000 : monoUs();
         if (!sameTelemetry) obs.sample.captured = now;
         obs.rig = scene.rig;
         ObservationData data{evidence(observation + 1, obs, Frame{now, image}, scene), {}};
         session.observe(request.attempt, ++observation, obs, Frame{now, image}, scene,
             Response{1, {-.6, -.3, 0., .3, .6}, .175}, 1, data, {}, "INVALID_PROFILE", false, alternate);
+    }
+    Command tick(ParkingSession& session, unsigned alternate = 0, bool sameTelemetry = false) {
+        ++request.seq;
+        if (!observation) session.update(request);
+        capture(session, alternate, sameTelemetry);
         // Model a separate pipe poll at this capture so a faster next frame
         // does not discard the worker's result before it can be observed.
         Sleep(2);
@@ -337,8 +346,10 @@ void rejectedPrefixIsNeverDriven() {
         if (++calls == 1) return actionsReply("full", {{1, {10, 0, 0}, 0}, {-1, {}, 0}});
         const auto previous = planningInput(std::move(body)).GetNamedObject(L"previous");
         const auto failed = previous.GetNamedArray(L"failed_action");
+        const auto location = previous.GetNamedArray(L"conflict_m");
         conflict = previous.GetNamedNumber(L"action") == 2 && failed.GetStringAt(0) == L"reverse" &&
-            failed.GetNumberAt(1) == 0 && previous.HasKey(L"available_m");
+            failed.GetNumberAt(1) == 0 && previous.HasKey(L"available_m") &&
+            location.Size() == 2 && location.GetNumberAt(0) == -1 && location.GetNumberAt(1) == 0;
         return actionsReply("stage", {{1, {10, 0, 0}, 0}});
     }, [&] { return yard.simulatedTime.load(); });
     authorize(yard, session);
@@ -533,6 +544,48 @@ void settledObstructionReplansWithinTheSameHold() {
         return round != 0;
     });
     CHECK(rejected && calls == 2);
+    yard.request.countdown = {round, yard.simulatedTime};
+    const auto firstNotice = round;
+    const auto nearby = Box{{3.6, 0, 0}, .3, 3};
+    const auto behind = Box{{-1, 0, 0}, .4, 3};
+    yard.scene.reason = "blocked";
+    yard.scene.obstacles = {nearby};
+    yard.capture(session, 0, true);
+    const auto blockedBeforePoll = yard.observation;
+    yard.scene.reason = "clear";
+    yard.scene.obstacles = {behind};
+    // No poll saw the blockage and both new images reuse the telemetry
+    // that named the cancelled countdown. Do not start that round again.
+    for (int i = 0; i < 3; ++i) {
+        const auto c = yard.tick(session, 0, true);
+        CHECK(!c.stop && !c.direction && c.brake == 1 && c.status.phase == Phase::waiting && !c.status.resumeRound);
+    }
+    eventually([&] { return yard.blockedObservation == blockedBeforePoll; });
+    yard.scene.reason = "blocked";
+    yard.scene.obstacles = {nearby};
+    for (int i = 0; i < 10; ++i) {
+        const auto c = yard.tick(session);
+        CHECK(!c.stop && !c.direction && !c.throttle && c.brake == 1 && calls == 2);
+        CHECK(c.status.phase == Phase::waiting && !c.status.resumeRound);
+    }
+    yard.scene.reason = "clear";
+    yard.scene.obstacles = {behind, {{27, 0, 0}, .3, 3}};
+    yard.scene.occupiedCount = 2;
+    yard.scene.moving = 1;
+    for (int i = 0; i < 10; ++i) {
+        const auto c = yard.tick(session);
+        CHECK(!c.stop && !c.direction && c.brake == 1 && c.status.phase == Phase::waiting && calls == 2);
+    }
+    yard.scene.obstacles = {behind};
+    yard.scene.occupiedCount = 1;
+    yard.scene.moving = 0;
+    eventually([&] {
+        const auto c = yard.tick(session);
+        CHECK(!c.stop && !c.direction && !c.throttle && c.brake == 1 && calls == 2);
+        CHECK(c.authorization == yard.request.attempt);
+        if (c.status.phase == Phase::resuming) round = c.status.resumeRound;
+        return round > firstNotice;
+    });
     yard.request.countdown = {round, yard.simulatedTime};
     while (yard.simulatedTime + 60000 < yard.request.countdown.shown + Countdown::durationUs) {
         yard.simulatedTime += 40000;
