@@ -1,6 +1,7 @@
 #pragma once
 #include "observation.hpp"
 #include "parking_signals.hpp"
+#include "parking_astra.hpp"
 
 namespace dp {
 // Only linked into parking-core, never the installed background process.
@@ -18,6 +19,9 @@ public:
             Sleep(150);
         }
         if (signals.blind.visible()) return {};
+        if (signals.lyon.visible())
+            return {monoUs(), fixture::lyonFrame(++counter, signals.allowed.visible(),
+                                                signals.alternateView.visible(), signals.blocked.visible())};
         Frame f{monoUs(), cv::Mat(300, 400, CV_8UC3, cv::Scalar::all(80))};
         cv::rectangle(f.image, {70, 135}, {170, 165}, cv::Scalar::all(255), 3);
         cv::rectangle(f.image, {154, 138}, {169, 162}, cv::Scalar::all(255), cv::FILLED);

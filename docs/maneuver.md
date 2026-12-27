@@ -17,6 +17,8 @@ if ($LASTEXITCODE) { throw 'Lyon simulation failed' }
 
 ## 里昂多起点与换向仿真
 
+Astra 方案在[原生模拟 SDK 宿主用例](lyon-astra-simulation.md)中另有闭环验证。
+
 用 `simulation_lyon` 复测同一手动录制中的 8 个停稳起点、8 个镜像起点，并对 #195、#1165 各测试 6 个独立扰动。每次只改变一项，挂车参考点沿两个坐标轴分别偏移 ±0.1 m，或车组整体航向偏转 ±0.01 rad。另用一道横贯场地的墙隔开 #195 和目标，要求车辆保持静止、不加油、不换挡，最终确认驻车并释放输入。
 
 ```powershell

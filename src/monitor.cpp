@@ -3,6 +3,7 @@
 #include "catalog.hpp"
 #ifdef DOCKPILOT_FAKE_CAPTURE
 #include "parking_capture.hpp"
+#include "parking_astra_transport.hpp"
 #else
 #include "capture.hpp"
 #endif
@@ -33,7 +34,13 @@ Command Monitor::update(const Message& request) {
     return parking.update(request);
 }
 
-Monitor::Monitor(Log& log, DWORD game, Id run) : parking(log, astra::openAI()), worker([this, &log, game, run](std::stop_token stop) {
+Monitor::Monitor(Log& log, DWORD game, Id run)
+#ifdef DOCKPILOT_FAKE_CAPTURE
+    : parking(log, fixture::astraTransport(game)),
+#else
+    : parking(log, astra::openAI()),
+#endif
+      worker([this, &log, game, run](std::stop_token stop) {
     try {
         JsonApartment apartment;
         GameCapture capture(game);
