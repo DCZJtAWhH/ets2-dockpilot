@@ -91,6 +91,7 @@ int main() try {
     auto measuredScene = measured.next(steerable, picture(10000));
     CHECK(measuredScene.targetId && measuredScene.vehicle.axle && measuredScene.vehicle.axle->version == 17);
     CHECK(std::abs(measuredScene.rig.axleAngle - .09) < 1e-6 && measuredScene.rig.trailer.x == -3.5);
+    CHECK(trailerSdkPose(measuredScene, measuredScene.rig.trailer).x == 1.5);
     auto anotherView = picture(10001);
     anotherView.image.setTo(cv::Scalar::all(10));
     auto switching = Attempt(axleProfile).next(steerable, anotherView);
@@ -136,6 +137,7 @@ int main() try {
     CHECK(scene.targetId == 1);
     CHECK(scene.target.x == -11 && scene.target.y == 0);
     CHECK(scene.rig.truck.x == 4 && scene.rig.trailer.x == -3.5);
+    CHECK(trailerSdkPose(scene, scene.rig.trailer).x == 1.5);
     CHECK(scene.vehicle.drawbar == 8);
     // The centre is surveyed, but the rear corners lie west of the calibrated ground.
     std::string partial(survey);
