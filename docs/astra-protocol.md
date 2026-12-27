@@ -1,6 +1,6 @@
 # Astra 入库规划协议 v1
 
-[ADR 0014](adr/0014-model-led-parking.md) 将入库方案和驾驶控制分开。这里验证从一次停稳观测到一份候选方案的接口。通过协议检查后仍须复核现场、整条轨迹、换向、折叠边界、扫掠和停车余量。当前没有接通这一步，[ParkingSession](../src/parking.hpp) 对运动方案保持制动并报 `ASTRA_UNVERIFIED`。补视角和保持停车分别报 `VIEW_LOST` 和 `ASTRA_STOP`。自由文本只供解释，不触发动作。
+[ADR 0014](adr/0014-model-led-parking.md) 将入库方案和驾驶控制分开。[ParkingSession](../src/parking.hpp) 在停稳时请求方案，并用更新的同步观测复核任务、目标车位、车组位姿、弧角及占用。现场复核通过的运动方案仍保持制动并报 `ASTRA_UNVERIFIED`，等待整条轨迹、换向、折叠边界、扫掠和停车余量验证。保持停车报 `ASTRA_STOP`。补视角最多切换一次，等待新帧重新确认目标后再次请求。缺少标定、新视角无法确认目标或再次请求补视角时报 `ASTRA_VIEW_UNAVAILABLE`。自由文本只供解释。
 
 ## 离线复现
 
@@ -18,7 +18,21 @@ ctest --test-dir build/vs -C Release -R 'astra_(offline|protocol|session)' --out
 
 [Request](../src/astra.hpp) 绑定本次已核实的 Scene、停车框、停稳画面和同步遥测。实例、入库尝试、观测序号、绝对时间、货场原点与坐标转换留在本地。会话另核对任务、车组、标定版本和视角。
 
-`Request::planningInput()` 生成下列**仅供离线验证**的 JSON。默认离线。现有 HTTP 入口仍需单独启用，只发送遮罩画面、视角、牵引车相对挂车的位置、铰接角和速度，仅请求停车类判断。它不发送扩展规划输入。正式允许清单不变。旧[只读实验](lyon-astra.md)的 `strategy` 无法生成方案。
+默认离线。外发许可独立于入库启动键。玩家同意地址和以下字段后，为后台进程设置 `DOCKPILOT_ASTRA_OPENAI=1`、`DOCKPILOT_ASTRA_ENDPOINT`（完整 HTTPS Responses 地址，路径以 `/responses` 结束）、`DOCKPILOT_ASTRA_FIELDS` 和本机 `DOCKPILOT_ASTRA_KEY`。字段清单必须精确匹配。缺少权限、地址变化或新增未经许可的字段均保持停车。地址禁止附带账号、查询参数和片段，客户端禁止重定向，并采用 `store:false`。后台只读取进程环境变量。
+
+字段许可包括逐视角标定地面内、去除左右界面的 1920 × 1080 脱敏画面及下表 JSON 内容。[档案](world.md)须逐视角独立复核遮罩内没有镜面、界面或私人信息。只发送车位局部坐标、必要观测和结构化反馈。持有测试配置不授予正式驾驶权限。旧[只读实验](lyon-astra.md)的 `strategy` 无法生成方案。
+
+```powershell
+$env:DOCKPILOT_ASTRA_FIELDS = @(
+    'masked_image,version,units,frame,reference,target_id,target,view,frame_delay_us,marker'
+    'truck,trailer,articulation_rad,speed_mps,axle_rad,yard,obstacles,unknown,limits,arrival,error,missing,remaining_s,previous'
+    'marker.corners,marker.front_rad,limits.wheelbase_m,limits.hitch_m,limits.drawbar_m,limits.max_steer_rad'
+    'limits.steer_rate_rad_s,limits.recoverable_rad,limits.hard_rad,limits.margin_m,limits.stop_m,limits.bodies'
+    'arrival.longitudinal_m,arrival.lateral_m,arrival.heading_rad,arrival.articulation_rad,error.position_m,error.heading_rad'
+    'previous.result,previous.actual,previous.expected,previous.action,previous.reason,previous.conflict_m'
+    'previous.shortfall_m,previous.required_m,previous.available_m,previous.missing'
+) -join ','
+```
 
 | 字段 | 含义 |
 | --- | --- |

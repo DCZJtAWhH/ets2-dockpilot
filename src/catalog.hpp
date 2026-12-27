@@ -84,7 +84,9 @@ struct Survey {
             s.size != c.profile.resolution || s.view != world.calibratedView() ||
             s.origin.x != origin.x || s.origin.z != origin.z ||
             !world.matchesCatalog(s.world, c.profile, t))) throw std::invalid_argument("catalog mismatch");
-        observer = Observer(origin, std::move(c.profile));
+        if (const auto view = world.additionalView(); view && c.profile.views[view - 1].image.empty())
+            throw std::invalid_argument("missing calibrated view template");
+        observer = Observer(origin, std::move(c.profile), world.groundMasks());
     }
 };
 }

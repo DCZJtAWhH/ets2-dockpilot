@@ -58,6 +58,7 @@ Profile camera() {
     Profile profile;
     profile.version = 7;
     profile.views[0] = {{0, 0}, cv::Mat(8, 8, CV_8UC3, cv::Scalar::all(80))};
+    profile.views[1] = {{0, 0}, cv::Mat(8, 8, CV_8UC3, cv::Scalar::all(100))};
     return profile;
 }
 
@@ -175,7 +176,11 @@ int main() try {
     auto occluded = picture(40000);
     occluded.image.setTo(cv::Scalar::all(80));
     CHECK(!attempt.next(telemetry(40000), occluded).targetId);
-    CHECK(scene.reason == "clear");
+    CHECK(scene.reason == "clear" && !scene.targetOccupied);
+    auto taken = picture(45000);
+    cv::rectangle(taken.image, {94, 145}, {110, 154}, cv::Scalar(30, 180, 220), cv::FILLED);
+    auto occupiedBay = Attempt().next(telemetry(45000), taken);
+    CHECK(occupiedBay.targetId == scene.targetId && occupiedBay.targetOccupied);
     auto moving = telemetry(50000);
     moving.speedMps = -1.0;
     auto occupied = picture(50000);
@@ -258,6 +263,20 @@ int main() try {
     cv::warpPerspective(picture(10000).image, view.image, cv::getPerspectiveTransform(top, oblique),
                         {400,300}, cv::INTER_NEAREST, cv::BORDER_CONSTANT, cv::Scalar::all(80));
     CHECK(angled.next(telemetry(10000), view).targetId == 1);
+    // View 2's ground projection differs. It resolves the same target from
+    // different pixels, and view 1's projection may not be used on that frame.
+    view.image(cv::Rect(0, 0, 8, 8)).setTo(cv::Scalar::all(100));
+    CHECK(Attempt().next(telemetry(10000), view).targetId == 0);
+    Attempt twoViews(std::string(survey) + R"(VIEW2 2 400 300
+20 20 -18 13
+380 100 18 13
+380 200 18 -13
+20 280 -18 -13
+80 80 80 8 2
+)");
+    CHECK(twoViews.next(telemetry(10000), view).targetId == scene.targetId);
+    CHECK(twoViews.next(telemetry(10001), picture(10001)).targetId == 0); // View change
+    CHECK(twoViews.next(telemetry(10002), picture(10002)).targetId == scene.targetId);
 } catch (const std::exception& e) {
     std::cerr << e.what();
     return 1;

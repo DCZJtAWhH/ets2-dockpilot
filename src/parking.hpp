@@ -50,12 +50,17 @@ class ParkingSession {
         Status status{};
         std::optional<Work> pending;
         struct Reading {
-            Id job, epoch, observation, captured;
+            Id job, epoch, profile, observation, captured;
             unsigned view;
             Rig rig;
             astra::Target target;
         };
         std::optional<Reading> reading;
+        struct ViewChange {
+            Id requested, job, epoch, profile;
+            Rig rig;
+        };
+        std::optional<ViewChange> viewChange;
         std::optional<astra::Request> request;
         std::optional<astra::Reply> reply;
         struct Result { Decision decision; Work work; };
@@ -86,6 +91,19 @@ class ParkingSession {
         active.request.reset();
         active.pending.reset();
         if (!active.grant) log.record("attempt.rejected", reason, active.id);
+    }
+    static bool samePose(Pose a, Pose b) {
+        return std::hypot(a.x - b.x, a.y - b.y) <= .02 && std::abs(wrap(a.angle - b.angle)) <= .005;
+    }
+    static bool stillBraked(const Telemetry& t) {
+        return t.has(speed) && t.has(brake) && t.serviceBrake >= .95 && std::abs(t.speedMps) <= .02;
+    }
+    void changeView(Id frame, const Observation& obs, unsigned requested) {
+        active.viewChange.emplace(Attempt::ViewChange{frame, obs.sample.job, obs.sample.epoch,
+                                                       obs.profileVersion, *obs.rig});
+        active.status.phase = Phase::switching;
+        active.status.requestedView = requested;
+        active.reply.reset();
     }
     bool currentReading(const astra::Request& request) const {
         return active.id == request.attempt && active.instance == request.instance &&
@@ -251,6 +269,8 @@ public:
         if (now - id >= Command::parkingLimitUs) stop("EXPIRED");
         // The driver may still be holding the brake, or a search may be running.
         if (active.waitUntil && now >= active.waitUntil) stop("BLOCKED_TIMEOUT");
+        if (status.phase == Phase::switching && active.viewChange && now - active.viewChange->requested >= 3000000)
+            stop("ASTRA_VIEW_UNAVAILABLE");
         if (status.phase == Phase::accepted) active.waitUntil = 0;
         if (active.captured && now - active.captured >= Command::lifetimeUs) stop("VIEW_LOST");
         Command command{request.instance, active.grant, request.seq, now, now + Command::lifetimeUs, 0, 0, 0, 1};
@@ -291,7 +311,7 @@ public:
     // Vision owner. Only a new image and its aligned telemetry may release a hold.
     void observe(Id id, Id seq, const Observation& obs, const Frame& image, Scene scene,
                  const std::optional<Response>& response, unsigned view, ObservationData& evidence,
-                 const fs::path& folder, const char* failure, bool logNow = false) {
+                 const fs::path& folder, const char* failure, bool logNow = false, unsigned alternateView = 0) {
         std::lock_guard lock(mutex);
         if (!id || id != active.id || failed()) return;
         const auto& t = obs.sample;
@@ -301,9 +321,11 @@ public:
                 if (!scene.vehicle.axle->matches(t, scene.rig.axleAngle)) return stop("STEERABLE_TRAILER");
             } else if (auto reason = t.geometry.trailerFailure()) return stop(reason);
         }
+        auto& status = active.status;
         if (active.reading && (active.reading->job != t.job || active.reading->epoch != t.epoch ||
-            !matchesJob(t, "lyon", "tradeaux") || t.paused || !t.has(coupling) || !t.connected ||
-            active.reading->view != obs.view)) return stop("TARGET_CHANGED");
+            active.reading->profile != obs.profileVersion || !matchesJob(t, "lyon", "tradeaux") ||
+            t.paused || !t.has(coupling) || !t.connected))
+            return stop("TARGET_CHANGED");
         if (active.target && active.world != scene.version) return stop("TARGET_CHANGED");
         if (!response) return stop(failure);
         if (t.captured >= id && !supported(t, scene.version, obs.profileVersion)) return stop("UNSUPPORTED");
@@ -311,22 +333,46 @@ public:
         if (frame < id || t.captured < id) return;
         auto captured = std::min(frame, t.captured);
         if (monoUs() - captured >= Command::lifetimeUs) return stop("VIEW_LOST");
-        auto& status = active.status;
+        const bool calibrated = obs.view && (obs.view == view || obs.view == alternateView);
+        if (status.phase == Phase::switching && active.viewChange) {
+            const auto& change = *active.viewChange;
+            if (captured <= change.requested || seq <= active.observation) return;
+            if (change.job != t.job || change.epoch != t.epoch || change.profile != obs.profileVersion ||
+                !obs.rig || !samePose(change.rig.truck, obs.rig->truck) || !samePose(change.rig.trailer, obs.rig->trailer))
+                return stop("TARGET_CHANGED");
+            if (!stillBraked(t) || t.paused || !t.has(coupling) || !t.connected)
+                return stop("NOT_READY");
+            active.captured = captured;
+            active.observation = seq;
+            if (!obs.inspected || status.view == obs.view) return;
+            if (!calibrated || obs.view != status.requestedView) return stop("ASTRA_VIEW_UNAVAILABLE");
+            active.reading.reset();
+            active.reply.reset();
+        }
+        if (active.reading && active.reading->view != obs.view) return stop("TARGET_CHANGED");
         status.view = obs.view;
-        if (!active.grant && !active.target && obs.view && view && obs.view != view &&
+        if (!active.grant && !active.target && obs.view && view && !calibrated &&
             obs.inspected && obs.prompt == "none" && scene.reason == "unconfirmed") {
             status.phase = Phase::switching;
             status.requestedView = view;
             return;
         }
         if (status.phase == Phase::switching && obs.reason == "view_changed") return;
-        if (!obs.inspected || obs.view != view) return stop("VIEW_LOST");
+        if (!obs.inspected || !calibrated) return stop("VIEW_LOST");
         status.requestedView = 0;
+        const bool lyon = matchesJob(t, "lyon", "tradeaux");
+        const auto nextView = obs.view == view ? alternateView : view;
+        if (!active.grant && lyon && !scene.targetId && scene.reason == "unconfirmed" && obs.reason == "no_marker") {
+            if (!transport) return stop("ASTRA_DISABLED");
+            if (active.target || active.viewChange || !nextView) return stop("ASTRA_VIEW_UNAVAILABLE");
+            if (obs.rig && stillBraked(t) && obs.prompt == "none") changeView(frame, obs, nextView);
+            return;
+        }
         if (!scene.targetId || (active.target && scene.targetId != active.target))
             return stop("TARGET_CHANGED");
         if (!response->validFor(scene)) return stop("INVALID_PROFILE");
         if (!(scene.available > 0)) return stop("CONTACT_RISK");
-        if (active.reading && (scene.unknown || scene.moving)) return stop("BLOCKED");
+        if (active.reading && (scene.unknown || scene.moving || scene.targetOccupied)) return stop("BLOCKED");
         active.captured = captured;
         active.observation = seq;
         active.result.reset();
@@ -336,39 +382,44 @@ public:
             if (scene.reason == "blocked") return stop("BLOCKED");
             if (scene.reason != "clear" || obs.prompt != "none" || std::abs(t.speedMps) > .02)
                 return stop("NOT_READY");
-            if (matchesJob(t, "lyon", "tradeaux")) {
+            if (lyon) {
                 if (!scene.vehicle.axle) return stop("INVALID_PROFILE");
                 if (!transport) return stop("ASTRA_DISABLED");
                 const auto local = astra::verify(obs, scene, image.image.size());
                 if (!local) return stop("TARGET_CHANGED");
-                if (scene.unknown || scene.moving || !(scene.available > scene.required)) return stop("BLOCKED");
+                if (scene.unknown || scene.moving || scene.targetOccupied || !(scene.available > scene.required))
+                    return stop("BLOCKED");
                 if (!active.reading && t.has(brake) && t.serviceBrake < .95) return;
-                if (!t.has(speed) || !t.has(brake) || !(t.serviceBrake >= .95) || t.paused || !t.has(coupling) ||
-                    !t.connected || !t.rearKnown || t.captured > frame || !obs.rig || !t.has(truckPose) || !t.has(trailerPose) ||
-                    !(std::abs(t.speedMps) <= .02)) return stop("NOT_READY");
+                if (!stillBraked(t) || t.paused || !t.has(coupling) || !t.connected || !t.rearKnown ||
+                    t.captured > frame || !obs.rig || !t.has(truckPose) || !t.has(trailerPose)) return stop("NOT_READY");
                 if (!active.reading) {
                     if (!logNow && !evidence.fields.empty())
                         log.record("observation", "", id, {}, std::exchange(evidence, {}));
-                    active.reading.emplace(Attempt::Reading{t.job, t.epoch, seq, captured, view, scene.rig, *local});
+                    active.reading.emplace(Attempt::Reading{t.job, t.epoch, obs.profileVersion, seq, captured,
+                                                            obs.view, scene.rig, *local});
                     active.target = scene.targetId;
                     active.world = scene.version;
-                    active.request.emplace(astra::Request{active.instance, id, seq, captured, view, std::move(scene),
+                    active.request.emplace(astra::Request{active.instance, id, seq, captured, obs.view, std::move(scene),
                         t.speedMps, image.image, *local, frame, double(id + Command::parkingLimitUs - captured) / 1e6});
                     status.phase = Phase::interpreting;
                     changed.notify_one();
                     return;
                 }
                 const auto& reading = *active.reading;
-                auto unchanged = [](Pose a, Pose b) {
-                    return std::hypot(a.x - b.x, a.y - b.y) <= .02 && std::abs(wrap(a.angle - b.angle)) <= .005;
-                };
-                if (!unchanged(reading.rig.truck, scene.rig.truck) || !unchanged(reading.rig.trailer, scene.rig.trailer) ||
+                if (!samePose(reading.rig.truck, scene.rig.truck) || !samePose(reading.rig.trailer, scene.rig.trailer) ||
                     !local->matches(reading.target)) return stop("TARGET_CHANGED");
                 if (!active.reply || captured <= reading.captured || seq <= reading.observation) return;
                 // Planning replies still require local trajectory validation.
                 if (!active.reply->proposal) return stop(active.reply->failure);
                 if (active.reply->proposal->kind == astra::Kind::hold) return stop("ASTRA_STOP");
-                if (active.reply->proposal->kind == astra::Kind::moreViews) return stop("VIEW_LOST");
+                if (active.reply->proposal->kind == astra::Kind::moreViews) {
+                    if (!nextView || active.viewChange) return stop("ASTRA_VIEW_UNAVAILABLE");
+                    changeView(frame, obs, nextView);
+                    return;
+                }
+                const auto& modelEvidence = active.reply->proposal->evidence;
+                if (!modelEvidence.confirms(*local)) return stop("TARGET_CHANGED");
+                if (!modelEvidence.hazardsAgreeWith(scene)) return stop("ASTRA_EVIDENCE");
                 return stop("ASTRA_UNVERIFIED");
             }
             const auto& v = scene.vehicle;

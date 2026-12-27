@@ -5,6 +5,14 @@
 
 namespace dp::astra {
 using Transport = std::function<std::string(std::string)>;
+inline constexpr std::wstring_view planningFields =
+    L"masked_image,version,units,frame,reference,target_id,target,view,frame_delay_us,marker,"
+    L"truck,trailer,articulation_rad,speed_mps,axle_rad,yard,obstacles,unknown,limits,arrival,error,missing,remaining_s,previous,"
+    L"marker.corners,marker.front_rad,limits.wheelbase_m,limits.hitch_m,limits.drawbar_m,limits.max_steer_rad,"
+    L"limits.steer_rate_rad_s,limits.recoverable_rad,limits.hard_rad,limits.margin_m,limits.stop_m,limits.bodies,"
+    L"arrival.longitudinal_m,arrival.lateral_m,arrival.heading_rad,arrival.articulation_rad,error.position_m,error.heading_rad,"
+    L"previous.result,previous.actual,previous.expected,previous.action,previous.reason,previous.conflict_m,"
+    L"previous.shortfall_m,previous.required_m,previous.available_m,previous.missing";
 Transport openAI();
 struct Target {
     std::array<cv::Point2d, 6> corners;
@@ -46,6 +54,8 @@ struct Evidence {
     std::optional<double> front;
     bool conflict{};
     std::vector<cv::Rect2d> obstacles, unknown;
+    bool confirms(const Target&) const;
+    bool hazardsAgreeWith(const Scene&) const;
 };
 struct Proposal {
     Kind kind;
