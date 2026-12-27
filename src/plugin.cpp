@@ -119,6 +119,27 @@ SCSAPI_VOID activation(scs_u8_t enabled, scs_context_t) {
     if (!enabled) resetInput({.inactive = true});
 }
 
+// A separate callback keeps the settings check out of the driving path,
+// even when the game polls the device before telemetry is initialized.
+struct InputCheck {
+    unsigned index{};
+    scs_log_t firstBatch{};
+} inputCheck;
+
+SCSAPI_RESULT neutralEvent(scs_input_event_t* event, scs_u32_t flags, scs_context_t) {
+    if (flags & (SCS_INPUT_EVENT_CALLBACK_FLAG_first_after_activation | SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame))
+        inputCheck.index = 0;
+    if (inputCheck.index >= 6) return SCS_RESULT_not_found;
+    event->input_index = inputCheck.index++;
+    if (event->input_index < 3) event->value_float.value = 0;
+    else event->value_bool.value = 0;
+    if (inputCheck.index == 6 && inputCheck.firstBatch) {
+        inputCheck.firstBatch(SCS_LOG_TYPE_message, "DockPilot INPUT_CHECK six neutral inputs polled");
+        inputCheck.firstBatch = nullptr;
+    }
+    return SCS_RESULT_ok;
+}
+
 SCSAPI_RESULT inputEvent(scs_input_event_t* event, scs_u32_t flags, scs_context_t) {
     if (flags & SCS_INPUT_EVENT_CALLBACK_FLAG_first_after_activation) resetInput({.inactive = true});
     bool first = flags & SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame;
@@ -411,6 +432,11 @@ SCSAPI_RESULT scs_input_init(scs_u32_t version, const scs_input_init_params_t* b
     if (std::string_view(params->common.game_id) != SCS_GAME_ID_EUT2) return SCS_RESULT_unsupported;
     const bool exercise = enabled(L"DOCKPILOT_TEST_DRIVE");
     const bool parking = enabled(L"DOCKPILOT_PARKING");
+    const bool check = enabled(L"DOCKPILOT_INPUT_CHECK");
+    if (check && (exercise || parking)) {
+        params->common.log(SCS_LOG_TYPE_error, "DockPilot INPUT_CHECK conflicts with driving mode");
+        return SCS_RESULT_invalid_parameter;
+    }
     trial = {};
     try {
         const auto path = dataRoot() / "trial.txt";
@@ -419,7 +445,7 @@ SCSAPI_RESULT scs_input_init(scs_u32_t version, const scs_input_init_params_t* b
             std::ifstream input(path);
             std::string tag, extra;
             auto& p = trial;
-            if (exercise || parking || age < decltype(age)::zero() || age > std::chrono::minutes(5) ||
+            if (check || exercise || parking || age < decltype(age)::zero() || age > std::chrono::minutes(5) ||
                 !(input >> tag >> p.batch >> p.test >> p.start >> p.kg >> p.x >> p.z >> p.turns >>
                   p.radius >> p.reserve >> p.speed >> p.steering >> p.articulation >> p.fps >> p.first >> p.review) ||
                 tag != "M4" || !p.valid() || input >> extra) {
@@ -429,7 +455,8 @@ SCSAPI_RESULT scs_input_init(scs_u32_t version, const scs_input_init_params_t* b
             }
         }
     } catch (...) { return SCS_RESULT_invalid_parameter; }
-    if (exercise || parking || trial.batch) {
+    const bool driving = exercise || parking || trial.batch;
+    if (driving) {
         keyboard = {};
         binding = !(exercise && parking) && keyboard.configure(parking);
         if (active) active->exchange.binding(*binding, trial);
@@ -437,6 +464,8 @@ SCSAPI_RESULT scs_input_init(scs_u32_t version, const scs_input_init_params_t* b
             params->common.log(SCS_LOG_TYPE_error, "DockPilot INVALID_BINDINGS");
             return SCS_RESULT_invalid_parameter;
         }
+    }
+    if (check || driving) {
         static constexpr scs_input_device_input_t inputs[]{
             {"steering", "Steering", SCS_VALUE_TYPE_float},
             {"throttle", "Throttle", SCS_VALUE_TYPE_float},
@@ -448,13 +477,16 @@ SCSAPI_RESULT scs_input_init(scs_u32_t version, const scs_input_init_params_t* b
             {"view2", "Camera 2", SCS_VALUE_TYPE_bool}
         };
         const scs_input_device_t device{"dockpilot", "DockPilot", SCS_INPUT_DEVICE_TYPE_generic,
-            parking ? 8u : 6u, inputs, nullptr, activation, inputEvent};
+            parking ? 8u : 6u, inputs, nullptr, activation, check ? neutralEvent : inputEvent};
+        if (check) inputCheck = {0, params->common.log};
         parkingMode = parking;
         auto result = params->register_device(&device);
         if (result != SCS_RESULT_ok) {
+            inputCheck = {};
             parkingMode = false;
             return result;
         }
+        if (check) params->common.log(SCS_LOG_TYPE_message, "DockPilot INPUT_CHECK registered (neutral only)");
         if (active && parking) active->showDisplay = true;
     }
     initialized = true;
@@ -463,6 +495,7 @@ SCSAPI_RESULT scs_input_init(scs_u32_t version, const scs_input_init_params_t* b
 
 SCSAPI_VOID scs_input_shutdown() {
     resetInput({.inactive = true});
+    inputCheck = {};
     binding.reset();
     trial = {};
     parkingMode = false;

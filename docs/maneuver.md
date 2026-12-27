@@ -2,6 +2,35 @@
 
 [仿真入口](../tests/simulation.cpp)从一次启动键请求开始。人工场地和车组由测试注入，Guard 审核授权、换挡、制动及轴输出。仿真根据这些输出独立积分运动，将下一帧实测值送回控制器。运行 `ctest --test-dir build/vs -C Release --output-on-failure -R "simulation|guard|world|course|export"`。几何到位仅用于测试运动，不能替代游戏停靠认可。仿真没有画面、实车阻力、轮胎侧滑、真实输入响应或载重标定证据。
 
+## 里昂最后一段倒车仿真
+
+在构建后运行以下命令导出每 20 ms 一行的轨迹。位置单位为米，航向单位为弧度，牵引车取后轴中心，挂车取 SDK 参考点。坐标原点与[里昂初标](lyon-survey.md)相同。
+
+```powershell
+& ./build/vs/Release/simulation_test.exe lyon | Set-Content ./build/vs/lyon.csv -Encoding Ascii
+if ($LASTEXITCODE) { throw 'Lyon simulation failed' }
+```
+
+用手动录制 `12258056496` 的 #3076 和 #4099 提供倒车起点与停靠参考位姿，轴距、鞍座和挂接点来自 [ADR 0012](adr/0012-lyon-tradeaux-steerable-trailer.md)。其余车身包络、末轴响应、初始轮角、制动和空场沿用合成测试。控制器自行规划、换挡、跟踪和驻车，未使用手动驾驶指令。常规 simulation 用例另测镜像起点。
+
+倒车搜索在最后 5 m 逐渐从跟随曲线所需的铰接角转为偏好车组回直。净空、停距和终点容差保持不变。此例停车铰接角绝对值由约 23.5° 降至 2.6°。这只验证最后一段运动，未覆盖真实货场的障碍、停车框识别、游戏停靠认可或更早的换向。
+
+## 里昂多起点与换向仿真
+
+用 `simulation_lyon` 复测同一手动录制中的 8 个停稳起点、8 个镜像起点，并对 #195、#1165 各测试 6 个独立扰动。每次只改变一项，挂车参考点沿两个坐标轴分别偏移 ±0.1 m，或车组整体航向偏转 ±0.01 rad。另用一道横贯场地的墙隔开 #195 和目标，要求车辆保持静止、不加油、不换挡，最终确认驻车并释放输入。
+
+```powershell
+ctest --test-dir build/vs -C Release -R '^simulation_lyon$' --output-on-failure
+& ./build/vs/Release/simulation_test.exe lyon-approach | Set-Content ./build/vs/approach.csv -Encoding Ascii
+if ($LASTEXITCODE) { throw 'Lyon approach simulation failed' }
+```
+
+导出仅含 8 个原始起点。按 `observation` 分组，每步 20 ms，以空挡静止开始。记录挡位、制动、油门、计划编号、铰接角、模拟余量、位姿、车速和驻车反馈。模拟余量为当前合成包络到场界的净空下界减去模型要求的停车距离。#195 先前进再倒车，#1165 先倒车、前拉后再倒车。每次换向必须停稳并经过空挡。终点按模型参考点核对几何容差，并另行检查驻车和输出清零。
+
+第四阶段搜索为可转向末轴车组增加前拉引导。横向偏离较大时引导牵引车横穿场地，接近车位轴线时提前回直。分支继续增大铰接角且预测末轴需求加角度容差超过模型上限时，剪去该前进分支。初始大角度仍可向回直方向运动。前三阶段、搜索预算和全程扫掠检查不变。
+
+测试场地为 124 × 90 m 的合成空场，未载入真实货场地图。8 个起点来自同一次手动任务，扰动用于回归，不能计入独立任务或实机通过率。#4099 仅提供目标参考位姿，仿真不检查游戏画面中的停靠认可。
+
 ## 后台接入
 
 生成与读取[离线预计算数据](precompute.md)后，把已加载的 Search 移入 `Maneuver(response, std::move(search))`。传入版本应唯一标识该构建、货场与车组。载重与动态占用仍随观测更新。

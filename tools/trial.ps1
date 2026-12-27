@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory)][ValidateSet('Verify','Start','Capture','Stop','Prepare','Standby')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Verify','Bindings','Start','Capture','Stop','Prepare','Standby')][string]$Action,
     [string]$Game, [string]$Profiles, [datetime]$Saved,
     [string]$GameLog = (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Euro Truck Simulator 2/game.log.txt'),
     [string]$Bin = "$PSScriptRoot/../build/vs/Release",
@@ -37,18 +37,6 @@ if ($Action -eq 'Stop') {
     }
     return
 }
-if (!$Game) { throw 'Specify the ETS2 installation directory' }
-$exe = Join-Path $Game 'bin/win_x64/eurotrucks2.exe'
-$plugins = Join-Path $Game 'bin/win_x64/plugins'
-foreach ($file in 'dockpilot.dll','dockpilot-core.exe','opencv_world4120.dll') {
-    if ((Get-FileHash -LiteralPath "$plugins/$file").Hash -ne (Get-FileHash -LiteralPath "$Bin/$file").Hash) {
-        throw "VERSION_MISMATCH $file"
-    }
-}
-if ((Get-PSDrive -Name (Get-Item $env:LOCALAPPDATA).PSDrive.Name).Free -lt 2GB) { throw 'LOW_DISK' }
-New-Item -ItemType Directory -Force -Path $root | Out-Null
-$gameProcess = @(Get-Process -Name eurotrucks2 -ErrorAction Ignore)
-if ($gameProcess.Count -gt 1 -or ($gameProcess -and $gameProcess[0].Path -ne $exe)) { throw 'AMBIGUOUS_GAME' }
 function Confirm-Bindings($slot) {
     $profile = $slot.Split('/')[0]
     $controls = Join-Path (Split-Path $GameLog) "steam_profiles/$profile/controls.sii"
@@ -65,6 +53,24 @@ function Confirm-Bindings($slot) {
         }
     }
 }
+if ($Action -eq 'Bindings') {
+    $slot = Get-TestSlot
+    Confirm-Bindings $slot
+    [pscustomobject]@{slot=$slot.Split('/')[-1];bindings='FILE_CHECK_PASSED'}
+    return
+}
+if (!$Game) { throw 'Specify the ETS2 installation directory' }
+$exe = Join-Path $Game 'bin/win_x64/eurotrucks2.exe'
+$plugins = Join-Path $Game 'bin/win_x64/plugins'
+foreach ($file in 'dockpilot.dll','dockpilot-core.exe','opencv_world4120.dll') {
+    if ((Get-FileHash -LiteralPath "$plugins/$file").Hash -ne (Get-FileHash -LiteralPath "$Bin/$file").Hash) {
+        throw "VERSION_MISMATCH $file"
+    }
+}
+if ((Get-PSDrive -Name (Get-Item $env:LOCALAPPDATA).PSDrive.Name).Free -lt 2GB) { throw 'LOW_DISK' }
+New-Item -ItemType Directory -Force -Path $root | Out-Null
+$gameProcess = @(Get-Process -Name eurotrucks2 -ErrorAction Ignore)
+if ($gameProcess.Count -gt 1 -or ($gameProcess -and $gameProcess[0].Path -ne $exe)) { throw 'AMBIGUOUS_GAME' }
 if ($Action -eq 'Prepare') {
     if ($gameProcess -or !$Confirmed -or !$Plan) { throw 'Require exit, explicit confirmation and plan' }
     $slot = Get-TestSlot

@@ -816,10 +816,43 @@ int main(int argc, char** argv) try {
         SetEnvironmentVariableA(name, nullptr);
     CHECK(SetEnvironmentVariableW(L"DOCKPILOT_TEST_DRIVE", L"0"));
     CHECK(SetEnvironmentVariableW(L"DOCKPILOT_PARKING", L"0"));
+    CHECK(SetEnvironmentVariableW(L"DOCKPILOT_INPUT_CHECK", L"0"));
     CHECK(inputInit(SCS_INPUT_VERSION_CURRENT, &input) == SCS_RESULT_ok);
     CHECK(!device.input_count);
     inputShutdown();
     if (scenario == "bindings") {
+        CHECK(SetEnvironmentVariableW(L"DOCKPILOT_INPUT_CHECK", L"1"));
+        for (auto mode : {L"DOCKPILOT_TEST_DRIVE", L"DOCKPILOT_PARKING"}) {
+            CHECK(SetEnvironmentVariableW(mode, L"1"));
+            CHECK(inputInit(SCS_INPUT_VERSION_CURRENT, &input) == SCS_RESULT_invalid_parameter);
+            CHECK(!device.input_count);
+            CHECK(SetEnvironmentVariableW(mode, L"0"));
+        }
+        fs::create_directories(root / "DockPilot");
+        auto plan = root / "DockPilot" / "trial.txt";
+        std::ofstream(plan) << "M4 7 1 1 5428.5 -22408 25932 -.25 5 1 .3 .12 .2 15 1 0";
+        CHECK(inputInit(SCS_INPUT_VERSION_CURRENT, &input) == SCS_RESULT_invalid_parameter);
+        CHECK(!device.input_count);
+        fs::remove(plan);
+        CHECK(inputInit(SCS_INPUT_VERSION_CURRENT, &input) == SCS_RESULT_ok);
+        CHECK(device.input_count == 6);
+        scs_input_event_t event{};
+        for (unsigned i = 0; i < 2; ++i) {
+            event.value_float.value = 1;
+            CHECK(device.input_event_callback(&event, i ? 0 : SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame,
+                                              device.callback_context) == SCS_RESULT_ok);
+            CHECK(event.input_index == i && event.value_float.value == 0);
+        }
+        CHECK(messages.find("six neutral inputs") == std::string::npos);
+        device.input_active_callback(0, device.callback_context);
+        device.input_active_callback(1, device.callback_context);
+        CHECK(poll() == dp::Output{});
+        CHECK(poll() == dp::Output{});
+        CHECK(messages.find("six neutral inputs") != std::string::npos);
+        CHECK(messages.find("six neutral inputs") == messages.rfind("six neutral inputs"));
+        inputShutdown();
+        device = {};
+        CHECK(SetEnvironmentVariableW(L"DOCKPILOT_INPUT_CHECK", L"0"));
         CHECK(SetEnvironmentVariableW(L"DOCKPILOT_TEST_DRIVE", L"1"));
         for (auto invalid : {L"", L"221", L"83", L"65", L"160", L"999", L"91,92", L"bad"}) {
             CHECK(SetEnvironmentVariableW(L"DOCKPILOT_START_KEY", invalid));

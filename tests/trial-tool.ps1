@@ -31,6 +31,16 @@ foreach ($file in 'dockpilot.dll','dockpilot-core.exe','opencv_world4120.dll') {
 function Set-Trial {
     & $tool Prepare -Bin $Bin -Game $dir -Profiles "$dir/profiles" -GameLog "$dir/game.log.txt" -Saved '2026-12-20 13:53:35' -Confirmed -Plan "$dir/plan"
 }
+function Read-Bindings {
+    & $tool Bindings -Profiles "$dir/profiles" -GameLog "$dir/game.log.txt" -Saved '2026-12-20 13:53:35'
+}
+$device.Replace('joy2.up?0','mouse.button_right?0') | Set-Content "$profile/controls.sii"
+try { Read-Bindings; throw 'Missed lost shift up' } catch { if ($_ -notmatch 'UNVERIFIED_BINDINGS up') { throw } }
+$device | Set-Content "$profile/controls.sii"
+$check = Read-Bindings
+if ($check.slot -ne '6' -or $check.bindings -ne 'FILE_CHECK_PASSED' -or (Test-Path "$dir/DockPilot")) {
+    throw 'Invalid offline binding check or unexpected files'
+}
 $device.Replace('mix parkingbrake','mix quickpark') | Set-Content "$profile/controls.sii"
 try { Set-Trial; throw 'Bound to skip parking' } catch { if ($_ -notmatch 'UNVERIFIED_BINDINGS') { throw } }
 $device | Set-Content "$profile/controls.sii"

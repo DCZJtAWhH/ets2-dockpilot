@@ -62,8 +62,10 @@ class Search {
         const double x = std::max(3., e.x);
         const double beta = std::atan(scene.vehicle.drawbar * (4 * e.angle - 6 * e.y / x) / x);
         const double heading = std::atan2(e.y, x);
+        // Near the dock restore the same straightening weight as on a forward pull.
+        const double blend = std::min(1., distance / 5);
         return distance + 4 * std::abs(e.y) + 10 * std::abs(e.angle - heading) +
-            2 * std::min(1., distance / 5) * std::abs(rig.articulation - beta);
+            2 * blend * std::abs(rig.articulation - beta) + 6 * (1 - blend) * std::abs(rig.articulation);
     }
 
     double fieldPenalty(Pose truck, Pose target) const {
@@ -205,9 +207,31 @@ class Search {
         return std::tuple{-reserve, seconds, route.segments.size(), variation};
     }
 
+    // In the wide search, point the tractor across the yard first. Within
+    // two drawbar lengths of the bay axis, look ahead along that axis so
+    // the trailer can straighten before the next reversal.
+    static double pullEstimate(const Scene& scene, const Rig& rig, double lateralWeight) {
+        const auto cab = poseError(rig.truck, scene.target);
+        const auto trailer = poseError(rig.trailer, scene.target);
+        const double length = scene.vehicle.drawbar;
+        const double dx = 3 * length - cab.x;
+        const double along = std::atan2(-cab.y, std::max(2 * length, dx));
+        const double across = std::atan2(-cab.y, -length - cab.x);
+        const double blend = std::clamp(std::abs(cab.y) / length - 2., 0., 1.);
+        const double heading = std::lerp(along, across, blend);
+        return 2 * std::max(0., cab.x - length) + lateralWeight * std::hypot(std::max(0., dx), cab.y) +
+            length * (5 * std::abs(wrap(cab.angle - heading)) + 2 * std::abs(trailer.angle) +
+                      std::abs(rig.articulation));
+    }
+
     Route expand(Stage stage, double initialSteer, unsigned maxNodes) const {
         const auto& scene = stage.scene;
         auto& stats = stage.stats;
+        const bool widePull = stats.stage == 4 && scene.vehicle.axle.has_value();
+        // Far off the centreline, prioritize crossing the yard over closing
+        // the remaining longitudinal distance. Keep stages 1-3 unchanged.
+        const double lateralWeight = widePull ? std::lerp(7., 10., std::clamp(
+            std::abs(poseError(scene.rig.trailer, scene.target).y) / scene.vehicle.drawbar - 2., 0., 1.)) : 0.;
         std::vector<Node> nodes{{scene.rig, 0, initialSteer, 0., clearance(scene, scene.rig), 0, 0, 0}};
         std::map<decltype(key(nodes.front())), double> costs;
         using Entry = std::pair<double, size_t>;
@@ -258,13 +282,26 @@ class Search {
                     }
                     n.cost += n.count * step + 2.5 * shift + .5 * std::abs(n.steer - from.steer) +
                         .1 * std::abs(action.curvature);
+                    if (widePull && direction > 0) {
+                        // Leave room for wheel response error on a long pull. A folded
+                        // start must still be able to unwind towards the model range.
+                        const auto& axle = *scene.vehicle.axle;
+                        const double demand = std::abs(axle.forwardGain * n.rig.articulation);
+                        if (demand + axle.angleTolerance > axle.maxAngle &&
+                            std::abs(n.rig.articulation) >= std::abs(from.rig.articulation)) {
+                            ++stats.pruned;
+                            continue;
+                        }
+                    }
                     auto [it, added] = costs.try_emplace(key(n), n.cost);
                     if (!added && it->second <= n.cost) {
                         ++stats.pruned;
                         continue;
                     }
                     it->second = n.cost;
-                    auto score = n.cost + 2 * estimate(scene, n) + fieldPenalty(n.rig.truck, scene.target);
+                    const double remaining = widePull && direction > 0
+                        ? pullEstimate(scene, n.rig, lateralWeight) : 2 * estimate(scene, n);
+                    auto score = n.cost + remaining + fieldPenalty(n.rig.truck, scene.target);
                     // After the first two stages have failed, favour branches
                     // with a cusp over retrying the same single direction.
                     if (stats.stage >= 3 && n.shifts) score -= scene.vehicle.drawbar;

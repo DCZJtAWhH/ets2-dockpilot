@@ -76,7 +76,8 @@ struct Attempt {
             (2 * t.accelerator - .35 * std::abs(t.speedMps) - deceleration * t.serviceBrake) * dt);
         t.speedMps = stuck ? 0 : t.engineGear * speedAlong;
         CHECK(speedAlong <= 5. / 3.6);
-        if (std::hypot(scene.rig.trailer.x, scene.rig.trailer.y) < 1. && t.speedMps < 0)
+        if (std::hypot(scene.rig.trailer.x - scene.target.x, scene.rig.trailer.y - scene.target.y) < 1. &&
+            t.speedMps < 0)
             CHECK(speedAlong <= 1. / 3.6);
         auto& rig = scene.rig;
         auto& v = scene.vehicle;
@@ -116,6 +117,8 @@ struct Attempt {
 
 #include "placements.hpp"
 
+#include "lyon.hpp"
+
 void refinementFeedback(bool overshoot) {
     Attempt a;
     a.place({.48, 0, 0}, 0);
@@ -145,6 +148,20 @@ void refinementFeedback(bool overshoot) {
 }
 
 int main(int argc, char** argv) try {
+    if (argc == 2 && (std::string_view(argv[1]) == "lyon-approach" ||
+                      std::string_view(argv[1]) == "lyon-regression")) {
+        lyonApproaches(std::string_view(argv[1]) == "lyon-approach");
+        return 0;
+    }
+    if (argc == 1) {
+        lyonRun(lyonStarts.back(), 1., false);
+        lyonRun(lyonStarts.back(), -1., false);
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "lyon") {
+        std::cout << lyonColumns;
+        lyonRun(lyonStarts.back(), 1., true);
+        return 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "superseded") {
         const bool replan = argc > 2 && std::string_view(argv[2]) == "replan";
         const bool drift = argc > 2 && std::string_view(argv[2]) == "recovery";
