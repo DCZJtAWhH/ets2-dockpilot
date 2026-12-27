@@ -44,6 +44,25 @@ class PlanningProtocol(unittest.TestCase):
             with self.subTest(name=name):
                 self.check_reply(SAMPLES["replies"][name], expected)
 
+    def test_local_arrival_calibration_controls_serialization_and_endpoint_rejection(self):
+        limits = {"longitudinal_m": .12, "lateral_m": .09, "heading_rad": .03, "articulation_rad": .24}
+        request = dict(SAMPLES["request"], arrival=limits)
+        if self.native:
+            print(json.dumps({"request": "initial", "strict_arrival": True}), file=self.native.stdin, flush=True)
+            self.assertEqual(json.loads(self.native.stdout.readline()), request)
+
+        full = SAMPLES["replies"]["reverse"]
+        for field, value in (("x_m", .15), ("y_m", .13), ("heading_rad", .036), ("articulation_rad", .3)):
+            with self.subTest(field=field):
+                answer = dict(full, actions=[dict(full["actions"][0], **{field: value})])
+                raw = json.dumps(answer)
+                self.assertEqual(astra_plan.review(SAMPLES["request"], raw), "full")
+                self.assertEqual(astra_plan.review(request, raw), "ASTRA_ENDPOINT")
+                if self.native:
+                    print(json.dumps({"stream": completed(raw), "strict_arrival": True}),
+                          file=self.native.stdin, flush=True)
+                    self.assertEqual(self.native.stdout.readline().strip(), "ASTRA_ENDPOINT")
+
     def test_read_only_transport_can_only_omit_the_target_for_stopped_replies(self):
         for name, expected in (("blind", "more_views"), ("blocked", "hold")):
             reply = dict(SAMPLES["replies"][name])

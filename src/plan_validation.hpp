@@ -200,7 +200,7 @@ inline std::optional<PlanRejection> checkRoute(ValidatedPlan& plan, const Scene&
     }
     const auto& stop = route.segments.back().knots.back();
     const auto finalAction = static_cast<unsigned>(plan.actions.size());
-    if (plan.kind == Kind::full && !atTarget(stop.rig, scene.target))
+    if (plan.kind == Kind::full && !atTarget(stop.rig, scene.target, v.arrival))
         return PlanRejection{RejectPlan::target, finalAction};
     if (plan.kind == Kind::stage && !hasAdjustmentSpace(scene, stop, age))
         return PlanRejection{RejectPlan::stageSpace, finalAction};

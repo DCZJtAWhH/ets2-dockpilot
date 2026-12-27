@@ -234,7 +234,7 @@ class Maneuver {
             gear = leg.direction;
         }
         if (stage ? !hasAdjustmentSpace(tick.scene, suffix.back().knots.back(), tick.age)
-                  : !atTarget(rig, tick.scene.target)) return false;
+                  : !atTarget(rig, tick.scene.target, v.arrival)) return false;
         const double attemptSeconds = double(tick.t.captured - tick.hold.authorization) / 1e6 + tick.age +
             std::chrono::duration<double>(Clock::now() - tick.started).count();
         if (!(seconds + attemptSeconds < double(timeLimit) / 1e6)) return false;
@@ -265,7 +265,8 @@ class Maneuver {
                 if (!atActionStop(tick.scene, tick.scene.rig, prescribed[segment]))
                     return recover(tick, "DEVIATION");
                 if (segment + 1 == route.segments.size()) {
-                    if (!stage && !atTarget(tick.scene.rig, tick.scene.target)) return recover(tick, "DEVIATION");
+                    if (!stage && !atTarget(tick.scene.rig, tick.scene.target, tick.scene.vehicle.arrival))
+                        return recover(tick, "DEVIATION");
                     Decision stopped{tick.hold, stage ? "STAGE_REACHED" : "ALIGNED"};
                     stopped.replan = stage;
                     stopped.action = prescribed[segment];
@@ -276,7 +277,7 @@ class Maneuver {
                 startSegment();
                 return {tick.hold};
             }
-            if (atTarget(tick.scene.rig, tick.scene.target)) return tick.finish("ALIGNED");
+            if (atTarget(tick.scene.rig, tick.scene.target, tick.scene.vehicle.arrival)) return tick.finish("ALIGNED");
             if (segment + 1 == route.segments.size()) return recover(tick, "DEVIATION");
             ++segment;
             startSegment();
@@ -331,7 +332,7 @@ class Maneuver {
 
         if (prescribed.empty() && (route.segments.empty() || (blocked && !prepared))) {
             if (!tick.stopped()) return brake(tick, "UNCONFIRMED");
-            if (atTarget(scene.rig, scene.target)) return tick.finish("ALIGNED");
+            if (atTarget(scene.rig, scene.target, scene.vehicle.arrival)) return tick.finish("ALIGNED");
             return makePlan(tick, remaining, waitRemaining);
         }
         if (!prescribed.empty() && blocked) {
@@ -377,11 +378,11 @@ public:
     bool refine(const Scene& scene, const Telemetry& t, Id observation, Decision& result) {
         const auto error = poseError(scene.rig.trailer, scene.target);
         const double length = std::abs(error.x);
-        if (scene.reason != "clear" || !atTarget(scene.rig, scene.target) || length < .08 ||
+        if (scene.reason != "clear" || !atTarget(scene.rig, scene.target, scene.vehicle.arrival) || length < .08 ||
             std::abs(error.y) > .10 || std::abs(error.angle) > .03 ||
             std::abs(t.speedMps) > .02 || std::abs(t.steer) > .02) return false;
         auto end = advanceRig(scene.vehicle, scene.rig, -error.x, 0);
-        if (!atTarget(end, scene.target)) return false;
+        if (!atTarget(end, scene.target, scene.vehicle.arrival)) return false;
         startPlan(observation, t, scene);
         elapsed = 0;
         prepared = true;

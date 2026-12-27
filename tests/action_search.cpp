@@ -195,6 +195,9 @@ void cacheIdentity() {
     changed = scene;
     changed.vehicle.axle->effectiveRatio = .4;
     CHECK(!load(changed));
+    changed = scene;
+    changed.vehicle.arrival.actionArticulationRadians = .03;
+    CHECK(!load(changed));
 }
 
 int main() try {

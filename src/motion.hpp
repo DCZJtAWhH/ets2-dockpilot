@@ -33,22 +33,20 @@ inline Pose poseError(Pose actual, Pose reference) {
     return {c * dx + s * dy, c * dy - s * dx, wrap(actual.angle - reference.angle)};
 }
 
-struct Arrival {
-    static constexpr double longitudinal = .23, lateral = .22, heading = .045, articulation = .48;
-    static constexpr double actionArticulationError = .06;
-};
+inline bool withinArrivalPose(Pose error, const Arrival& arrival) {
+    return std::abs(error.x) <= arrival.longitudinalMetres && std::abs(error.y) <= arrival.lateralMetres &&
+        std::abs(error.angle) <= arrival.headingRadians;
+}
 
-inline bool atTarget(const Rig& rig, Pose target) {
-    auto e = poseError(rig.trailer, target);
-    return std::abs(e.x) <= Arrival::longitudinal && std::abs(e.y) <= Arrival::lateral &&
-        std::abs(e.angle) <= Arrival::heading && std::abs(rig.articulation) < Arrival::articulation;
+inline bool atTarget(const Rig& rig, Pose target, const Arrival& arrival = {}) {
+    return withinArrivalPose(poseError(rig.trailer, target), arrival) &&
+        std::abs(rig.articulation) < arrival.finalArticulationRadians;
 }
 
 inline bool atActionStop(const Scene& scene, const Rig& rig, const ParkingAction& action) {
-    const auto e = poseError(trailerSdkPose(scene, rig.trailer), action.trailer);
-    return std::abs(e.x) <= Arrival::longitudinal && std::abs(e.y) <= Arrival::lateral &&
-        std::abs(e.angle) <= Arrival::heading &&
-        std::abs(wrap(rig.articulation - action.articulation)) <= Arrival::actionArticulationError;
+    const auto& arrival = scene.vehicle.arrival;
+    return withinArrivalPose(poseError(trailerSdkPose(scene, rig.trailer), action.trailer), arrival) &&
+        std::abs(wrap(rig.articulation - action.articulation)) <= arrival.actionArticulationRadians;
 }
 
 struct AxleStep {

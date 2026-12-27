@@ -76,6 +76,8 @@ int main() try {
             continue;
         }
         const bool sdkOffset = row.GetNamedBoolean(L"sdk_offset", false);
+        scene.vehicle.arrival = row.GetNamedBoolean(L"strict_arrival", false)
+            ? Arrival{.12, .09, .03, .24, .02} : Arrival{};
         scene.trailerSdkToModel = sdkOffset ? -5 : 0;
         scene.rig.trailer.angle = angle + (sdkOffset ? std::atan2(.6, .8) : 0);
         if (row.HasKey(L"request")) {

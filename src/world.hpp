@@ -37,12 +37,30 @@ struct AxleResponse {
         return std::abs(measured) <= maxAngle;
     }
 };
+struct Arrival {
+    static constexpr double longitudinal = .23, lateral = .22, heading = .045, articulation = .48;
+    static constexpr double actionArticulationError = .06;
+
+    double longitudinalMetres{longitudinal}, lateralMetres{lateral}, headingRadians{heading};
+    double finalArticulationRadians{articulation}, actionArticulationRadians{actionArticulationError};
+
+    bool operator==(const Arrival&) const = default;
+
+    bool valid() const {
+        return longitudinalMetres > 0 && longitudinalMetres <= longitudinal &&
+               lateralMetres > 0 && lateralMetres <= lateral &&
+               headingRadians > 0 && headingRadians <= heading &&
+               finalArticulationRadians > 0 && finalArticulationRadians <= articulation &&
+               actionArticulationRadians > 0 && actionArticulationRadians <= actionArticulationError;
+    }
+};
 struct Vehicle {
     double wheelbase{}, hitch{}, drawbar{}, maxSteer{}, steerRate{}, lag{}, creep{}, recoverable{}, hard{}, margin{};
     std::vector<Body> bodies;
     double stopMetres{}, stopSeconds{};
     double commandWindowSeconds{};
     std::optional<AxleResponse> axle{};
+    Arrival arrival{};
     bool operator==(const Vehicle&) const = default;
 
     // Motion expires relative to capture, so processing time is already
@@ -374,11 +392,20 @@ public:
             tag.clear();
             input >> tag;
         }
-        if (!tag.empty()) {
-            require(tag == "VIEW2");
+        if (tag == "VIEW2") {
             cv::Size resolution;
             readView(additional, resolution);
-            require(additional.id != primary.id && resolution == size && (input >> std::ws).eof());
+            require(additional.id != primary.id && resolution == size);
+            tag.clear();
+            input >> tag;
+        }
+        if (!tag.empty()) {
+            require(tag == "ARRIVAL1");
+            auto& a = v.arrival;
+            read(a.longitudinalMetres, a.lateralMetres, a.headingRadians, a.finalArticulationRadians,
+                 a.actionArticulationRadians);
+            require(a.valid());
+            if (input >> tag || !input.eof()) throw std::invalid_argument("invalid world calibration");
         }
     }
 

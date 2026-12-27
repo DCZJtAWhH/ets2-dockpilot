@@ -77,6 +77,19 @@ struct Attempt {
 }
 
 int main() try {
+    // The local world calibration can specify tighter arrival tolerances.
+    Attempt calibrated(std::string(survey) + "ARRIVAL1 .12 .09 .03 .24 .02");
+    const auto tuned = calibrated.next(telemetry(10000), picture(10000));
+    CHECK((tuned.targetId == 1 && tuned.vehicle.arrival == Arrival{.12, .09, .03, .24, .02}));
+    for (auto tail : {"ARRIVAL1 0 .09 .03 .24 .02", "ARRIVAL1 .24 .09 .03 .24 .02",
+                      "ARRIVAL1 .12 .09 .03 .49 .02", "ARRIVAL1 .12 .09 .03 .24 .07",
+                      "ARRIVAL1 .12 .09 nan .24 .02", "ARRIVAL1 .12 .09 .03 .24",
+                      "ARRIVAL1 .12 .09 .03 .24 .02 ARRIVAL1 .12 .09 .03 .24 .02"}) {
+        bool refused{};
+        try { Attempt bad(std::string(survey) + tail); }
+        catch (const std::invalid_argument&) { refused = true; }
+        CHECK(refused);
+    }
     // An offline axle calibration must use the pin and measured wheel angles,
     // even when the static fixed-axle helper cannot supply a drawbar.
     auto steerable = telemetry(10000);
@@ -271,14 +284,17 @@ int main() try {
     // different pixels, and view 1's projection may not be used on that frame.
     view.image(cv::Rect(0, 0, 8, 8)).setTo(cv::Scalar::all(100));
     CHECK(Attempt().next(telemetry(10000), view).targetId == 0);
-    Attempt twoViews(std::string(survey) + R"(VIEW2 2 400 300
+    const auto twoViewCalibration = std::string(survey) + R"(VIEW2 2 400 300
 20 20 -18 13
 380 100 18 13
 380 200 18 -13
 20 280 -18 -13
 80 80 80 8 2
-)");
+)";
+    Attempt twoViews(twoViewCalibration);
     CHECK(twoViews.next(telemetry(10000), view).targetId == scene.targetId);
+    const auto tunedView = Attempt(twoViewCalibration + "ARRIVAL1 .12 .09 .03 .24 .02").next(telemetry(10000), view);
+    CHECK(tunedView.targetId == scene.targetId && tunedView.vehicle.arrival == tuned.vehicle.arrival);
     CHECK(twoViews.next(telemetry(10001), picture(10001)).targetId == 0); // View change
     CHECK(twoViews.next(telemetry(10002), picture(10002)).targetId == scene.targetId);
 } catch (const std::exception& e) {

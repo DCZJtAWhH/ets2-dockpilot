@@ -161,6 +161,40 @@ void releasesOnlyACompleteRefreshedRoute() {
     for (const auto& leg : verified->route.segments) CHECK(leg.knots.back().speed == 0);
 }
 
+void enforcesCalibratedArrivalAndInvalidatesARefreshedPlan() {
+    Trial trial;
+    trial.proposal.actions = {{-1, {.15, 0, 0}, 0}};
+    auto original = trial.verify();
+    CHECK(std::holds_alternative<ValidatedPlan>(original));
+
+    trial.latest.vehicle.arrival.longitudinalMetres = .1;
+    auto refreshed = recheckPlan(std::get<ValidatedPlan>(std::move(original)), trial.newest(), trial.response,
+                                 trial.now, Clock::now() + 60s);
+    CHECK(std::get<PlanRejection>(refreshed).reason == RejectPlan::identity);
+
+    trial.source.vehicle.arrival = trial.latest.vehicle.arrival;
+    auto strict = trial.verify();
+    const auto* refusal = std::get_if<PlanRejection>(&strict);
+    CHECK(refusal && refusal->reason == RejectPlan::action && refusal->action == 1);
+
+    trial.proposal.actions.front().trailer.x = 0;
+    trial.source.vehicle.arrival.longitudinalMetres = trial.latest.vehicle.arrival.longitudinalMetres = .01;
+    auto valid = trial.verify();
+    CHECK(std::holds_alternative<ValidatedPlan>(valid));
+
+    // Still the same stopped pose for freshness, but outside the tighter endpoint allowance.
+    trial.latest.rig.truck.x += .015;
+    trial.latest.rig.trailer.x += .015;
+    trial.now += 20000;
+    trial.current.sample.captured += 20000;
+    auto fresh = trial.newest();
+    ++fresh.number;
+    auto shifted = recheckPlan(std::get<ValidatedPlan>(std::move(valid)), fresh, trial.response,
+                               trial.now, Clock::now() + 60s);
+    const auto* shiftedRefusal = std::get_if<PlanRejection>(&shifted);
+    CHECK(shiftedRefusal && shiftedRefusal->reason == RejectPlan::action && shiftedRefusal->action == 1);
+}
+
 void refusesMissingChangedOrExpiredEvidence() {
     Trial trial;
     trial.current.sample.angles.valid = 16;
@@ -233,6 +267,7 @@ int main() try {
     rejectsOccupiedBayEvenWhenStageAvoidsIt();
     reservesTimeToReleaseParkingBrake();
     releasesOnlyACompleteRefreshedRoute();
+    enforcesCalibratedArrivalAndInvalidatesARefreshedPlan();
     refusesMissingChangedOrExpiredEvidence();
     refusesBlindCorridorAndInsufficientStoppingDistance();
     rejectsStageThatLeavesNoAdjustmentSpace();

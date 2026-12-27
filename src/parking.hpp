@@ -635,7 +635,7 @@ public:
             if (scene.reason != "clear" || (lyon && (active.firstMotion <= id || t.captured <= active.firstMotion)))
                 return stop("UNCONFIRMED");
             const bool parked = t.has(parkingBrake) && t.parked && std::abs(t.speedMps) <= .02;
-            if (parked && !atTarget(scene.rig, scene.target)) return stop("UNCONFIRMED");
+            if (parked && !atTarget(scene.rig, scene.target, scene.vehicle.arrival)) return stop("UNCONFIRMED");
             cancelPlanning();
             active.waitUntil = 0;
             status.phase = Phase::accepted;
