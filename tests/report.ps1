@@ -22,7 +22,7 @@ if ($report.groups.Count -ne 1 -or $group.attempts -ne 1 -or $group.rejected -ne
     throw 'real rejected attempt was lost, duplicated or misclassified'
 }
 
-function Write-Attempt([int]$Id, $Result, $Reason, $Depot, $Debug = $false, $Gaps = 0, $Job = $Id, $Lost = $false) {
+function Write-Attempt([int]$Id, $Result, $Reason, $Depot, $Debug = $false, $Gaps = 0, $Job = $Id, $Lost = $false, $Build = '1.62.4.2') {
     function New-Event($Name, $Time, $Data = @{}, $Source = 'plugin') {
         if ($Source -eq 'plugin') {
             $Data.peer_instance_id = '1'
@@ -30,7 +30,7 @@ function Write-Attempt([int]$Id, $Result, $Reason, $Depot, $Debug = $false, $Gap
         }
         @{
             schema_version=1; process=$Source; run_id='700'; attempt_id=$Id; mono_us=$Time; seq=$Time
-            game_build='1.62.4.2'; mod_version='2.0'; event=$Name; data=$Data; instance_id='1'
+            game_build=$Build; mod_version='2.0'; event=$Name; data=$Data; instance_id='1'
             reason_code=if ($Name -in 'attempt.finished','authorization.revoked','input.cleared') { $Reason } else { '' }
         } | ConvertTo-Json -Compress
     }
@@ -210,6 +210,15 @@ if ($trial.threshold_met -ne $true -or $trial.successes -ne 95 -or $trial.by_dep
     throw 'boundary of 95/100 with five rejections scored incorrectly'
 }
 
+# The same completed attempt cannot serve two independently reviewed jobs.
+$reviews[2].attempt_id = 2
+$trial = Get-Trial
+if ($trial.threshold_met -or $trial.successes -ne 93 -or $trial.by_depot.'1' -ne 17 -or
+    $trial.blockers -notcontains 'sample_mismatch') {
+    throw 'duplicate reviewed jobs reusing a completed attempt inflated the release counts'
+}
+$reviews[2].attempt_id = 3
+
 # A runtime-completed sample still needs independent evidence of no collision.
 foreach ($risk in $true, $null) {
     $reviews[1].collision = $risk
@@ -238,12 +247,23 @@ if ($trial.threshold_met -or $trial.successes -ne 92 -or $trial.blockers -notcon
 }
 foreach ($n in 2..4) { Write-Attempt $n completed COMPLETED 1 }
 $supported = Get-Content $plan -Raw
-$supported.Replace('1.62.4.2', '1.63.0.0') | Set-Content $plan -Encoding Ascii
-if ((Get-Trial).blockers -notcontains 'unsupported_build') { throw 'Unsupported game build in trial plan' }
+foreach ($build in '1.62.0.65535','1.63.0.0') {
+    $supported.Replace('1.62.4.2', $build) | Set-Content $plan -Encoding Ascii
+    Write-Attempt 2 completed COMPLETED 1 -Build $build
+    $trial = Get-Trial
+    if ($trial.threshold_met -or $trial.successes -ne 0 -or $trial.by_depot.'1' -ne 0 -or
+        $trial.blockers -notcontains 'unsupported_build') {
+        throw "Completed attempt on an unsupported build counted as a real success ($build)"
+    }
+}
+Write-Attempt 2 completed COMPLETED 1
 $supported | Set-Content $plan -Encoding Ascii
 
 Write-Attempt 2 completed COMPLETED 1 -Job 1
-if ((Get-Trial).blockers -notcontains 'duplicate_job') { throw 'Two attempts for one task counted as independent' }
+$trial = Get-Trial
+if ($trial.successes -ne 94 -or $trial.by_depot.'1' -ne 18 -or $trial.blockers -notcontains 'duplicate_job') {
+    throw 'Two attempts for one task counted as independent'
+}
 Write-Attempt 2 completed COMPLETED 1 -Lost $true
 if ((Get-Trial).blockers -notcontains 'missing_evidence') { throw 'Accepted a lost prompt at another depot' }
 Write-Attempt 2 takeover BRAKE 1
@@ -292,10 +312,14 @@ if ($trial.threshold_met -ne $false -or $trial.successes -ne 90 -or $trial.by_de
 $cases[0].start = ''
 $cases[1].cargo_kg = $null
 $cases[2].angle_rad = $null
+$cases[6].start = ''
 $cases[1].narrow = $false
 @{game_build='1.62.4.2';mod_version='2.0';criteria='v1';samples=$cases} |
     ConvertTo-Json -Depth 5 | Set-Content $plan -Encoding Ascii
-if ((Get-Trial).blockers -notcontains 'incomplete_plan') { throw 'incomplete plan was accepted' }
+$trial = Get-Trial
+if ($trial.successes -ne 89 -or $trial.by_depot.'1' -ne 13 -or $trial.blockers -notcontains 'incomplete_plan') {
+    throw 'incomplete frozen row counted as a verified success'
+}
 
 $files = @("$exports/7.jsonl", "$exports/8.jsonl", "$exports/9.jsonl")
 foreach ($file in $files) {

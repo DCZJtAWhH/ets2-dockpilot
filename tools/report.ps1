@@ -376,25 +376,25 @@ function Get-Trial($Plan, $Results, $Attempts) {
     $reviews = Get-Content -LiteralPath $Results -Encoding UTF8 -Raw | ConvertFrom-Json
     if ($reviews.plan_sha256 -ne (Get-FileHash -LiteralPath $Plan).Hash) { throw 'Plan hash mismatch' }
     $blockers = @()
-    if ($frozen.game_build -notmatch '^1\.62\.\d+\.\d+$' -or $frozen.game_build -eq '1.62.0.65535') {
-        $blockers += 'unsupported_build'
-    }
+    $supportedBuild = $frozen.game_build -match '^1\.62\.\d+\.\d+$' -and $frozen.game_build -ne '1.62.0.65535'
+    if (!$supportedBuild) { $blockers += 'unsupported_build' }
     $jobs = @{}
-    $used = @{}
-    $tasks = @{}
+    $attemptCounts = @{}
+    $taskCounts = @{}
     foreach ($review in $reviews.samples) {
         $key = "$($review.run_id)/$($review.attempt_id)"
-        if (!$review.job -or $jobs[$review.job] -or $used[$key] -or !$Attempts[$key]) {
+        $duplicateReview = $review.job -and $jobs.ContainsKey($review.job)
+        if (!$review.job -or $duplicateReview -or $attemptCounts[$key] -or !$Attempts[$key]) {
             $blockers += 'sample_mismatch'
         }
         $verified = $review.new_real_task -is [bool] -and $review.new_real_task -and
             $review.reviewed -is [bool] -and $review.reviewed
         if (!$verified) { $blockers += 'missing_review' }
-        $used[$key] = $true
+        $attemptCounts[$key]++
         $task = $Attempts[$key].task
         if ($task) {
-            if ($tasks[$task]) { $blockers += 'duplicate_job' }
-            $tasks[$task] = $true
+            if ($taskCounts[$task]) { $blockers += 'duplicate_job' }
+            $taskCounts[$task]++
         }
         foreach ($risk in 'collision','wrong_target','false_success','resumed_after_revoke','stale_input') {
             $value = $review.$risk
@@ -402,7 +402,9 @@ function Get-Trial($Plan, $Results, $Attempts) {
             $verified = $false
             $blockers += if ($value -is [bool]) { $risk } else { 'missing_review' }
         }
-        $jobs[$review.job] = @{ sample = $review; verified = $verified }
+        if ($review.job) {
+            $jobs[$review.job] = if (!$duplicateReview) { @{ sample = $review; verified = $verified } }
+        }
     }
     $depots = @($frozen.samples | Group-Object depot_id)
     if ($frozen.samples.Count -ne 100 -or $reviews.samples.Count -ne 100 -or $Attempts.Count -ne 100 -or
@@ -415,17 +417,17 @@ function Get-Trial($Plan, $Results, $Attempts) {
     $successes = 0
     $byDepot = @{}
     foreach ($case in $frozen.samples) {
-        if (!$case.job -or !$case.start -or !$case.view -or $case.side -notin 'left','right' -or
+        $incompleteCase = !$case.job -or !$case.start -or !$case.view -or $case.side -notin 'left','right' -or
             $case.narrow -isnot [bool] -or $case.depot_id -notmatch '^[1-9]\d*$' -or
             $case.rig_id -notmatch '^[1-9]\d*$' -or $case.world_version -notmatch '^[1-9]\d*$' -or
-            $case.cargo_kg -notmatch '^\d+(\.\d+)?$' -or $case.angle_rad -notmatch '^-?\d+(\.\d+)?$') {
-            $blockers += 'incomplete_plan'
-        }
-        $reviewEntry = $jobs[$case.job]
+            $case.cargo_kg -notmatch '^\d+(\.\d+)?$' -or $case.angle_rad -notmatch '^-?\d+(\.\d+)?$'
+        if ($incompleteCase) { $blockers += 'incomplete_plan' }
+        $reviewEntry = if ($case.job) { $jobs[$case.job] }
         if (!$reviewEntry) { $blockers += 'sample_mismatch'; continue }
         $jobs.Remove($case.job)
         $review = $reviewEntry.sample
-        $attempt = $Attempts["$($review.run_id)/$($review.attempt_id)"]
+        $key = "$($review.run_id)/$($review.attempt_id)"
+        $attempt = $Attempts[$key]
         $depot = [string]$case.depot_id
         if (!$byDepot.ContainsKey($depot)) { $byDepot[$depot] = 0 }
         $missingEvidence = $attempt.result -eq 'unknown' -or $attempt.gaps -ne 0 -or $null -eq $attempt.duration_ms -or
@@ -444,7 +446,8 @@ function Get-Trial($Plan, $Results, $Attempts) {
                 $blockers += 'extra_actions'
                 continue
             }
-            if (!$reviewEntry.verified -or $missingEvidence -or $profileMismatch) { continue }
+            if (!$supportedBuild -or $incompleteCase -or !$reviewEntry.verified -or $missingEvidence -or $profileMismatch -or
+                $attemptCounts[$key] -ne 1 -or !$attempt.task -or $taskCounts[$attempt.task] -ne 1) { continue }
             $byDepot[$depot]++
             $successes++
         }
