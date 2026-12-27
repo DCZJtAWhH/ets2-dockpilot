@@ -9,6 +9,13 @@ struct PlanStart {
     Rig rig{};
 };
 
+struct FailedAction {
+    unsigned number;
+    ParkingAction action;
+    Id observation;
+    std::optional<SweepClearance> clearance{};
+};
+
 struct Decision {
     Command command;
     const char* reason{""};
@@ -22,8 +29,9 @@ struct Decision {
     int firstDirection{};
     bool preferPull{};
     bool replan{};
-    std::optional<ParkingAction> action{};
+    std::optional<ParkingAction> stopTarget{};
     Id stoppedAction{};
+    std::optional<FailedAction> failedAction{};
 };
 
 enum class Strategy { reverse, pullForward };
@@ -65,6 +73,7 @@ class Maneuver {
     unsigned retries{};
     Id progressAt{}, saturated{};
     const char* recovery{};
+    std::optional<FailedAction> failedRouteAction;
     double progress{}, bestError{INFINITY};
 
     void describePlan(Decision& result) const {
@@ -162,14 +171,20 @@ class Maneuver {
         return {tick.hold};
     }
 
-    Decision recover(const Tick& tick, const char* reason) {
+    FailedAction failedAt(const Tick& tick, size_t index, std::optional<SweepClearance> clearance = {}) const {
+        return {static_cast<unsigned>(index + 1), prescribed[index], tick.observation, std::move(clearance)};
+    }
+
+    Decision recover(const Tick& tick, const char* reason, std::optional<FailedAction> failed = {}) {
         recovery = reason;
         if (!tick.stopped()) return brake(tick, reason);
         if (!prescribed.empty()) {
+            if (failed) failedRouteAction = std::move(failed);
             Decision stopped{tick.hold, reason};
             stopped.replan = true;
-            stopped.action = prescribed[segment];
+            stopped.stopTarget = prescribed[segment];
             stopped.stoppedAction = segment + 1;
+            stopped.failedAction = failedRouteAction.value_or(failedAt(tick, segment));
             route.segments.clear();
             return stopped;
         }
@@ -204,18 +219,23 @@ class Maneuver {
 
     // Recheck the same remaining actions from the measured stop without
     // choosing any new direction or endpoint.
-    bool recheckSuffix(const Tick& tick, size_t first, std::optional<double> progressAlong = {}) {
+    std::optional<FailedAction> recheckSuffix(const Tick& tick, size_t first, std::optional<double> progressAlong = {}) {
         auto suffix = std::vector<TravelSegment>(route.segments.begin() + first, route.segments.end());
         auto rig = tick.scene.rig;
         auto steer = response.angle(tick.t.steer);
         const auto& v = tick.scene.vehicle;
         double minimum = INFINITY;
         double seconds{};
+        auto withinBudget = [&] {
+            const double attemptSeconds = double(tick.t.captured - tick.hold.authorization) / 1e6 + tick.age +
+                std::chrono::duration<double>(Clock::now() - tick.started).count();
+            return seconds + attemptSeconds < double(timeLimit) / 1e6;
+        };
         int gear = tick.t.engineGear;
         if (progressAlong) {
             auto& path = suffix.front().knots;
             auto next = std::ranges::upper_bound(path, *progressAlong + 1e-6, {}, &Knot::s);
-            if (next == path.end()) return false;
+            if (next == path.end()) return failedAt(tick, first);
             if (next != path.begin()) path.erase(path.begin() + 1, next);
             path.front().s = std::max(0., *progressAlong);
         }
@@ -230,18 +250,19 @@ class Maneuver {
                 knots[j].rig = rig;
                 steer = knots[j].steer;
             }
-            if (!atActionStop(tick.scene, rig, prescribed[first + i]) || !profile(leg, tick.scene, tick.age, minimum))
-                return false;
+            const auto index = first + i;
+            if (!atActionStop(tick.scene, rig, prescribed[index])) return failedAt(tick, index);
+            std::optional<SweepClearance> conflict;
+            if (!profile(leg, tick.scene, tick.age, minimum, &conflict)) return failedAt(tick, index, std::move(conflict));
             seconds += estimatedSegmentSeconds(leg, v, gear, tick.age);
+            if (!withinBudget()) return failedAt(tick, index);
             gear = leg.direction;
         }
-        if (stage ? !hasAdjustmentSpace(tick.scene, suffix.back().knots.back(), tick.age)
-                  : !atTarget(rig, tick.scene.target, v.arrival)) return false;
-        const double attemptSeconds = double(tick.t.captured - tick.hold.authorization) / 1e6 + tick.age +
-            std::chrono::duration<double>(Clock::now() - tick.started).count();
-        if (!(seconds + attemptSeconds < double(timeLimit) / 1e6)) return false;
+        const bool validEnd = stage ? hasAdjustmentSpace(tick.scene, suffix.back().knots.back(), tick.age)
+                                    : atTarget(rig, tick.scene.target, v.arrival);
+        if (!validEnd || !withinBudget()) return failedAt(tick, prescribed.size() - 1);
         std::move(suffix.begin(), suffix.end(), route.segments.begin() + first);
-        return true;
+        return {};
     }
 
     Decision follow(const Tick& tick) {
@@ -271,13 +292,13 @@ class Maneuver {
                         return recover(tick, "DEVIATION");
                     Decision stopped{tick.hold, stage ? "STAGE_REACHED" : "ALIGNED"};
                     stopped.replan = stage;
-                    stopped.action = prescribed[segment];
+                    stopped.stopTarget = prescribed[segment];
                     stopped.stoppedAction = segment + 1;
                     return stopped;
                 }
-                if (!recheckSuffix(tick, segment + 1)) return recover(tick, "PLAN_CHANGED");
+                if (auto failed = recheckSuffix(tick, segment + 1)) return recover(tick, "PLAN_CHANGED", std::move(failed));
                 Decision stopped{tick.hold, "ACTION_STOPPED"};
-                stopped.action = prescribed[segment];
+                stopped.stopTarget = prescribed[segment];
                 stopped.stoppedAction = segment + 1;
                 ++segment;
                 startSegment();
@@ -345,10 +366,10 @@ class Maneuver {
         if (!prescribed.empty() && blocked) {
             auto preview = tracking;
             auto projected = preview.follow(route.segments[segment], scene, t, tick.dt, response);
-            if (!recheckSuffix(tick, segment, projected.progress)) {
+            if (auto failed = recheckSuffix(tick, segment, projected.progress)) {
                 if (scene.moving || !t.has(dp::brake) || !(t.serviceBrake >= .95 && t.serviceBrake <= 1))
                     return wait(tick);
-                return recover(tick, "PLAN_CHANGED");
+                return recover(tick, "PLAN_CHANGED", std::move(failed));
             }
             tracking = {};
         }
@@ -381,6 +402,7 @@ public:
         last = blocked = resumeRound = 0;
         elapsed = 0;
         recovery = nullptr;
+        failedRouteAction.reset();
         prepared = false;
         startPlan(observation, sample, scene);
     }
@@ -392,6 +414,7 @@ public:
         last = 0;
         startSegment();
         recovery = nullptr;
+        failedRouteAction.reset();
     }
     // ParkingSession may ask for one longitudinal correction after waiting
     // for a game prompt. Profile and follow it through the usual sweep checks.

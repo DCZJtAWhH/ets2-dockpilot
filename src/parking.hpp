@@ -28,6 +28,7 @@ class ParkingSession {
         fs::path folder;
         std::optional<Observation> seen{};
         Id round{}, sourceObservation{};
+        bool observationQueued{};
 
         astra::PlanSnapshot snapshot() const { return {scene, *seen, instance, attempt, observation, captured, true}; }
     };
@@ -61,6 +62,8 @@ class ParkingSession {
         struct Validation { Work latest; astra::Proposal proposal; };
         std::optional<Validation> validation;
         std::shared_ptr<const astra::ValidatedPlan> candidate;
+        struct RouteObstruction { unsigned action; cv::Point2d center; };
+        std::vector<RouteObstruction> loggedRouteObstructions;
         std::variant<std::monostate, astra::Arrived, astra::Rejected> previous;
         std::optional<Scene> previousScene;
         Id stoppedAt{};
@@ -93,6 +96,7 @@ class ParkingSession {
         active.reply.reset();
         active.validation.reset();
         active.candidate.reset();
+        active.loggedRouteObstructions.clear();
         active.pending.reset();
         active.following = false;
     }
@@ -193,8 +197,8 @@ class ParkingSession {
         return roundFields({work.round, work.observation}, work.sourceObservation,
                            work.captured, work.scene.targetId, check);
     }
-    void recordObservation(Id attempt, ObservationData& evidence) {
-        if (!evidence.fields.empty()) log.record("observation", "", attempt, {}, std::exchange(evidence, {}));
+    bool recordObservation(Id attempt, ObservationData& evidence) {
+        return !evidence.fields.empty() && log.record("observation", "", attempt, {}, std::exchange(evidence, {}));
     }
     void waitForObstruction(Id captured, ObservationData& evidence) {
         active.blocked(captured);
@@ -214,15 +218,19 @@ class ParkingSession {
         status.resumeRound = 0;
         strcpy_s(status.reason.data(), status.reason.size(), "BLOCKED");
     }
-    void logRoute(const Work& work, std::string_view check, Id elapsedUs, const astra::PlanRejection& rejected) {
+    static std::string rejectedRouteFields(const astra::PlanRejection& rejected) {
         auto value = [](std::optional<double> v) { return v ? std::format("{}", *v) : "null"; };
-        auto fields = roundFields(work, check) + std::format(
-            R"(,"validation_us":{},"adopted":false,"failed_action":{},"available_m":{},"required_m":{})",
-            elapsedUs, rejected.action ? std::to_string(rejected.action) : "null",
+        auto fields = std::format(R"(,"failed_action":{},"available_m":{},"required_m":{})",
+            rejected.action ? std::to_string(rejected.action) : "null",
             value(rejected.available), value(rejected.required));
         if (rejected.conflict) fields += std::format(R"(,"conflict_x_m":{},"conflict_y_m":{})",
             rejected.conflict->x, rejected.conflict->y);
-        log.record("astra.route", rejected.code(), work.attempt, {}, {std::move(fields), {}});
+        return fields;
+    }
+    bool logRoute(const Work& work, std::string_view check, Id elapsedUs, const astra::PlanRejection& rejected) {
+        auto fields = roundFields(work, check) + std::format(R"(,"validation_us":{},"adopted":false)", elapsedUs) +
+            rejectedRouteFields(rejected);
+        return log.record("astra.route", rejected.code(), work.attempt, {}, {std::move(fields), {}});
     }
     void logRoute(const Work& work, std::string_view check, Id elapsedUs, const astra::ValidatedPlan& plan) {
         auto fields = roundFields(work, check) + std::format(
@@ -230,8 +238,24 @@ class ParkingSession {
             elapsedUs, check == "release", plan.actions.front().direction, plan.actions.size());
         log.record("astra.route", "", work.attempt, {}, {std::move(fields), {}});
     }
-    void logMeasuredStop(const Work& work, const Decision& decision) {
-        const auto& action = *decision.action;
+    void holdObstructedRoute(Work& work, Id elapsedUs, const astra::PlanRejection& rejected) {
+        ObservationData alreadyObserved;
+        waitForObstruction(work.sample.captured, alreadyObserved);
+        const auto& center = *rejected.conflict;
+        auto& logged = active.loggedRouteObstructions;
+        if (std::ranges::any_of(logged, [&](const auto& prior) {
+            return prior.action == rejected.action &&
+                std::hypot(center.x - prior.center.x, center.y - prior.center.y) <= work.scene.vehicle.margin;
+        })) return;
+        if (!work.evidence.fields.empty()) {
+            work.evidence.change = ObservationData::Change::routeCheck;
+            work.observationQueued = log.record("observation", "BLOCKED", work.attempt, {}, std::exchange(work.evidence, {}));
+        }
+        if (work.observationQueued && logRoute(work, "release", elapsedUs, rejected))
+            logged.push_back({rejected.action, center});
+    }
+    void logMeasuredStop(const Work& work, const Decision& decision, const std::optional<astra::PlanRejection>& rejected) {
+        const auto& action = *decision.stopTarget;
         const auto& rig = work.scene.rig;
         const auto actual = trailerSdkPose(work.scene, rig.trailer);
         const auto error = poseError(actual, action.trailer);
@@ -242,6 +266,7 @@ class ParkingSession {
             decision.stoppedAction, action.direction, action.trailer.x, action.trailer.y, action.trailer.angle,
             action.articulation, actual.x, actual.y, actual.angle, rig.articulation,
             error.x, error.y, error.angle, wrap(rig.articulation - action.articulation));
+        if (rejected) fields += rejectedRouteFields(*rejected);
         log.record("astra.route", decision.reason, work.attempt, {}, {std::move(fields), {}});
     }
     void changeView(Id frame, const Observation& obs, unsigned requested) {
@@ -282,10 +307,18 @@ class ParkingSession {
             // A clear image may still share the cancelled notice's sample.
             // A fresh telemetry timestamp gives the next notice a new identity.
             if (active.candidate && t.captured <= active.obstruction) return;
+            bool observationQueued{};
+            if (logNow && active.candidate && active.waitUntil) {
+                // Retain changed evidence before the worker can cite it in a
+                // release rejection, even when the ordinary sample queue fills.
+                if (evidence.change == ObservationData::Change::none)
+                    evidence.change = ObservationData::Change::routeCheck;
+                observationQueued = recordObservation(active.id, evidence);
+            }
             active.controlled = t.captured;
             active.pending.emplace(Work{active.instance, active.id, seq, captured, t, std::move(scene), response,
                                         logNow ? ObservationData{} : std::move(evidence), folder, obs,
-                                        active.round, active.reading->observation});
+                                        active.round, active.reading->observation, observationQueued});
             changed.notify_one();
             return;
         }
@@ -471,8 +504,7 @@ class ParkingSession {
                 if (active.waitUntil && bad && bad->reason == astra::RejectPlan::unsafe && bad->conflict) {
                     // A newer clear frame can supersede this route check, but
                     // the witnessed obstruction still cancels the old notice.
-                    if (!active.obstruction) logRoute(work, "release", releaseCheckUs, *bad);
-                    waitForObstruction(work.sample.captured, work.evidence);
+                    holdObstructedRoute(work, releaseCheckUs, *bad);
                     continue;
                 }
                 if (active.observation != work.observation) continue;
@@ -520,24 +552,27 @@ class ParkingSession {
             ObservationData evidence;
             if (decision.recoveryReason || (decision.plan && decision.planStart.observation == work.observation))
                 evidence = maneuverData(work.observation, decision, work.sample, work.scene);
+            const auto rejected = decision.failedAction ? std::optional{astra::plan_validation::unsafe(
+                decision.failedAction->number, decision.failedAction->clearance)} : std::nullopt;
             lock.lock();
             if (active.grant != attempt || active.instance != work.instance || stopping() || !active.released) continue;
             if (candidate && active.observation != work.observation) continue;
-            if (decision.action &&
+            if (decision.stopTarget && (!decision.failedAction || decision.failedAction->observation == work.observation) &&
                 (std::string_view(decision.reason) != "ALIGNED" || active.finalStopRound != work.round)) {
                 if (std::string_view(decision.reason) == "ALIGNED") active.finalStopRound = work.round;
                 recordObservation(work.attempt, work.evidence);
-                logMeasuredStop(work, decision);
+                logMeasuredStop(work, decision, rejected);
             }
             if (decision.replan && active.observation == work.observation) {
-                const auto& action = *decision.action;
-                if (std::string_view(decision.reason) == "STAGE_REACHED") {
+                if (rejected) {
+                    auto feedback = rejected->feedback();
+                    feedback.reason = decision.reason;
+                    feedback.failed = decision.failedAction->action;
+                    replan(decision.reason, std::move(feedback), improved(work.scene));
+                } else {
+                    const auto& action = *decision.stopTarget;
                     replan(decision.reason, astra::Arrived{action.trailer, action.articulation, work.scene.rig},
                            improved(work.scene), work.sample.captured);
-                } else {
-                    astra::Rejected failure{static_cast<unsigned>(decision.segment + 1), decision.reason};
-                    failure.failed = action;
-                    replan(decision.reason, std::move(failure), improved(work.scene));
                 }
                 continue;
             }
@@ -678,7 +713,10 @@ public:
                     active.candidate.reset();
                     active.following = true;
                 }
-                if (!d.blockedSince) active.waitUntil = 0;
+                if (!d.blockedSince) {
+                    active.waitUntil = 0;
+                    active.loggedRouteObstructions.clear();
+                }
             }
         } else if (status.phase == Phase::adjusting || status.phase == Phase::reversing) {
             return {}; // No new observation. Guard still enforces the original expiry.
