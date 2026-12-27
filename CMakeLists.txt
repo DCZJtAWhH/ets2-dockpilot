@@ -109,6 +109,7 @@ if(BUILD_TESTING)
     add_test(NAME display COMMAND display_test)
     target_compile_definitions(simulated PRIVATE DOCKPILOT_FAKE_KEYS)
     add_executable(guard_test tests/guard.cpp)
+    target_compile_definitions(guard_test PRIVATE DOCKPILOT_FAKE_KEYS)
     add_test(NAME guard COMMAND guard_test)
     add_test(NAME replay COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
         -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.ps1" "$<TARGET_FILE_DIR:host>")

@@ -13,12 +13,15 @@ struct Drive {
     bool focus{true}, parking{};
     std::vector<std::string> events, reasons;
     Id applied{}, feedback{};
+    PlanTrace appliedTrace{}, feedbackTrace{};
+    Id axleModel{};
     Id rejected{};
     std::string rejectionReason;
     Drive() {
         t.available = (1u << channelCount) - 1;
         t.paused = 0;
         t.engineGear = 1;
+        t.geometry.build = {"1.62.0.65535"};
         fixedTrailer(t.geometry);
     }
     Output tick(Command command = {}, bool fresh = true) {
@@ -27,8 +30,15 @@ struct Drive {
             [&](const ControlEvent& e) {
                 events.push_back(e.name);
                 reasons.push_back(e.reason);
-                if (events.back() == "input.applied") applied = e.seq;
-                if (events.back() == "input.feedback") feedback = e.seq;
+                if (events.back() == "input.applied") {
+                    applied = e.seq;
+                    appliedTrace = e.trace;
+                    axleModel = e.axleModel;
+                }
+                if (events.back() == "input.feedback") {
+                    feedback = e.seq;
+                    feedbackTrace = e.trace;
+                }
                 if (events.back() == "input.rejected") {
                     rejected = e.seq;
                     rejectionReason = e.reason;
@@ -45,17 +55,93 @@ struct Drive {
         CHECK(!guard.authorization() && !guard.attempt());
     }
     Command request(int direction = 1) {
-        return {instance, guard.authorization(), ++seq, now, now + 160000, direction, .18f, .2f};
+        Command command{instance, guard.authorization(), ++seq, now, now + 160000, direction, .18f, .2f};
+        command.status.rearAxle = guard.status().rearAxle;
+        command.status.parkingProfile = guard.status().parkingProfile;
+        return command;
     }
     Command hold(Phase phase) {
         auto first = guard.status().firstAcceptance;
-        return {instance, guard.authorization(), ++seq, now, now + 160000, 0, 0, 0, 1,
+        Command command{instance, guard.authorization(), ++seq, now, now + 160000, 0, 0, 0, 1,
                 phase == Phase::accepted || phase == Phase::incomplete,
                 {.phase = phase, .firstAcceptance = phase == Phase::accepted ? (first ? first : now) : 0}};
+        command.status.rearAxle = guard.status().rearAxle;
+        command.status.parkingProfile = phase == Phase::ready ? ParkingProfile{1, 7} : guard.status().parkingProfile;
+        return command;
     }
 };
 
+void calibratedSteerableParking() {
+    Drive vehicle;
+    vehicle.parking = true;
+    vehicle.t.job = vehicle.t.connected = vehicle.t.rearKnown = 1;
+    vehicle.t.city = {"lyon"};
+    vehicle.t.company = {"tradeaux"};
+    auto& g = vehicle.t.geometry;
+    g.truck = {"vehicle.volvo.fh_2024"};
+    g.trailer = {"vehicle.scs.box"};
+    g.cargoKg = 5428.5;
+    g.wheelbase = 3.824060;
+    g.hitch = .460763;
+    g.config.steerable = 48;
+    constexpr AxleLayout layout{-5.065781, {1.541647, 2.857392, 4.622883}, .82, .01};
+    g.config.hook.z = float(layout.hookZ);
+    for (unsigned i = 0; i < 6; ++i)
+        g.config.wheels[i] = {float(i % 2 ? layout.halfTrack : -layout.halfTrack), 0, float(layout.wheelZ[i / 2])};
+    vehicle.t.angles.valid = vehicle.t.angles.subscribed = 48;
+    vehicle.t.angles.radians[4] = vehicle.t.angles.radians[5] = .12f;
+    CHECK(vehicle.tick() == (Output{.brake = 1}));
+    CHECK(!vehicle.guard.authorization() && vehicle.guard.attempt());
+    vehicle.t.serviceBrake = 1;
+    CHECK(vehicle.tick(vehicle.hold(Phase::interpreting)) == (Output{.brake = 1}));
+    const auto checking = vehicle;
+
+    auto ready = vehicle.hold(Phase::ready);
+    ready.status.hard = 1.2;
+    ready.status.reserve = .15;
+    ready.status.rearAxle = {1, layout, .45, .04, g.build, 10000};
+    auto wrongProfile = checking;
+    auto unlisted = ready;
+    unlisted.status.parkingProfile.world = 5;
+    CHECK(wrongProfile.tick(unlisted) == Output{});
+    wrongProfile.checkRejection(unlisted.seq, "UNSUPPORTED");
+    CHECK(vehicle.tick(ready) == (Output{.brake = 1}));
+    CHECK(vehicle.guard.authorization() == vehicle.guard.attempt() && vehicle.guard.authorization());
+    auto movement = vehicle.request();
+    movement.status.phase = Phase::adjusting;
+    movement.status.trace = {2, 99};
+    CHECK(vehicle.tick(movement).throttle == .2f);
+    CHECK(vehicle.tick().throttle == .2f);
+    CHECK(vehicle.appliedTrace == (PlanTrace{2, 99}) && vehicle.feedbackTrace == vehicle.appliedTrace && vehicle.axleModel == 1);
+
+    for (unsigned fault : {0u, 1u, 2u, 3u}) {
+        auto check = vehicle;
+        if (fault == 0) check.t.angles.valid = 16;
+        if (fault == 1) check.t.geometry.config.wheels[4].z += .25f;
+        if (fault == 2) check.t.angles.radians[4] = check.t.angles.radians[5] = .5f;
+        if (fault == 3) check.now += 200000;
+        auto next = check.request();
+        next.status.phase = Phase::adjusting;
+        next.status.rearAxle = ready.status.rearAxle;
+        next.status.rearAxle.maxAngle = .8;
+        CHECK(check.tick(next, fault != 3) == (Output{.brake = 1}));
+        CHECK(!check.guard.authorization());
+    }
+    auto changedProfile = vehicle;
+    auto unsafe = changedProfile.request();
+    unsafe.status.phase = Phase::adjusting;
+    ++unsafe.status.rearAxle.version;
+    CHECK(changedProfile.tick(unsafe) == (Output{.brake = 1}));
+    CHECK(!changedProfile.guard.authorization() && changedProfile.rejectionReason == "INVALID_PROFILE");
+
+    auto unverified = checking;
+    ready.status.rearAxle = {};
+    CHECK(unverified.tick(ready) == Output{});
+    unverified.checkRejection(ready.seq, "INVALID_PROFILE");
+}
+
 int main() try {
+    calibratedSteerableParking();
     Drive pending;
     pending.parking = true;
     pending.t.job = pending.t.connected = 1;
@@ -190,6 +276,9 @@ int main() try {
     folded.checkRejection(ready.seq, "FOLD_LIMIT");
 
     auto sameSample = authorized;
+    auto noTravel = authorized;
+    CHECK(noTravel.tick(noTravel.hold(Phase::accepted)) == (Output{.brake = 1}));
+    CHECK(!noTravel.guard.authorization());
     sameSample.t.speedMps = .1;
     CHECK(sameSample.tick(sameSample.hold(Phase::accepted)) == (Output{.brake = 1}));
     CHECK(!sameSample.guard.authorization());

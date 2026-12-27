@@ -21,6 +21,25 @@ struct Countdown {
     bool operator==(const Countdown&) const = default;
 };
 
+struct PlanTrace {
+    Id round{}, observation{};
+    bool operator==(const PlanTrace&) const = default;
+};
+
+struct ParkingProfile {
+    Id world{}, calibration{};
+    bool operator==(const ParkingProfile&) const = default;
+};
+
+struct RearAxleAuthorization {
+    Id version{};
+    AxleLayout layout{};
+    double maxAngle{}, tolerance{};
+    std::array<char, 32> build{};
+    double maxCargoKg{};
+    bool operator==(const RearAxleAuthorization&) const = default;
+};
+
 struct Status {
     Phase phase{};
     std::array<char, 32> reason{};
@@ -29,6 +48,9 @@ struct Status {
     Id parkedSample{}; // Telemetry aligned with a clear, recognized frame after parking.
     Id firstAcceptance{}; // Aligned telemetry at the first recognized prompt, even if replies are superseded.
     Id resumeRound{}; // First safe telemetry timestamp for this countdown.
+    ParkingProfile parkingProfile{};
+    RearAxleAuthorization rearAxle{};
+    PlanTrace trace{};
     bool operator==(const Status&) const = default;
 };
 
@@ -69,5 +91,7 @@ struct ControlEvent {
     const char* reason;
     Id attempt{}, authorization{}, seq{};
     Output output{};
+    PlanTrace trace{};
+    Id axleModel{};
 };
 }

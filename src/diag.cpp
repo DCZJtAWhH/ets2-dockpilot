@@ -73,7 +73,7 @@ int timeline(std::string_view run, Id attempt) {
     std::map<std::pair<std::string, std::string>, const Row*> previous;
     std::set<std::string> peers;
     struct Attempt {
-        bool requested{}, finished{}, rejected{}, observed{}, test{}, takeover{}, parked{};
+        bool requested{}, finished{}, duplicateTerminal{}, rejected{}, observed{}, test{}, takeover{}, parked{};
         Id granted{}, motion{}, firstAcceptance{}, recognizedParked{};
         std::optional<Id> reportedAcceptance;
         std::string first, finalReason;
@@ -160,6 +160,7 @@ int timeline(std::string_view run, Id attempt) {
             status.target.job = row.target.job;
         }
         if (row.process == "plugin" && row.event == "attempt.finished") {
+            if (status.finished) status.duplicateTerminal = true;
             status.finished = true;
             status.finalReason = row.reason;
         }
@@ -175,6 +176,10 @@ int timeline(std::string_view run, Id attempt) {
              (status.reportedAcceptance && *status.reportedAcceptance != status.firstAcceptance) ||
              status.completion.next != Completion::order.size()))
             status.finished = false;
+        if (status.duplicateTerminal) {
+            status.finished = false;
+            status.finalReason.clear();
+        }
         if (!status.finished) ++unknown;
         if (!status.finished || !status.requested || (!status.test && !status.rejected)) ++gaps;
     }

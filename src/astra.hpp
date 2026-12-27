@@ -51,9 +51,11 @@ struct Request {
     double remainingSeconds;
     std::vector<std::string> missing{};
     std::variant<std::monostate, Arrived, Rejected> previous{};
+    Id round{};
 
     // Build the allowlisted planning input used by the offline tool and HTTP client.
     std::string planningInput() const;
+    std::string diagnostics() const;
 };
 enum class Kind { full, stage, moreViews, hold };
 using Action = ParkingAction;

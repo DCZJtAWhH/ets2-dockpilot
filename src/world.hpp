@@ -21,8 +21,8 @@ struct AxleResponse {
     bool operator==(const AxleResponse&) const = default;
 
     bool valid() const {
-        return version && maxAngle > 0 && maxAngle < 1.57 && effectiveRatio > 0 && effectiveRatio <= 1 &&
-               relaxationMetres > 0 && angleTolerance > 0 && sweepError > 0 &&
+        return version && validRearAxleAngleLimits(maxAngle, angleTolerance) &&
+               effectiveRatio > 0 && effectiveRatio <= 1 && relaxationMetres > 0 && sweepError > 0 &&
                std::isfinite(forwardGain) && std::isfinite(reverseGain);
     }
     bool matches(const Telemetry& t, double measured) const {
@@ -90,6 +90,8 @@ struct Scene {
     cv::Mat groundMask{}, occupiedPixels{}, unknownPixels{};
     bool targetOccupied{};
     double trailerSdkToModel{}; // Signed longitudinal offset from the SDK origin.
+    std::optional<AxleLayout> rearLayout{};
+    double maxCargoKg{};
 
     std::string_view obstacleKind(size_t index) const {
         if (index < fixedCount) return "fixed";
@@ -432,6 +434,7 @@ public:
             result.rig.axleAngle = .5 * (t.angles.radians[4] + t.angles.radians[5]);
             if (!vehicle.axle->matches(t, result.rig.axleAngle)) return reject("wrong_rig");
             result.trailerSdkToModel = -g.config.hook.z - vehicle.drawbar;
+            result.rearLayout = layout;
         } else result.trailerSdkToModel = -g.axleZ - correction;
         result.rig.trailer = trailerModelPose(result, result.rig.trailer);
         result.vehicle = vehicle;
@@ -451,6 +454,7 @@ public:
             return reject("misaligned");
         auto stop = std::ranges::find_if(stops, [&](auto& s) { return s.kg >= g.cargoKg; });
         if (stop == stops.end()) return reject("overload");
+        result.maxCargoKg = stop->kg;
         result.vehicle.stopMetres = stop->metres;
         result.vehicle.stopSeconds = stop->seconds;
         result.yard = yard;

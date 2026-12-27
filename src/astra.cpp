@@ -444,13 +444,30 @@ Proposal readProposal(const JsonObject& obj, const Request& r, const char*& fail
 }
 }
 
+std::string Request::diagnostics() const {
+    return std::format(
+        R"(,"astra_round":{},"request_observation":{},"captured_us":{},"view":{},"target_id":{},"verified_corners":{})",
+        round, observation, captured, view, scene.targetId, target.corners.size());
+}
+
 std::string Reply::diagnostics(const Request& request) const {
     auto value = [](auto n) { return n ? std::to_string(*n) : "null"; };
-    auto fields = std::format(
-        R"(,"request_observation":{},"view":{},"astra_us":{},"input_tokens":{},"output_tokens":{})"
-        R"(,"suggestion":null,"verified_corners":null)",
-        request.observation, request.view, elapsed, value(input), value(output));
+    auto fields = request.diagnostics() + std::format(
+        R"(,"astra_us":{},"input_tokens":{},"output_tokens":{},"suggestion":null)",
+        elapsed, value(input), value(output));
     if (modelVerified) fields += R"(,"model":"gpt-6.3-astra")";
+    if (proposal) {
+        const auto actions = std::span<const Action>(proposal->actions);
+        const auto& evidence = proposal->evidence;
+        fields += std::format(
+            R"(,"plan_kind":{},"action_count":{},"proposal_corners":{},"proposal_front_rad":{})"
+            R"(,"model_confirms_target":{},"actions":)",
+            unsigned(proposal->kind), actions.size(), evidence.corners.size(), value(evidence.front),
+            evidence.confirms(request.target));
+        fields += jsonList(actions.first(std::min(actions.size(), astraDiagnosticActionLimit)), [](const Action& a) {
+            return astraActionFields(a.direction, {a.trailer.x, a.trailer.y, a.trailer.angle, a.articulation});
+        });
+    }
     return fields;
 }
 
