@@ -30,37 +30,31 @@ bool Evidence::confirms(const Target& target) const {
 
 constexpr int groundLeft = 280, groundRight = 1510;
 
+static bool validGroundMask(const cv::Mat& mask, cv::Size size) {
+    return !mask.empty() && mask.type() == CV_8UC1 && mask.size() == size &&
+        (size == cv::Size(1920, 1080) || size == cv::Size(3840, 2160));
+}
+
 bool Evidence::hazardsAgreeWith(const Scene& scene) const {
-    auto corroborated = [&](const cv::Rect2d& region) {
-        if (scene.groundProjection.empty() || scene.groundMask.empty() ||
-            region.x < groundLeft || region.br().x >= groundRight) return false;
-        const auto scale = scene.groundMask.cols / 1920.;
-        std::vector<cv::Point2d> points{region.tl(), {region.br().x, region.y},
-            region.br(), {region.x, region.br().y}};
-        for (auto& p : points) {
-            p *= scale;
-            const cv::Point pixel(p);
-            if (!cv::Rect({}, scene.groundMask.size()).contains(pixel) ||
-                !scene.groundMask.at<uchar>(pixel)) return false;
-        }
-        cv::perspectiveTransform(points, points, scene.groundProjection);
-        const auto [left, right] = std::ranges::minmax(points, {}, &cv::Point2d::x);
-        const auto [bottom, top] = std::ranges::minmax(points, {}, &cv::Point2d::y);
-        const Box projected{{(left.x + right.x) / 2, (bottom.y + top.y) / 2, 0},
-                            (right.x - left.x) / 2, (top.y - bottom.y) / 2};
-        return std::ranges::any_of(scene.obstacles, [&](const auto& local) {
-            const auto relative = poseError(projected.center, local.center);
-            return std::abs(relative.x) + extent(projected, local.center.angle) <= local.halfLength &&
-                   std::abs(relative.y) + extent(projected, local.center.angle + std::numbers::pi / 2) <= local.halfWidth;
+    auto corroborated = [&](const auto& regions, const cv::Mat& pixels) {
+        if (regions.empty()) return true;
+        if (!validGroundMask(scene.groundMask, pixels.size()) || pixels.type() != CV_8UC1) return false;
+        const auto scale = pixels.cols / 1920.;
+        return std::ranges::all_of(regions, [&](const cv::Rect2d& region) {
+            const auto end = region.br();
+            if (!(region.x >= groundLeft && end.x <= groundRight && region.width > 0 &&
+                  region.y >= 0 && end.y <= 1080 && region.height > 0)) return false;
+            cv::Rect coverage(cv::Point(cvFloor(region.x * scale), cvFloor(region.y * scale)),
+                              cv::Point(cvCeil(end.x * scale), cvCeil(end.y * scale)));
+            return cv::countNonZero(pixels(coverage) & scene.groundMask(coverage)) == coverage.area();
         });
     };
-    return std::ranges::all_of(obstacles, corroborated) && std::ranges::all_of(unknown, corroborated);
+    return corroborated(obstacles, scene.occupiedPixels) && corroborated(unknown, scene.unknownPixels);
 }
 
 std::optional<Target> verify(const Observation& obs, const Scene& scene, cv::Size size) {
     if (!obs.arcs || obs.arcs->verdict().status != "complete" || !obs.marker || obs.candidates != 1 ||
-        scene.matches != 1 || scene.groundMask.size() != size || scene.groundMask.type() != CV_8U ||
-        (size != cv::Size(1920, 1080) && size != cv::Size(3840, 2160))) return {};
+        scene.matches != 1 || !validGroundMask(scene.groundMask, size)) return {};
     auto& [rear, middle, front] = obs.arcs->outline;
     Target local{{front.left, front.right, rear.left, rear.right, middle.left, middle.right},
                  obs.arcs->outline.marker().angle};
@@ -194,6 +188,8 @@ std::string Request::planningInput() const {
 }
 
 static std::string jpeg(const Request& request) {
+    if (!validGroundMask(request.scene.groundMask, request.image.size()))
+        throw std::invalid_argument("invalid ground mask");
     cv::Mat masked;
     request.image.copyTo(masked, request.scene.groundMask);
     auto image = parking_arcs::normalized(masked);

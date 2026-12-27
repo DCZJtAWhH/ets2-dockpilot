@@ -146,6 +146,16 @@ void rejectedActionsNeverYieldAPrefix() {
     CHECK(otherBay.failure == PlanFailure::targetChanged && !otherBay.action && otherBay.route.segments.empty());
 }
 
+void distinguishesNodeLimitFromAnExhaustedFrontier() {
+    auto scene = openYard();
+    scene.calibratedYard = scene.yard = {{}, 140, 110};
+    scene.obstacles = {{{80, 0, 0}, .25, 110}};
+    scene.fixedCount = 1;
+    const std::array beyondWall{ParkingAction{1, {90, 0, 0}, 0}};
+    auto limited = Search{}.planActions(scene, beyondWall, scene.targetId, false, .02, 0, Clock::now() + 10s);
+    CHECK(limited.failure == PlanFailure::nodeLimit && limited.action == 1 && limited.route.segments.empty());
+}
+
 void pullOutOfUnrecoverableReverse() {
     auto scene = openYard();
     scene.vehicle.axle = AxleResponse{1, -.5, -.2, .4, .45, .35, .04, .08};
@@ -193,6 +203,7 @@ int main() try {
     orderedActions();
     angledReverseAndForwardStage();
     rejectedActionsNeverYieldAPrefix();
+    distinguishesNodeLimitFromAnExhaustedFrontier();
     pullOutOfUnrecoverableReverse();
     cacheIdentity();
 } catch (const std::exception& e) {

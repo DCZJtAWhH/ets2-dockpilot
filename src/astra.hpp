@@ -52,7 +52,7 @@ struct Request {
     std::vector<std::string> missing{};
     std::variant<std::monostate, Arrived, Rejected> previous{};
 
-    // The extended input is only for local experiments. Not part of the HTTP allowlist.
+    // Build the allowlisted planning input used by the offline tool and HTTP client.
     std::string planningInput() const;
 };
 enum class Kind { full, stage, moreViews, hold };

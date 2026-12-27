@@ -135,7 +135,7 @@ class Guard {
         if (std::abs(t.speedMps) > 5.0 / 3.6) return "OVERSPEED";
         if (t.engineGear * t.speedMps < 0 && !stopped(t)) return "WRONG_DIRECTION";
         if (shifting && now - shifting >= Command::shiftTimeoutUs) return "SHIFT_FAILED";
-        if (unparking && now - unparking >= 2000000) return "PARK_FAILED";
+        if (unparking && now - unparking >= Command::unparkTimeoutUs) return "PARK_FAILED";
         return nullptr;
     }
     Output protect(Id now, const Telemetry& t, auto& report) {

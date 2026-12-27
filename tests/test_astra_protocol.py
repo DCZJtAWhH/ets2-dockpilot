@@ -205,6 +205,23 @@ class PlanningProtocol(unittest.TestCase):
                     for actual, value in zip(decoded["pose"], world_stop):
                         self.assertAlmostEqual(actual, value)
 
+    def test_invalid_ground_masks_stop_before_transport(self):
+        if not self.native:
+            return
+        for mask in ("missing", "size", "channels", "image"):
+            with self.subTest(mask=mask):
+                print(json.dumps({"mask": mask}), file=self.native.stdin, flush=True)
+                self.assertEqual(self.native.stdout.readline().strip(), "ASTRA_INVALID")
+
+    def test_model_hazards_need_same_class_current_pixel_evidence(self):
+        if not self.native:
+            return
+        for hazards, expected in (("matching", "corroborated"), ("swapped", "unverified"),
+                                  ("fixed", "unverified"), ("intrusion", "unverified"), ("hole", "unverified")):
+            with self.subTest(hazards=hazards):
+                print(json.dumps({"hazards": hazards}), file=self.native.stdin, flush=True)
+                self.assertEqual(self.native.stdout.readline().strip(), expected)
+
     def test_ambiguous_or_nonfinite_action_is_rejected(self):
         raw = json.dumps(SAMPLES["replies"]["reverse"])
         for value, expected in [('0, "x_m": 1', "ASTRA_JSON"), ("1e999", "ASTRA_NUMBER"),

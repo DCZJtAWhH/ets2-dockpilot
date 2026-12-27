@@ -10,7 +10,7 @@ struct PlanSnapshot {
     bool targetVerified;
 };
 
-enum class RejectPlan { observation, identity, target, profile, notStopped, action, noRoute, timeout,
+enum class RejectPlan { observation, identity, target, profile, notStopped, action, noRoute, nodeLimit, timeout,
                         fold, unsafe, stageSpace };
 
 struct PlanRejection {
@@ -29,6 +29,7 @@ struct PlanRejection {
             case RejectPlan::notStopped: return "NOT_STOPPED";
             case RejectPlan::action: return "PLAN_ACTION";
             case RejectPlan::noRoute: return "NO_SAFE_PLAN";
+            case RejectPlan::nodeLimit: return "PLAN_NODE_LIMIT";
             case RejectPlan::timeout: return "PLAN_TIMEOUT";
             case RejectPlan::fold: return "FOLD_LIMIT";
             case RejectPlan::stageSpace: return "STAGE_NO_SPACE";
@@ -96,11 +97,9 @@ inline PlanRejection unavailable(std::string_view field) {
     return {RejectPlan::observation, 0, {}, {}, {}, {std::string(field)}};
 }
 
-inline PlanRejection blocked(unsigned action, const Scene& scene, const Rig& rig, double available, double required,
+inline PlanRejection blocked(unsigned action, double available, double required,
                              RejectPlan reason = RejectPlan::unsafe) {
-    const auto at = trailerSdkPose(scene, rig.trailer);
     PlanRejection result{reason, action};
-    if (std::isfinite(at.x) && std::isfinite(at.y)) result.conflict = cv::Point2d{at.x, at.y};
     if (std::isfinite(available)) result.available = available;
     if (std::isfinite(required)) result.required = required;
     return result;
@@ -109,8 +108,8 @@ inline PlanRejection blocked(unsigned action, const Scene& scene, const Rig& rig
 inline PlanRejection unsafe(unsigned action, const std::optional<SweepClearance>& conflict,
                             RejectPlan reason = RejectPlan::unsafe) {
     if (!conflict) return {reason, action};
-    return {reason, action, cv::Point2d{conflict->trailer.x, conflict->trailer.y},
-            conflict->available, conflict->required};
+    // A failed sample supplies a clearance bound, not a witnessed obstacle point.
+    return blocked(action, conflict->available, conflict->required, reason);
 }
 
 inline std::optional<PlanRejection> preflight(const PlanSnapshot& snapshot, const Response& response, Id now) {
@@ -150,8 +149,8 @@ inline std::optional<PlanRejection> preflight(const PlanSnapshot& snapshot, cons
     const auto age = double(now - snapshot.captured) / 1e6;
     const auto gap = clearance(scene, scene.rig);
     const auto required = stoppingDistance(scene.vehicle, 0, age);
-    if (!(gap > required)) return blocked(0, scene, scene.rig, gap, required);
-    if (scene.reason == "blocked") return PlanRejection{RejectPlan::unsafe};
+    if (!(gap > required)) return blocked(0, gap, required);
+    if (scene.reason == "blocked" || scene.targetOccupied) return PlanRejection{RejectPlan::unsafe};
     return {};
 }
 
@@ -171,6 +170,7 @@ inline PlanRejection cannotSolve(const ActionPlan& failure, const Proposal& prop
     const auto action = static_cast<unsigned>(failure.action);
     switch (failure.failure) {
         case PlanFailure::timeout: return {RejectPlan::timeout, action};
+        case PlanFailure::nodeLimit: return unsafe(action, failure.conflict, RejectPlan::nodeLimit);
         case PlanFailure::targetChanged: return {RejectPlan::target, action};
         case PlanFailure::invalidScene: return unavailable("planning_scene");
         case PlanFailure::reverseUnrecoverable: return {RejectPlan::fold, action};
@@ -178,7 +178,7 @@ inline PlanRejection cannotSolve(const ActionPlan& failure, const Proposal& prop
             const auto stop = atRequestedStop(scene, proposal.actions.at(action - 1));
             const auto gap = clearance(scene, stop);
             const auto required = stoppingDistance(scene.vehicle, 0, age);
-            if (gap <= required) return blocked(action, scene, stop, gap, required);
+            if (gap <= required) return blocked(action, gap, required);
             return unsafe(action, failure.conflict, RejectPlan::noRoute);
         }
         default: return {RejectPlan::action, action};
@@ -202,13 +202,11 @@ inline std::optional<PlanRejection> checkRoute(ValidatedPlan& plan, const Scene&
     const auto finalAction = static_cast<unsigned>(plan.actions.size());
     if (plan.kind == Kind::full && !atTarget(stop.rig, scene.target))
         return PlanRejection{RejectPlan::target, finalAction};
-    if (plan.kind == Kind::stage && !hasAdjustmentSpace(scene, stop, age)) {
-        const auto at = trailerSdkPose(scene, stop.rig.trailer);
-        return PlanRejection{RejectPlan::stageSpace, finalAction, cv::Point2d{at.x, at.y}};
-    }
+    if (plan.kind == Kind::stage && !hasAdjustmentSpace(scene, stop, age))
+        return PlanRejection{RejectPlan::stageSpace, finalAction};
 
     route.stats.minimum = INFINITY;
-    double seconds{};
+    double seconds = sample.parked ? double(Command::unparkTimeoutUs) / 1e6 : 0;
     auto direction = sample.engineGear;
     for (size_t i = 0; i < route.segments.size(); ++i) {
         auto& leg = route.segments[i];

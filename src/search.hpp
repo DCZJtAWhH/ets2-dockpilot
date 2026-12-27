@@ -10,7 +10,7 @@
 #include <span>
 
 namespace dp {
-enum class PlanFailure { none, invalidScene, targetChanged, invalidAction, reverseUnrecoverable, noSolution, timeout };
+enum class PlanFailure { none, invalidScene, targetChanged, invalidAction, reverseUnrecoverable, noSolution, nodeLimit, timeout };
 
 struct ActionPlan {
     Route route;
@@ -261,7 +261,7 @@ class Search {
                       std::abs(rig.articulation));
     }
 
-    Route expand(Stage stage, double initialSteer, unsigned maxNodes) const {
+    Route expand(Stage stage, double initialSteer, unsigned maxNodes, bool* nodeLimit = nullptr) const {
         const auto& scene = stage.scene;
         auto& stats = stage.stats;
         const bool widePull = !stage.action && stats.stage == 4 && scene.vehicle.axle.has_value();
@@ -277,11 +277,13 @@ class Search {
         Route best{};
         decltype(rank(best, stage, initialSteer)) bestRank{};
         unsigned candidates = 0;
-        while (!open.empty() && maxNodes-- && candidates < 8 && Clock::now() < stage.deadline) {
+        auto stale = [&](const Node& node) { return node.direction && costs.at(key(node)) < node.cost; };
+        while (!open.empty() && maxNodes && candidates < 8 && Clock::now() < stage.deadline) {
+            --maxNodes;
             auto parent = open.top().second;
             open.pop();
             const Node from = nodes[parent];
-            if (from.direction && costs.at(key(from)) < from.cost) continue;
+            if (stale(from)) continue;
             ++stats.nodes;
             for (int direction : {-1, 1}) {
                 if (!stage.allowed(from, direction)) continue;
@@ -348,6 +350,10 @@ class Search {
                     nodes.push_back(n);
                 }
             }
+        }
+        if (nodeLimit && !maxNodes) {
+            while (!open.empty() && stale(nodes[open.top().second])) open.pop();
+            *nodeLimit = !open.empty();
         }
         stats.length = best.stats.length;
         stats.minimum = best.stats.minimum;
@@ -456,9 +462,10 @@ public:
                 return {{}, i + 1, PlanFailure::reverseUnrecoverable};
             SearchStats stats{};
             std::optional<SweepClearance> conflict;
-            auto leg = expand({from, ageSeconds, stats, false, deadline, &stop, dock, &conflict}, steer, 8000);
+            bool nodeLimit{};
+            auto leg = expand({from, ageSeconds, stats, false, deadline, &stop, dock, &conflict}, steer, 8000, &nodeLimit);
             if (Clock::now() >= deadline) return {{}, i + 1, PlanFailure::timeout};
-            if (leg.segments.empty()) return {{}, i + 1, PlanFailure::noSolution, conflict};
+            if (leg.segments.empty()) return {{}, i + 1, nodeLimit ? PlanFailure::nodeLimit : PlanFailure::noSolution, conflict};
             auto& segment = leg.segments.front();
             from.rig = segment.knots.back().rig;
             steer = segment.knots.back().steer;
