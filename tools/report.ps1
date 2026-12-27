@@ -381,6 +381,12 @@ function Get-Trial($Plan, $Results, $Attempts) {
     $jobs = @{}
     $attemptCounts = @{}
     $taskCounts = @{}
+    foreach ($attempt in $Attempts.Values) {
+        $task = $attempt.task
+        if (!$task) { continue }
+        if ($taskCounts[$task]) { $blockers += 'duplicate_job' }
+        $taskCounts[$task]++
+    }
     foreach ($review in $reviews.samples) {
         $key = "$($review.run_id)/$($review.attempt_id)"
         $duplicateReview = $review.job -and $jobs.ContainsKey($review.job)
@@ -391,11 +397,6 @@ function Get-Trial($Plan, $Results, $Attempts) {
             $review.reviewed -is [bool] -and $review.reviewed
         if (!$verified) { $blockers += 'missing_review' }
         $attemptCounts[$key]++
-        $task = $Attempts[$key].task
-        if ($task) {
-            if ($taskCounts[$task]) { $blockers += 'duplicate_job' }
-            $taskCounts[$task]++
-        }
         foreach ($risk in 'collision','wrong_target','false_success','resumed_after_revoke','stale_input') {
             $value = $review.$risk
             if ($value -is [bool] -and !$value) { continue }
