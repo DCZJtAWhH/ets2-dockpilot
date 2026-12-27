@@ -10,6 +10,11 @@ function Read-Calibration([string]$Id) {
     if ($LASTEXITCODE) { throw "Calibration failed for $Id" }
 }
 $rows = @(Read-Calibration 101)
+if ($rows[0].wheel_status -ne 'not_subscribed' -or $rows[1].wheel_status -ne 'measured' -or
+    $rows[1].wheel_valid -ne 48 -or $rows[1].wheel_subscribed -ne 48 -or
+    $rows[1].brake -ne 0 -or $rows[1].parking_brake -ne $false -or $rows[1].throttle -ne 0) {
+    throw 'Missing per-frame channel and feedback diagnostics'
+}
 if ($rows.Count -ne 4 -or $rows[0].match -ne 'matched' -or $null -ne $rows[0].axle_angle_rad -or
     $rows[1].captured_us -ne 200000 -or $rows[1].observation_id -ne 1 -or
     [Math]::Abs($rows[1].axle_angle_rad - .09) -gt .000001 -or
@@ -28,10 +33,40 @@ foreach ($case in @(@(102,-2,5428.5),@(103,2,10000))) {
 }
 $faults = 'parking brake','epoch','job','pause','throttle','load','missing channel','reversal',
           'release','missing onset','no standstill confirmation','gap','reversal at onset'
+function Get-TrialSummary {
+    & "$PSScriptRoot/../tools/trial-report.ps1" -Bin $Bin -Batch 9 -Items @(
+        @{test=1;start=1;recording='102';source='synthetic';role='fit'},
+        @{test=2;start=2;recording='103';source='synthetic';role='review'},
+        @{test=3;start=1;recording='110';source='synthetic';role='fit'},
+        @{test=4;start=3;kg=9000}
+    )
+}
+$json = Get-TrialSummary
+$static = & "$PSScriptRoot/../tools/trial-report.ps1" -Bin $Bin -Batch 10 -Items @(
+    @{test=1;start=1;recording='101';source='synthetic';role='fit'}
+) | ConvertFrom-Json
+if ($static.groups[0].direction -ne 0 -or $static.groups[0].samples -ne 2 -or
+    $static.groups[0].wheels -ne 1 -or 'motion' -notin $static.groups[0].recapture) {
+    throw 'Stationary measurements disappeared from the report'
+}
+$report = $json | ConvertFrom-Json
+if ($json -cne (Get-TrialSummary) -or $report.groups.Count -ne 3 -or $report.groups[0].direction -ne -1 -or
+    $report.groups[0].worst_m -ne .2 -or $report.groups[1].worst_us -ne 300000 -or
+    $report.groups[1].role -ne 'review' -or $report.groups[2].excluded.parking_brake -ne 1 -or
+    $report.pending[0].test -ne 4) { throw 'Unstable or incorrectly pooled trial report' }
 for ($i = 0; $i -lt $faults.Length; $i++) {
     if (Read-Calibration (110 + $i) | Where-Object stop) { throw "Contaminated stop accepted for $($faults[$i])" }
 }
+foreach ($case in @(@(110,'parking_brake'),@(117,'reversal'),@(121,'sample_gap'),@(120,'unconfirmed'))) {
+    if (!(Read-Calibration $case[0] | Where-Object stop_rejected -eq $case[1])) {
+        throw "Missing stop exclusion for $case"
+    }
+}
 $arc = @(Read-Calibration 130)
+$short = & "$PSScriptRoot/../tools/trial-report.ps1" -Bin $Bin -Batch 10 -Items @(
+    @{test=2;start=1;recording='130';source='synthetic';role='fit'}
+) | ConvertFrom-Json
+if ($short.groups | Where-Object min_creep_mps) { throw 'A short arc is not stable creep' }
 if ($arc[1].travel_m -lt .09999 -or $arc[5].travel_m -gt -.09999 -or
     [Math]::Abs($arc[1].steer_rad - [Math]::Atan(.382406)) -gt .000001 -or
     [Math]::Abs($arc[5].steer_rad - [Math]::Atan(.382406)) -gt .000001 -or
@@ -120,4 +155,12 @@ if ($LASTEXITCODE -or $lyon.Count -ne 2 -or $lyon[0].target_id -ne 1 -or
     $lyon[0].arc_status -ne 'complete' -or [Math]::Abs($lyon[0].target_rad + 1.57079633) -gt .001 -or
     $lyon[1].arc_status -ne 'partial' -or $lyon[1].target_id -or $null -ne $lyon[1].occupancy) {
     throw 'Lyon requires a complete projected outline, even with just one mapped bay'
+}
+$review = & "$PSScriptRoot/../tools/trial-report.ps1" -Bin $Bin -Batch 8 -Items @(
+    @{test=5;start=2;recording='160';source='synthetic';role='review';yard=$candidate;views=@(1,2)
+      annotations=@{landmarks='shutter';adjacent='unknown';occlusion='left';temporary='unknown'}}
+) | ConvertFrom-Json
+if ($review.yard[0].selected.Count -ne 1 -or $review.yard[0].selected[0].observation_id -ne 1 -or
+    $review.yard[0].missing[0] -ne 2 -or $review.yard[0].annotations.landmarks -ne 'shutter') {
+    throw 'Expected only the complete verified stationary view and a missing-view entry'
 }

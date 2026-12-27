@@ -60,7 +60,12 @@ struct ControlData {
         if (request.status.firstAcceptance)
             result += std::format(R"(,"first_acceptance_us":{})", request.status.firstAcceptance);
         if (!detailed || !t.captured) return result;
-        result += std::format(R"(,"connected":{})", value(t.has(coupling), !!t.connected));
+        result += std::format(R"(,"connected":{},"sample_epoch":{},"sample_job":{})",
+                              value(t.has(coupling), !!t.connected), t.epoch, t.job);
+        if (t.angles.subscribed)
+            result += std::format(R"(,"wheel_subscribed":{},"wheel_valid":{},"left_rad":{},"right_rad":{})",
+                t.angles.subscribed, t.angles.valid, value(t.angles.measured(4), t.angles.radians[4]),
+                value(t.angles.measured(5), t.angles.radians[5]));
         result += std::format(
             R"(,"speed_mps":{},"gear":{})"
             R"(,"steering":{},"brake":{},"throttle":{},"parking_brake":{})"
@@ -173,7 +178,7 @@ class Log {
     Id seq{}, dropped{}, peak{};
     Id failures{};
     std::atomic<bool> limited{};
-    const bool recording = enabled(L"DOCKPILOT_RECORD");
+    std::atomic<bool> recording{enabled(L"DOCKPILOT_RECORD")};
     // Writer-owned. Only fill in details omitted from the original events.
     std::array<Sample, ControlData::contextLimit> recent{};
     size_t cursor{};
@@ -280,7 +285,7 @@ class Log {
             if (e.control->sample.captured) row.observation.simulation = e.control->sample.sim;
         }
         if (row.event == "attempt.requested") {
-            row.observation.fields += std::format(R"(,"debug_recording":{})", recording);
+            row.observation.fields += std::format(R"(,"debug_recording":{})", recording.load());
             if (e.control && e.control->sample.job)
                 row.observation.fields += std::format(R"(,"job_id":{})", e.control->sample.job);
         }
@@ -318,6 +323,7 @@ class Log {
     }
 public:
     bool degraded() const { return limited; }
+    void recordDetails() { recording = true; }
     Log(Write sink, Source identity)
         : write(std::move(sink)), source(identity), writer([this] { drain(); }) {}
     ~Log() {

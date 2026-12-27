@@ -27,6 +27,7 @@ private:
     std::deque<Sample> pending;
     Id active{}, lastSampled{}, nextImage{};
     bool failed{};
+    Id written{}, writtenAt{};
     std::jthread writer;
 
     void report(const Sample& sample, const char* event, const char* reason = "") {
@@ -92,6 +93,11 @@ private:
                 }
                 output->append(sample.batch, sample.now, sample.frame, sample.observation,
                                sample.attempt ? Command::lifetimeUs : 0);
+                if (sample.attempt && !sample.batch.empty()) {
+                    lock.lock();
+                    written = current;
+                    writtenAt = sample.batch.back().captured;
+                }
             } catch (...) {
                 lock.lock();
                 failed = true;
@@ -105,6 +111,11 @@ private:
 public:
     Recorder(Log& journal, Id gameRun)
         : log(journal), run(gameRun), writer([this](std::stop_token stop) { drain(stop); }) {}
+
+    Id flushed(Id recording) {
+        std::lock_guard lock(mutex);
+        return !failed && recording == written ? writtenAt : 0;
+    }
 
     void finish() {
         std::lock_guard lock(mutex);

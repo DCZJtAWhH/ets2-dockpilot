@@ -1,5 +1,5 @@
 #pragma once
-#include "control.hpp"
+#include "trial.hpp"
 #include <cmath>
 #include <numbers>
 #include <utility>
@@ -123,6 +123,10 @@ class Guard {
         if (parkingMode && now - attemptId >= Command::parkingLimitUs) return "EXPIRED";
         if (current.seq ? now >= current.expires : now - attemptId >= Command::lifetimeUs) return "EXPIRED";
         if (t.job != job) return "JOB_CHANGED";
+        if (trial) {
+            if (auto reason = trial->check(t, false)) return reason;
+            if (!saveVerified) return "SAVE_NOT_VERIFIED";
+        }
         if (parkingMode) {
             if (rigFailure(t)) return "UNCONFIRMED";
             if (auto reason = t.geometry.trailerFailure()) return reason;
@@ -218,6 +222,9 @@ class Guard {
             (!c.stop && c.direction != 1 && c.direction != -1 &&
                 !(c.direction == 0 && c.brake == 1 && !c.steer))) return "INVALID_COMMAND";
         if (parkingMode && !validPhase(c)) return "INVALID_COMMAND";
+        if (trial && (std::abs(c.steer) > float(trial->steering) || c.throttle > .2f ||
+            c.status.reason.back() || (c.stop && (c.throttle || c.steer || c.direction || c.brake != 1))))
+            return "INVALID_COMMAND";
         return nullptr;
     }
     void revoke(const char* reason, auto& report) {
@@ -263,6 +270,8 @@ class Guard {
             t.has(steering) && t.has(throttle) && t.has(brake) && t.has(parkingBrake);
     }
 public:
+    const TrialPlan* trial{};
+    bool saveVerified{};
     Id authorization() const { return abortReason ? 0 : grant; }
     Id attempt() const { return attemptId; }
     Id requested() const { return abortReason ? 0 : attemptId; }
@@ -422,7 +431,8 @@ public:
                 }
             }
             if (current.stop && !abortReason) {
-                if (!parkingMode) revoke("TEST_STOP", report);
+                if (trial) revoke(current.status.reason.data(), report);
+                else if (!parkingMode) revoke("TEST_STOP", report);
                 else if (current.status.phase == Phase::accepted) {
                     const auto sample = current.status.firstAcceptance;
                     if (sample <= firstMotion || sample > current.issued || sample > t.captured ||
@@ -455,12 +465,16 @@ public:
         else if (!instance) refusal = "CORE_LOST";
         else if (!focused || t.paused || keys.inactive || keys.inputTimeout || takeover(keys, originalBrakes))
             refusal = "NOT_READY";
+        else if (trial) {
+            refusal = trial->check(t, true);
+            if (!refusal && !saveVerified) refusal = "SAVE_NOT_VERIFIED";
+        }
         else if (parkingRequested) {
             refusal = rigFailure(t);
             if (!refusal) refusal = t.geometry.trailerFailure();
         }
         if (refusal) {
-            report("attempt.finished", parkingRequested ? refusal : "NOT_READY");
+            report("attempt.finished", parkingRequested || trial ? refusal : "NOT_READY");
             attemptId = 0;
             return {};
         }

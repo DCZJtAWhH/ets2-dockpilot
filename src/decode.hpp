@@ -56,10 +56,10 @@ inline std::string typedFields(const JsonObject& data, std::initializer_list<con
 
 inline std::string controlFields(const JsonObject& data) {
     return typedFields(data,
-        {L"phase_id", L"resume_seconds", L"view", L"requested_view",
+        {L"phase_id", L"resume_seconds", L"view", L"requested_view", L"sample_epoch", L"sample_job",
          L"authorization_id", L"command_id", L"captured_us", L"speed_mps", L"gear", L"steering",
          L"brake", L"throttle", L"target_steering", L"target_throttle", L"target_brake",
-         L"direction", L"issued_us", L"expires_us"},
+         L"direction", L"issued_us", L"expires_us", L"wheel_subscribed", L"wheel_valid", L"left_rad", L"right_rad"},
         {L"parking_brake", L"connected", L"up", L"down", L"park", L"stop"});
 }
 
@@ -168,7 +168,7 @@ inline Row decode(std::string_view line, std::string_view run) {
         "self_check.passed", "self_check.failed", "attempt.requested", "attempt.rejected",
         "attempt.finished", "attempt.interrupted", "observation", "observation.failed", "recording.failed",
         "profile.invalid", "profile.loaded", "profile.released", "recording.suspended", "recording.sampled",
-        "control.request", "maneuver",
+        "control.request", "maneuver", "trial.recording", "trial.preflight",
         "astra.review", "astra.route", "plan", "recovery", "authorization.granted", "authorization.revoked",
         "brake.handover", "brake.released", "input.applied", "input.rejected", "input.feedback", "input.motion",
         "input.cleared", "takeover.requested", "takeover.player", "safety.brake_requested",
@@ -184,6 +184,9 @@ inline Row decode(std::string_view line, std::string_view run) {
         "NO_SAFE_PLAN", "PLAN_TIMEOUT", "FOLD_LIMIT", "BLOCKED", "BLOCKED_TIMEOUT", "NO_PROGRESS", "TARGET_CHANGED", "DEVIATION",
         "RESUMING", "SATURATION", "ALIGNED", "PULL_REQUIRED", "OVERSHOOT",
         "NO_JOB", "MOVING", "TRAILER_DISCONNECTED",
+        "SAVE_NOT_VERIFIED", "NO_CLEARANCE", "WRONG_BUILD", "WRONG_JOB", "WRONG_RIG", "WRONG_LOAD", "WRONG_START",
+        "WHEEL_UNSUBSCRIBED", "WHEEL_MISSING", "WHEEL_SIGN", "TRIAL_COMPLETE", "STEER_LIMIT",
+        "SAMPLE_GAP", "LEG_LIMIT", "RECORDING_FAILED", "RECORDING_STALE",
         "STEERABLE_TRAILER", "UNKNOWN_TRAILER_AXLES", "INVALID_TRAILER_GEOMETRY",
         "COMPLETED", "ALREADY_ACCEPTED", "DISPLAY_UNAVAILABLE", "UNSUPPORTED", "VIEW_LOST",
         "LOCAL_OVERRIDE", "ASTRA_STOP", "ASTRA_INVALID", "ASTRA_UNAVAILABLE", "ASTRA_DISABLED", "REFINING", "NOT_RECOGNIZED", "CONTACT_RISK", "OLD_PROMPT", "LOW_RATE", "UNSUPPORTED_BUILD"};
@@ -226,10 +229,14 @@ inline Row decode(std::string_view line, std::string_view run) {
         if (json.GetNamedValue(L"sim_time").ValueType() != winrt::Windows::Data::Json::JsonValueType::Null)
             row.observation.simulation = number(json, L"sim_time");
     }
-    if ((row.event == "observation" || row.event == "recording.failed" || row.event == "recording.sampled") &&
+    if ((row.event == "observation" || row.event == "trial.preflight" || row.event == "recording.failed" || row.event == "recording.sampled") &&
         json.GetNamedValue(L"recording_id").ValueType() != winrt::Windows::Data::Json::JsonValueType::Null)
         row.observation.recording = number(json, L"recording_id");
-    if (row.event == "recording.failed" || row.event == "recording.sampled") {
+    if (row.event == "trial.recording") {
+        row.observation.recording = number(json, L"recording_id");
+        row.observation.fields = typedFields(data, {L"batch_id", L"test_id", L"start_id", L"cargo_kg",
+                                                   L"target_mps", L"fps", L"first"}, {L"review"});
+    } else if (row.event == "recording.failed" || row.event == "recording.sampled") {
         row.observation.fields = typedFields(data, {L"observation_id"}, {});
     } else if (row.event == "astra.review" || row.event == "astra.route") {
         row.observation.fields = typedFields(data,

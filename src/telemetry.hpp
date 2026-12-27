@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cmath>
 #include <optional>
 #include <string_view>
 #include <type_traits>
@@ -109,6 +110,14 @@ struct Telemetry {
     struct WheelAngles {
         uint32_t subscribed{}, valid{};
         std::array<float, 12> radians{};
+        bool measured(unsigned i) const {
+            return (subscribed & valid & (1u << i)) && std::abs(radians[i]) <= 1.570797f;
+        }
+        const char* status() const {
+            if ((subscribed & 48) != 48) return "not_subscribed";
+            if (!measured(4) || !measured(5)) return "missing";
+            return "measured";
+        }
         bool operator==(const WheelAngles&) const = default;
     } angles{};
     bool has(Channel c) const { return (available & (1u << c)) != 0; }
@@ -122,6 +131,32 @@ inline bool matchesCode(const auto& code, std::string_view expected) {
 inline bool matchesJob(const Telemetry& t, std::string_view city, std::string_view company) {
     return t.job && matchesCode(t.city, city) && matchesCode(t.company, company);
 }
+
+inline bool matchesRig(const RigGeometry& g, std::string_view truck, std::string_view trailer) {
+    return !g.additionalTrailer && matchesCode(g.truck, truck) && matchesCode(g.trailer, trailer);
+}
+
+struct AxleLayout {
+    double hookZ{}, wheelZ[3]{}, halfTrack{}, tolerance{.02};
+
+    bool valid() const {
+        return hookZ < wheelZ[0] && wheelZ[0] < wheelZ[1] && wheelZ[1] < wheelZ[2] &&
+               halfTrack > 0 && tolerance > 0 && tolerance <= .02;
+    }
+    bool matches(const RigGeometry& g) const {
+        const auto& c = g.config;
+        auto within = [&](double a, double b) { return std::abs(a - b) < tolerance; };
+        if (g.trailerWheels != 6 || g.additionalTrailer ||
+            (c.source != TrailerConfig::Source::trailer && c.source != TrailerConfig::Source::trailer0) ||
+            c.empty || !c.countKnown || !c.hookKnown || !within(c.hook.z, hookZ) ||
+            !within(c.hook.x, 0) || c.positions != 63 || c.steerKnown != 63 || c.steerable != 48) return false;
+        for (unsigned i = 0; i < 6; ++i) {
+            if (!within(c.wheels[i].z, wheelZ[i / 2]) ||
+                !within(c.wheels[i].x, i % 2 ? halfTrack : -halfTrack)) return false;
+        }
+        return true;
+    }
+};
 
 static_assert(std::is_trivially_copyable_v<Telemetry>);
 static_assert(offsetof(Telemetry, geometry) == 296);

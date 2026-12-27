@@ -26,6 +26,7 @@ Command Monitor::update(const Message& request) {
     if (request.sample.captured > lastSample) {
         std::lock_guard lock(mutex);
         lastSample = request.sample.captured;
+        plan = request.trial;
         if (pending.size() >= 64) pending.pop_front();
         pending.push_back(request.sample);
     }
@@ -43,7 +44,9 @@ Monitor::Monitor(Log& log, DWORD game, Id run) : parking(log, astra::openAI()), 
         const Site* released{};
         Survey survey;
         std::optional<Recorder> recorder;
-        bool record = enabled(L"DOCKPILOT_RECORD");
+        const bool debug = enabled(L"DOCKPILOT_RECORD");
+        bool record = debug, manual{}, prepared{};
+        Id checked{};
         if (record) recorder.emplace(log, run);
         const bool observe = enabled(L"DOCKPILOT_OBSERVE");
         Id suspended{}, recordingSince{};
@@ -71,12 +74,30 @@ Monitor::Monitor(Log& log, DWORD game, Id run) : parking(log, astra::openAI()), 
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
             started = monoUs();
+            if (!checked || started - checked >= 1000000) {
+                checked = started;
+                Id owner{};
+                std::ifstream(dataRoot() / "trial.capture") >> owner;
+                manual = run && run == owner;
+                prepared = fs::exists(dataRoot() / "trial.txt");
+            }
             std::deque<Telemetry> batch;
+            TrialPlan trial;
+            Id attempt{};
             {
                 std::lock_guard lock(mutex);
+                // A newly published parking attempt must not be evaluated
+                // against a batch taken before its first telemetry arrived.
                 batch.swap(pending);
+                attempt = parking.attempt();
+                if (prepared) trial = plan;
             }
-            auto attempt = parking.attempt();
+            const bool requested = debug || manual || trial.batch;
+            if (record != requested && (!requested || !recordingFailed)) {
+                record = requested;
+                if (record) recorder.emplace(log, run);
+                else recorder->finish();
+            }
             if (record && attempt != lastAttempt) {
                 recorder->finish();
                 recordingSince = attempt ? attempt : (batch.empty() ? started : batch.back().captured);
@@ -134,6 +155,7 @@ Monitor::Monitor(Log& log, DWORD game, Id run) : parking(log, astra::openAI()), 
                                                 std::move(batch), stale ? Frame{} : frame, stale ? Observation{} : obs,
                                                 world.calibratedView() != 0});
                 recordingId = result.value_or(0);
+                if (!recordingId) recordingFailed = true;
                 if (!result) record = false;
             }
             bool changed = seq == 1 || attempt != lastAttempt ||
@@ -176,9 +198,18 @@ Monitor::Monitor(Log& log, DWORD game, Id run) : parking(log, astra::openAI()), 
             if (attempt) parking.observe(attempt, seq, obs, frame, std::move(scene),
                                          response, world.calibratedView(), data,
                                          site ? site->folder : fs::path{}, failure, changed);
-            if (changed && !data.fields.empty()) log.record("observation", "", attempt, {}, std::move(data));
+            if (changed && !data.fields.empty()) {
+                if ((trial.batch || manual) && latest.captured) {
+                    auto reason = now - latest.captured > 150000 || latest.paused ? "STALE_TELEMETRY" :
+                        trial.batch ? trial.check(latest, true) : TrialPlan::rig(latest);
+                    log.record("trial.preflight", reason ? reason : "", 0, {}, {{}, latest.sim, recordingId},
+                               ControlData{0, 0, {}, latest});
+                }
+                log.record("observation", "", attempt, {}, std::move(data));
+            }
         }
     } catch (...) {
+        recordingFailed = true;
         log.record("observation.failed", "OBSERVER_ERROR");
     }
 }) {}

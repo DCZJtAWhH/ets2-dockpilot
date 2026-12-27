@@ -12,11 +12,13 @@ class Exchange {
     Countdown countdown{};
     Id sampledPeer{}, authorizedPeer{};
     Command pending{};
+    TrialPlan plan{};
     Log* journal{};
     std::optional<bool> bindings;
     ControlData lastInput{}, lastFeedback{};
     void logBindings() {
         if (journal && bindings) {
+            if (plan.batch) journal->recordDetails();
             journal->record("bindings.checked", *bindings ? "" : "INVALID_BINDINGS", 0, {}, {}, ControlData{});
             bindings.reset();
         }
@@ -32,8 +34,9 @@ public:
         journal = log;
         logBindings();
     }
-    void binding(bool valid) {
+    void binding(bool valid, TrialPlan trial = {}) {
         std::lock_guard lock(mutex);
+        plan = valid ? trial : TrialPlan{};
         bindings = valid;
         logBindings();
     }
@@ -77,7 +80,8 @@ public:
         message.attempt = attempt;
         message.testAuthorization = parking ? 0 : grant;
         message.authorization = parking ? grant : 0;
-        message.released = parking && grant && released;
+        message.trial = plan;
+        message.released = (parking || plan.batch) && grant && released;
         message.countdown = countdown;
         message.firstMotion = firstMotion;
     }

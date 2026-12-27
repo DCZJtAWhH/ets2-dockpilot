@@ -29,6 +29,21 @@ function New-Event([string]$Source, [int]$Sequence, [int]$Time, [string]$Event, 
 
 $plugin = Join-Path $folder 'plugin-456-0.jsonl'
 $core = Join-Path $folder 'core-456-0.jsonl'
+$owner = New-Event core 1 20 trial.recording 42 | ConvertFrom-Json
+$owner | Add-Member -NotePropertyMembers @{recording_id=9}
+$owner.data | Add-Member -NotePropertyMembers @{batch_id=7;test_id=1}
+$owner | ConvertTo-Json -Compress | Set-Content $core -Encoding Ascii
+$protected = New-Event plugin 2 30 input.applied 42 | ConvertFrom-Json
+$protected | Add-Member -NotePropertyMembers @{sim_time=30}
+$protected.data | Add-Member -NotePropertyMembers @{authorization_id=42;command_id=$null;target_steering=.1}
+@(
+    New-Event plugin 1 10 attempt.requested 42
+    $protected | ConvertTo-Json -Compress
+    New-Event plugin 3 40 attempt.finished 42
+) | Set-Content $plugin -Encoding Ascii
+$incomplete = & "$PSScriptRoot/../tools/trial-report.ps1" -Bin $Bin -Run 123 -Batch 7 | ConvertFrom-Json
+if ($incomplete.runs[0].gaps -or $incomplete.runs[0].steering_response.Count -or
+    $incomplete.pending[0].recording -ne 9) { throw 'A protective correction has no steering command' }
 @(
     New-Event plugin 1 10 attempt.requested 42
     New-Event plugin 3 30 attempt.finished 42
@@ -104,7 +119,7 @@ if ($LASTEXITCODE -ne 0 -or $trace[-1].gaps -ne 0 -or $trace[-1].result -ne 'rej
 }
 
 $startup = $trace | Where-Object event -eq 'plugin.loaded'
-if ($startup.mod_version -ne '0.1.0' -or $startup.protocol_version -ne 9 -or
+if ($startup.mod_version -ne '0.1.0' -or $startup.protocol_version -ne 10 -or
     $startup.game_sdk_version -ne 65538 -or !($startup.PSObject.Properties.Name -contains 'game_build')) {
     throw 'missing version evidence'
 }

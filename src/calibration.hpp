@@ -28,12 +28,20 @@ struct ServiceStop {
     Id onset{}, response{};
     double startSpeed{}, distance{};
 
-    void update(std::ostream& out, const Telemetry& before, const Telemetry& now) {
+    const char* fault(const Telemetry& before, const Telemetry& now) const {
         if (!before.has(brake) || !before.has(parkingBrake) || !before.has(throttle) ||
-            !now.has(brake) || !now.has(parkingBrake) || !now.has(throttle) ||
-            before.parked || now.parked || before.accelerator || now.accelerator ||
-            !(now.serviceBrake > 0 && now.serviceBrake <= 1) ||
-            (onset && startSpeed * now.speedMps < 0 && std::abs(now.speedMps) > .02)) {
+            !now.has(brake) || !now.has(parkingBrake) || !now.has(throttle)) return "missing_channel";
+        if (before.parked || now.parked) return "parking_brake";
+        if (before.accelerator || now.accelerator) return "throttle";
+        if (!(now.serviceBrake > 0 && now.serviceBrake <= 1)) return "release";
+        if ((onset ? startSpeed : before.speedMps) * now.speedMps < 0 && std::abs(now.speedMps) > .02)
+            return "reversal";
+        return nullptr;
+    }
+    void update(std::ostream& out, const Telemetry& before, const Telemetry& now) {
+        if (auto reason = fault(before, now)) {
+            if (onset || (!before.serviceBrake && now.serviceBrake && std::abs(before.speedMps) > .02))
+                out << std::format(R"(,"stop_rejected":"{}")", reason);
             *this = {};
             return;
         }
@@ -222,7 +230,11 @@ class CalibrationRun {
     void motion(std::ostream& out, const Telemetry& t, const Rig& rig) {
         out << std::format(R"(,"cargo_kg":{},"speed_mps":{},"gear":{})", t.geometry.cargoKg, t.speedMps, t.engineGear);
         if (t.has(steering)) out << std::format(R"(,"steering":{})", t.steer);
-        if (previous && !continuous(*previous, t)) reset();
+        if (previous && !continuous(*previous, t)) {
+            if (stop.onset || (!previous->serviceBrake && t.serviceBrake))
+                out << R"(,"stop_rejected":"sample_gap")";
+            reset();
+        }
         if (previous) {
             stop.update(out, *previous, t);
             turn(out, t, rig);
@@ -234,22 +246,32 @@ class CalibrationRun {
 public:
     WorldModel world;
 
-    void write(std::ostream& out, std::string_view recording, Id id, const RigSurvey& survey, const Telemetry& t) {
+    void finish(std::ostream& out, std::string_view recording) const {
+        if (stop.onset)
+            out << std::format(R"({{"recording_id":"{}","onset_us":{},"stop_rejected":"unconfirmed"}})",
+                               recording, stop.onset) << '\n';
+    }
+
+    void write(std::ostream& out, std::string_view recording, Id id, const RigSurvey& survey, const Telemetry& t,
+               std::string_view owner) {
         if (!t.captured || t.captured == last) return;
         if (t.captured < last) throw std::invalid_argument("out of order telemetry");
         last = t.captured;
         const auto reason = survey.match(t);
         out << std::format(R"({{"recording_id":"{}","observation_id":{},"captured_us":{},"rig_version":{},"match":"{}")",
-                           recording, id, last, survey.version, reason);
+                           recording, id, last, survey.version, reason) << owner;
         if (reason == "matched" && t.has(truckPose) && t.has(trailerPose)) {
             const auto& g = t.geometry;
             const auto rear = local(t.truck, survey.origin, t.rearZ);
             const auto body = local(t.trailer, survey.origin);
             const auto pin = offset(rear, g.hitch), hook = offset(body, -g.config.hook.z);
             const auto& a = t.angles;
-            const auto measured = [&](unsigned i) {
-                return (a.valid & a.subscribed & (1u << i)) && std::isfinite(a.radians[i]);
-            };
+            const auto measured = [&](unsigned i) { return a.measured(i); };
+            out << std::format(R"(,"wheel_status":"{}","wheel_valid":{},"wheel_subscribed":{},"epoch":{},"job":{})",
+                               a.status(), a.valid, a.subscribed, t.epoch, t.job);
+            if (t.has(brake)) out << std::format(R"(,"brake":{})", t.serviceBrake);
+            if (t.has(throttle)) out << std::format(R"(,"throttle":{})", t.accelerator);
+            if (t.has(parkingBrake)) out << std::format(R"(,"parking_brake":{})", !!t.parked);
             Rig rig{rear, body, wrap(rear.angle - body.angle)};
             if (measured(4) && measured(5)) rig.axleAngle = .5 * (double(a.radians[4]) + a.radians[5]);
             out << std::format(R"(,"truck_x_m":{},"truck_y_m":{},"truck_rad":{},"trailer_x_m":{},"trailer_y_m":{})"
@@ -262,8 +284,14 @@ public:
                                measured(4) && measured(5) ? std::format("{}", rig.axleAngle) : "null");
             if (!t.paused && t.has(speed) && t.has(gear) && std::isfinite(t.speedMps) && g.cargoKg >= 0)
                 motion(out, t, rig);
-            else reset();
-        } else reset();
+            else {
+                if (stop.onset) out << R"(,"stop_rejected":"invalid_motion")";
+                reset();
+            }
+        } else {
+            if (stop.onset) out << R"(,"stop_rejected":"rig_changed")";
+            reset();
+        }
         out << "}\n";
     }
 };

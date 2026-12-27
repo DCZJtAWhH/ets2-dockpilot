@@ -118,6 +118,15 @@ if(BUILD_TESTING)
     set_tests_properties(slow_disk PROPERTIES TIMEOUT 10)
     add_executable(peer tests/peer.cpp)
     add_executable(host tests/host.cpp tests/host.rc)
+    add_executable(trial_host tests/host.cpp tests/trial.rc)
+    target_link_libraries(trial_host PRIVATE opencv_world)
+    add_test(NAME trial COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
+        -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/trial.ps1" "$<TARGET_FILE_DIR:trial_host>")
+    add_test(NAME trial_tool COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
+        -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/trial-tool.ps1" "$<TARGET_FILE_DIR:trial_host>")
+    add_test(NAME trial_heavy COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
+        -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/trial.ps1" "$<TARGET_FILE_DIR:trial_host>" trial_heavy)
+    set_tests_properties(trial trial_heavy PROPERTIES TIMEOUT 35 WORKING_DIRECTORY "$<TARGET_FILE_DIR:host>")
     target_link_libraries(host PRIVATE opencv_world)
     add_dependencies(host opencv_runtime)
     add_executable(parking-core WIN32 src/core.cpp src/monitor.cpp)
