@@ -210,12 +210,24 @@ if ($trial.threshold_met -ne $true -or $trial.successes -ne 95 -or $trial.by_dep
     throw 'boundary of 95/100 with five rejections scored incorrectly'
 }
 
+# Keep the earlier rejected export but omit its review and review the later success.
+$originalReviews = $reviews
+$reviews = $reviews[1..($reviews.Count - 1)]
+Write-Attempt 2 completed COMPLETED 1 -Job 1
+$trial = Get-Trial
+if ($trial.threshold_met -or $trial.successes -ne 94 -or $trial.by_depot.'1' -ne 18 -or
+    $trial.blockers -notcontains 'duplicate_job' -or $trial.blockers -notcontains 'sample_mismatch') {
+    throw 'a later completed attempt counted when the earlier rejected attempt was omitted from reviews'
+}
+$reviews = $originalReviews
+Write-Attempt 2 completed COMPLETED 1
+
 # The same completed attempt cannot serve two independently reviewed jobs.
 $reviews[2].attempt_id = 2
 $trial = Get-Trial
 if ($trial.threshold_met -or $trial.successes -ne 93 -or $trial.by_depot.'1' -ne 17 -or
-    $trial.blockers -notcontains 'sample_mismatch') {
-    throw 'duplicate reviewed jobs reusing a completed attempt inflated the release counts'
+    $trial.blockers -notcontains 'sample_mismatch' -or $trial.blockers -contains 'duplicate_job') {
+    throw 'duplicate reviews inflated attempt counts or were treated as distinct game attempts'
 }
 $reviews[2].attempt_id = 3
 
