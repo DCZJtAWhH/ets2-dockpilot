@@ -41,6 +41,12 @@ int main() try {
             if (mode == L"rejected") request.previous = astra::Rejected{2, "BLOCKED", cv::Point2d{95, 33}, .4};
             if (mode == L"unknown") request.previous = astra::Rejected{0, "PLAN_OBSERVATION", {}, {}, .8, {},
                                                                       {"rear_axle_angles"}};
+            if (mode == L"changed") {
+                astra::Rejected prior{2, "BLOCKED"};
+                prior.failed = astra::Action{-1, {99, 38, angle}, .2};
+                prior.space = astra::SpaceChange{2, 1, 0, 3};
+                request.previous = std::move(prior);
+            }
             std::cout << request.planningInput() << std::endl;
             continue;
         }

@@ -150,6 +150,40 @@ inline bool profile(Route& route, const Scene& scene, double ageSeconds) {
     return !route.segments.empty();
 }
 
+inline double estimatedSegmentSeconds(const TravelSegment& leg, const Vehicle& v, int gear, double age) {
+    double seconds = v.stopSeconds + v.reactionDelay(age);
+    if (leg.direction * double(gear) <= 0)
+        seconds += double(Command::shiftTimeoutUs) / 1e6 * std::abs(double(gear) - leg.direction);
+    for (size_t i = 1; i < leg.knots.size(); ++i) {
+        const auto& a = leg.knots[i - 1];
+        const auto& b = leg.knots[i];
+        const auto speed = a.speed + b.speed;
+        if (!(speed > 0 && std::isfinite(speed))) return INFINITY;
+        seconds += 2 * (b.s - a.s) / speed;
+    }
+    return seconds;
+}
+
+inline bool hasAdjustmentSpace(const Scene& scene, const Knot& stop, double age) {
+    const auto& v = scene.vehicle;
+    if (!(std::abs(stop.rig.articulation) < v.recoverable)) return false;
+    // Prove room to make a meaningful crawl in at least one direction while
+    // retaining the verified wheel angle. The probe is never an action.
+    constexpr double step = .2;
+    constexpr unsigned checks = 9;
+    for (const int direction : {-1, 1}) {
+        Rig rig = stop.rig;
+        double minimum = INFINITY;
+        unsigned i{};
+        for (; i < checks; ++i) {
+            if (!sweep(scene, rig, direction * step, stop.steer, v.creep, age, minimum)) break;
+            rig = advanceRig(v, rig, direction * step, stop.steer);
+        }
+        if (i == checks && std::abs(rig.articulation) < v.recoverable) return true;
+    }
+    return false;
+}
+
 class Tracking {
     double integral{};
     size_t index{};

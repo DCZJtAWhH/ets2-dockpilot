@@ -12,7 +12,9 @@ inline constexpr std::wstring_view planningFields =
     L"limits.steer_rate_rad_s,limits.recoverable_rad,limits.hard_rad,limits.margin_m,limits.stop_m,limits.bodies,"
     L"arrival.longitudinal_m,arrival.lateral_m,arrival.heading_rad,arrival.articulation_rad,error.position_m,error.heading_rad,"
     L"previous.result,previous.actual,previous.expected,previous.action,previous.reason,previous.conflict_m,"
-    L"previous.shortfall_m,previous.required_m,previous.available_m,previous.missing";
+    L"previous.shortfall_m,previous.required_m,previous.available_m,previous.missing,previous.failed_action,"
+    L"previous.space_change,previous.space_change.occupied_added,previous.space_change.occupied_removed,"
+    L"previous.space_change.unknown_added,previous.space_change.unknown_removed";
 Transport openAI();
 struct Target {
     std::array<cv::Point2d, 6> corners;
@@ -20,10 +22,14 @@ struct Target {
     bool matches(const Target&) const;
 };
 std::optional<Target> verify(const Observation&, const Scene&, cv::Size);
+struct SpaceChange {
+    size_t occupiedAdded{}, occupiedRemoved{}, unknownAdded{}, unknownRemoved{};
+};
 struct Arrived {
     Pose expected; // SDK reference in yard coordinates, as in Action.
     double articulation;
     Rig actual; // Axle references in yard coordinates.
+    std::optional<SpaceChange> space{};
 };
 struct Rejected {
     unsigned action;
@@ -31,6 +37,8 @@ struct Rejected {
     std::optional<cv::Point2d> conflict{};
     std::optional<double> shortfall{}, required{}, available{};
     std::vector<std::string> missing{};
+    std::optional<ParkingAction> failed{};
+    std::optional<SpaceChange> space{};
 };
 struct Request {
     Id instance, attempt, observation, captured;

@@ -1,6 +1,6 @@
 # Astra 入库规划协议 v1
 
-[ADR 0014](adr/0014-model-led-parking.md) 将入库方案和驾驶控制分开。[ParkingSession](../src/parking.hpp) 在停稳时请求方案，并用更新的同步观测复核任务、目标车位、车组位姿、弧角及占用。现场复核通过的运动方案仍保持制动并报 `ASTRA_UNVERIFIED`，等待整条轨迹、换向、折叠边界、扫掠和停车余量验证。保持停车报 `ASTRA_STOP`。补视角最多切换一次，等待新帧重新确认目标后再次请求。缺少标定、新视角无法确认目标或再次请求补视角时报 `ASTRA_VIEW_UNAVAILABLE`。自由文本只供解释。
+[ADR 0014](adr/0014-model-led-parking.md) 将入库方案和驾驶控制分开。[ParkingSession](../src/parking.hpp) 确认连续停稳后请求方案，用新的同步观测核对任务、目标车位、车组位姿、弧角及占用，整条轨迹验证与起步前复核通过后才执行。全程方案的正常换向沿用已验证动作。阶段停稳、偏差或验证拒绝后沿用原尝试及剩余时间再次请求，等待中保持制动。保持停车报 `ASTRA_STOP`。补视角最多切换一次，等待新帧重新确认目标后再次请求。缺少标定、新视角无法确认目标或再次请求补视角时报 `ASTRA_VIEW_UNAVAILABLE`。自由文本只供解释。
 
 ## 离线复现
 
@@ -30,7 +30,9 @@ $env:DOCKPILOT_ASTRA_FIELDS = @(
     'limits.steer_rate_rad_s,limits.recoverable_rad,limits.hard_rad,limits.margin_m,limits.stop_m,limits.bodies'
     'arrival.longitudinal_m,arrival.lateral_m,arrival.heading_rad,arrival.articulation_rad,error.position_m,error.heading_rad'
     'previous.result,previous.actual,previous.expected,previous.action,previous.reason,previous.conflict_m'
-    'previous.shortfall_m,previous.required_m,previous.available_m,previous.missing'
+    'previous.shortfall_m,previous.required_m,previous.available_m,previous.missing,previous.failed_action'
+    'previous.space_change,previous.space_change.occupied_added,previous.space_change.occupied_removed'
+    'previous.space_change.unknown_added,previous.space_change.unknown_removed'
 ) -join ','
 ```
 
@@ -43,7 +45,7 @@ $env:DOCKPILOT_ASTRA_FIELDS = @(
 | `limits` | 轴距、铰接点偏移、挂车有效轴距、最大转角与转角速度、可恢复角与硬限、余量及停车距离。车身框 bodies 为 [是否挂车,前向偏移,左向偏移,半长,半宽]，牵引车偏移相对后轴，挂车偏移相对 SDK 参考点 |
 | `error, missing, remaining_s` | 目标位置和方向误差、缺测项列表、同一次尝试剩余秒数（至多 180） |
 | `arrival` | 由本地 [atTarget](../src/motion.hpp) 采用的纵向、横向、航向和铰接角容差。模型无权覆盖 |
-| `previous` | 首轮为 null。到达时 result=arrived，actual 和 expected 各为 [x,y,挂车航向,铰接角]。拒绝时 result=rejected，给出动作序号 action（从 1 起，整轮拒绝为 0）、原因 reason、冲突点 conflict_m 和欠缺余量 shortfall_m。未知冲突点或余量填 null。可附所需余量 required_m、可用余量下界 available_m 和缺测项 missing |
+| `previous` | 首轮为 null。到达时 result=arrived，actual 和 expected 各为 [x,y,挂车航向,铰接角]。拒绝时 result=rejected，给出动作序号 action（从 1 起，整轮拒绝为 0）、原因 reason、冲突点 conflict_m 和欠缺余量 shortfall_m。未知冲突点或余量填 null。可附所需余量 required_m、可用余量下界 available_m、缺测项 missing 和 failed_action [方向,x,y,挂车航向,铰接角]。space_change 汇报两轮之间新增和消失的占用框及未知区框数量，以本轮几何为准 |
 
 位姿为 [x,y,航向]，用米和弧度，逆时针为正。以货场中的目标挂车 SDK 参考点 T 为原点，目标航向 θ 为 +x，左侧为 +y。货场点 P 的局部坐标为 R(−θ)(P−T)，局部航向为 wrap(航向−θ)。回复中的局部停稳点 p 转回 T+R(θ)p，航向为 wrap(θ+局部航向)。R 是二维旋转。铰接角为 wrap(牵引车航向−挂车航向)，wrap 归一到 [−π,π)。画面角度不参与此变换。
 
