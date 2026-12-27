@@ -31,6 +31,9 @@ int main() try {
     std::string line;
     while (std::getline(std::cin, line)) {
         auto row = JsonObject::Parse(winrt::to_hstring(line));
+        const bool sdkOffset = row.GetNamedBoolean(L"sdk_offset", false);
+        scene.trailerSdkToModel = sdkOffset ? -5 : 0;
+        scene.rig.trailer.angle = angle + (sdkOffset ? std::atan2(.6, .8) : 0);
         if (row.HasKey(L"request")) {
             auto mode = row.GetNamedString(L"request");
             request.previous = {};
@@ -47,6 +50,14 @@ int main() try {
             auto& p = *reply.proposal;
             using enum astra::Kind;
             CHECK(p.targetId == 7 && !p.reason.empty());
+            if (sdkOffset) {
+                CHECK(p.actions.size() == 1 && (p.kind == full || p.kind == stage));
+                const auto& action = p.actions.front();
+                std::cout << std::format(R"({{"kind":"{}","pose":[{},{},{},{}]}})", p.kind == full ? "full" : "stage",
+                                         action.trailer.x, action.trailer.y, action.trailer.angle, action.articulation)
+                          << std::endl;
+                continue;
+            }
             if (p.kind == stage) {
                 CHECK(p.improvement == "Increase lateral clearance" && p.recheck.size() == 2);
                 CHECK(p.actions.size() == 1 && p.actions[0].direction == 1);
