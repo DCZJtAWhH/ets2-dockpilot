@@ -62,8 +62,9 @@ void rejectsBlockedSecondActionAndRevalidatesCorrection() {
     const auto blocked = trial.verify();
     const auto* rejection = std::get_if<PlanRejection>(&blocked);
     CHECK(rejection && rejection->action == 2);
-    CHECK(rejection->conflict && rejection->available && rejection->required);
-    CHECK(*rejection->available < *rejection->required);
+    const auto feedback = rejection->feedback();
+    CHECK(!feedback.conflict && feedback.available && feedback.required && feedback.shortfall);
+    CHECK(*feedback.available < *feedback.required && *feedback.shortfall > 0);
 
     trial.proposal.kind = Kind::stage;
     trial.proposal.actions = {{1, {10, 0, 0}, 0}};
@@ -92,8 +93,50 @@ void rechecksNewOccupancyBeforeRelease() {
                                trial.now, Clock::now() + 60s);
     const auto* rejection = std::get_if<PlanRejection>(&checked);
     CHECK(rejection && rejection->reason == RejectPlan::unsafe && rejection->action == 1);
-    CHECK(rejection->conflict && rejection->required && rejection->available);
+    CHECK(!rejection->conflict && rejection->required && rejection->available);
     CHECK(*rejection->required >= *rejection->available);
+}
+
+void rejectsOccupiedBayEvenWhenStageAvoidsIt() {
+    Trial trial;
+    trial.proposal.kind = Kind::stage;
+    trial.proposal.actions = {{1, {10, 0, 0}, 0}};
+    auto original = trial.verify();
+    CHECK(std::holds_alternative<ValidatedPlan>(original));
+
+    trial.latest.targetOccupied = true;
+    auto blocked = trial.verify();
+    const auto* rejection = std::get_if<PlanRejection>(&blocked);
+    CHECK(rejection && rejection->reason == RejectPlan::unsafe && rejection->action == 0);
+
+    auto fresh = trial.newest();
+    auto checked = recheckPlan(std::get<ValidatedPlan>(std::move(original)), fresh, trial.response,
+                               trial.now, Clock::now() + 60s);
+    rejection = std::get_if<PlanRejection>(&checked);
+    CHECK(rejection && rejection->reason == RejectPlan::unsafe && rejection->action == 0);
+}
+
+void reservesTimeToReleaseParkingBrake() {
+    Trial trial;
+    trial.current.sample.engineGear = 1;
+    trial.proposal.kind = Kind::stage;
+    trial.proposal.actions = {{1, {8.4, 0, 0}, 0}};
+    auto withinBudget = [&] {
+        return validatePlan(trial.search, trial.proposal, trial.previous(), trial.newest(),
+                            trial.response, trial.now, Clock::now() + 3500ms);
+    };
+    auto original = withinBudget();
+    CHECK(std::holds_alternative<ValidatedPlan>(original));
+
+    trial.current.sample.parked = 1;
+    const auto blocked = withinBudget();
+    const auto* rejection = std::get_if<PlanRejection>(&blocked);
+    CHECK(rejection && rejection->reason == RejectPlan::timeout && rejection->action == 1);
+    const auto checked = recheckPlan(std::get<ValidatedPlan>(std::move(original)), trial.newest(), trial.response,
+                                     trial.now, Clock::now() + 3500ms);
+    rejection = std::get_if<PlanRejection>(&checked);
+    CHECK(rejection && rejection->reason == RejectPlan::timeout && rejection->action == 1);
+    CHECK(std::holds_alternative<ValidatedPlan>(trial.verify()));
 }
 
 void releasesOnlyACompleteRefreshedRoute() {
@@ -157,7 +200,7 @@ void refusesBlindCorridorAndInsufficientStoppingDistance() {
     trial.latest.unknown = 1;
     trial.proposal.actions = {{-1, {}, 0}};
     auto blind = std::get<PlanRejection>(trial.verify());
-    CHECK(blind.reason == RejectPlan::noRoute && blind.action == 1 && blind.conflict);
+    CHECK(blind.reason == RejectPlan::noRoute && blind.action == 1 && !blind.conflict);
     CHECK(blind.available && blind.required && *blind.available <= *blind.required);
 
     trial.latest = trial.source;
@@ -168,7 +211,7 @@ void refusesBlindCorridorAndInsufficientStoppingDistance() {
     trial.latest.occupiedCount = 1;
     auto cannotStop = std::get<PlanRejection>(trial.verify());
     CHECK(cannotStop.reason == RejectPlan::unsafe && cannotStop.action == 0);
-    CHECK(cannotStop.available && cannotStop.required && *cannotStop.available < *cannotStop.required);
+    CHECK(!cannotStop.conflict && cannotStop.available && cannotStop.required && *cannotStop.available < *cannotStop.required);
 }
 
 void rejectsStageThatLeavesNoAdjustmentSpace() {
@@ -181,12 +224,14 @@ void rejectsStageThatLeavesNoAdjustmentSpace() {
     CHECK(geometric.failure == PlanFailure::none);
     const auto noSpace = std::get<PlanRejection>(trial.verify());
     CHECK(noSpace.reason == RejectPlan::stageSpace && noSpace.action == 1);
-    CHECK(noSpace.conflict && !noSpace.required && !noSpace.available);
+    CHECK(!noSpace.conflict && !noSpace.required && !noSpace.available);
 }
 
 int main() try {
     rejectsBlockedSecondActionAndRevalidatesCorrection();
     rechecksNewOccupancyBeforeRelease();
+    rejectsOccupiedBayEvenWhenStageAvoidsIt();
+    reservesTimeToReleaseParkingBrake();
     releasesOnlyACompleteRefreshedRoute();
     refusesMissingChangedOrExpiredEvidence();
     refusesBlindCorridorAndInsufficientStoppingDistance();

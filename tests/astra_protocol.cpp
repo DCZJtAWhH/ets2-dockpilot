@@ -31,6 +31,50 @@ int main() try {
     std::string line;
     while (std::getline(std::cin, line)) {
         auto row = JsonObject::Parse(winrt::to_hstring(line));
+        if (row.HasKey(L"mask")) {
+            auto invalid = request;
+            const auto mode = row.GetNamedString(L"mask");
+            if (mode == L"missing") invalid.scene.groundMask.release();
+            if (mode == L"size") invalid.scene.groundMask = cv::Mat::ones(1080, 1919, CV_8U);
+            if (mode == L"channels") invalid.scene.groundMask = cv::Mat::ones(1080, 1920, CV_8UC3);
+            if (mode == L"image") {
+                invalid.image = cv::Mat::zeros(720, 1280, CV_8UC3);
+                invalid.scene.groundMask = cv::Mat::ones(720, 1280, CV_8U);
+            }
+            bool sent{};
+            auto reply = astra::interpret(invalid, [&](std::string) {
+                sent = true;
+                return "";
+            });
+            std::cout << (sent ? "sent" : reply.failure) << std::endl;
+            continue;
+        }
+        if (row.HasKey(L"hazards")) {
+            const auto mode = row.GetNamedString(L"hazards");
+            Scene observed;
+            observed.groundMask = request.scene.groundMask;
+            observed.obstacles = {{{705,205,0}, 10,10}, {{806,189,0}, 20,20}, {{1008,208,0}, 15,15}};
+            observed.fixedCount = observed.occupiedCount = 1;
+            observed.occupiedPixels = cv::Mat::zeros(1080, 1920, CV_8U);
+            observed.unknownPixels = cv::Mat::zeros(1080, 1920, CV_8U);
+            observed.occupiedPixels(cv::Rect(800, 180, 12, 18)).setTo(255);
+            observed.unknownPixels(cv::Rect(1000, 200, 16, 16)).setTo(255);
+            astra::Evidence evidence;
+            if (mode == L"matching") {
+                evidence.obstacles = {{801,181,3,4}};
+                evidence.unknown = {{1001,201,3,4}};
+            } else if (mode == L"swapped") {
+                evidence.obstacles = {{1001,201,3,4}};
+                evidence.unknown = {{801,181,3,4}};
+            } else if (mode == L"fixed") evidence.obstacles = {{701,201,3,4}};
+            else if (mode == L"intrusion") evidence.obstacles = {{820,181,3,4}};
+            else if (mode == L"hole") {
+                evidence.obstacles = {{801,181,3,4}};
+                observed.occupiedPixels.at<uchar>(182, 802) = 0;
+            }
+            std::cout << (evidence.hazardsAgreeWith(observed) ? "corroborated" : "unverified") << std::endl;
+            continue;
+        }
         const bool sdkOffset = row.GetNamedBoolean(L"sdk_offset", false);
         scene.trailerSdkToModel = sdkOffset ? -5 : 0;
         scene.rig.trailer.angle = angle + (sdkOffset ? std::atan2(.6, .8) : 0);

@@ -69,7 +69,7 @@ struct Scene {
     static constexpr double positionLimit = 0.5, headingLimit = 0.15;
     std::optional<unsigned> matches{};
     double positionError{}, headingError{};
-    cv::Mat groundMask{}, groundProjection{};
+    cv::Mat groundMask{}, occupiedPixels{}, unknownPixels{};
     bool targetOccupied{};
     double trailerSdkToModel{}; // Signed longitudinal offset from the SDK origin.
 
@@ -203,10 +203,12 @@ class WorldModel {
         scene.intrusionMetres = span;
         scene.yard.halfLength = std::max(0., scene.yard.halfLength - span);
         scene.yard.halfWidth = std::max(0., scene.yard.halfWidth - span);
+        scene.occupiedPixels = ~(road | dark) & camera.visible;
+        scene.unknownPixels = dark & camera.visible;
         std::vector<Box> current;
-        auto collect = [&](cv::Mat mask, bool unknown) {
+        auto collect = [&](const cv::Mat& pixels, bool unknown) {
             std::vector<std::vector<cv::Point>> contours;
-            cv::findContours(mask & camera.visible, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+            cv::findContours(pixels, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
             for (const auto& contour : contours) {
                 auto area = cv::boundingRect(contour);
                 Box box = projectBox(area, camera);
@@ -223,9 +225,9 @@ class WorldModel {
                 scene.obstacles.push_back(box);
             }
         };
-        collect(~(road | dark), false);
+        collect(scene.occupiedPixels, false);
         scene.occupiedCount = current.size();
-        collect(dark, true);
+        collect(scene.unknownPixels, true);
         previous = std::move(current);
     }
 
@@ -428,7 +430,6 @@ public:
         result.calibratedYard = yard;
         const auto& camera = obs.view == primary.id ? primary : additional;
         result.groundMask = camera.visible;
-        result.groundProjection = camera.projection;
         result.obstacles = fixed;
         result.fixedCount = fixed.size();
         if (obscured) {

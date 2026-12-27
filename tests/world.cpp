@@ -188,6 +188,8 @@ int main() try {
     auto stopped = attempt.next(moving, occupied, 150000);
     CHECK(stopped.reason == "blocked");
     CHECK(stopped.available < 1 && stopped.required > 1.4);
+    CHECK(stopped.occupiedPixels.at<uchar>(125, 240) && !stopped.unknownPixels.at<uchar>(125, 240));
+    CHECK(!stopped.occupiedPixels.at<uchar>(125, 230)); // Outside the raw footprint.
     auto another = telemetry(100000);
     auto intrusion = picture(100000);
     cv::rectangle(intrusion.image, {231, 124}, {251, 136}, cv::Scalar(30, 180, 220), cv::FILLED);
@@ -196,6 +198,8 @@ int main() try {
     cv::rectangle(unknown.image, {231, 135}, {251, 140}, cv::Scalar::all(0), cv::FILLED);
     auto blind = attempt.next(telemetry(150000), unknown);
     CHECK(blind.unknown && blind.reason == "blocked");
+    CHECK(blind.unknownPixels.at<uchar>(137, 240) && !blind.occupiedPixels.at<uchar>(137, 240));
+    CHECK(!blind.occupiedPixels.at<uchar>(125, 240)); // Old occupancy does not survive a fresh frame.
     auto shadow = picture(155000);
     cv::rectangle(shadow.image, {231, 90}, {251, 114}, cv::Scalar::all(0), cv::FILLED);
     CHECK(attempt.next(telemetry(155000), shadow).reason == "blocked");
