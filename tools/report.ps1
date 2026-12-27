@@ -149,6 +149,19 @@ function Read-Attempt($File) {
         $targetBeforeGrant = $false
         $recognizedParked = $false
         $firstAcceptance = $accepted.data.captured_us
+        $missingBay = $null
+        $switchingPhase = 2
+        $viewTimeoutUs = 3000000
+        $viewRequest = $events | Where-Object {
+            $_.event -eq 'control.request' -and $_.process -eq 'core' -and $_.mono_us -ge $grant.mono_us -and
+            $_.data.authorization_id -eq $id -and $_.data.command_id -gt 0 -and
+            $_.data.phase_id -eq $switchingPhase -and $_.data.observation_id -gt 0 -and
+            $_.data.issued_us -gt 0 -and $_.data.issued_us -le $_.mono_us -and
+            $_.data.view -in 1,2 -and $_.data.requested_view -in 1,2 -and $_.data.view -ne $_.data.requested_view -and
+            $_.data.stop -eq $false -and $_.data.direction -eq 0 -and
+            $_.data.target_throttle -eq 0 -and $_.data.target_brake -eq 1
+        } | Select-Object -First 1
+        $viewConfirmedAt = 0
         foreach ($obs in $observations) {
             if (!$valid -or $obs.mono_us -gt $finish.mono_us) { continue }
             if ($obs.data.accepted -and $obs.data.captured_us -lt $firstAcceptance) {
@@ -168,8 +181,38 @@ function Read-Attempt($File) {
                     $parked.data.captured_us -le $parked.mono_us -and
                     $parked.mono_us - $obs.data.captured_us -lt $lifetimeUs
             }
-            # Only a pre-grant view switch can hide a known target or profile.
-            $switching = !$obs.data.target_id -and $obs.mono_us -lt $grant.mono_us
+            $beforeGrant = $obs.mono_us -lt $grant.mono_us
+            $synchronized = $obs.data.captured_us -gt 0 -and $obs.data.frame_us -ge $obs.data.captured_us -and
+                $obs.data.frame_us -le $obs.mono_us -and $obs.mono_us - $obs.data.captured_us -lt $lifetimeUs
+            $held = $synchronized -and $obs.data.observation_id -gt 0 -and $obs.data.connected -eq $true -and
+                $obs.data.paused -eq $false -and $obs.data.prompt -eq 'none' -and $null -ne $obs.data.speed_mps -and
+                [math]::Abs($obs.data.speed_mps) -le .02 -and $obs.data.brake -ge .95 -and $obs.data.brake -le 1
+            $viewInTime = $viewRequest -and !$viewConfirmedAt -and $obs.mono_us -ge $viewRequest.mono_us -and
+                $obs.mono_us - $viewRequest.data.issued_us -lt $viewTimeoutUs -and
+                $obs.data.frame_us -gt $viewRequest.data.issued_us -and
+                $obs.data.observation_id -gt $viewRequest.data.observation_id -and
+                $obs.data.view -eq $viewRequest.data.requested_view
+            $requestedView = $viewInTime -and !$obs.data.target_id -and $held -and
+                $obs.data.view -eq $obs.data.requested_view -and
+                !$obs.data.accepted -and $obs.data.prompt -eq 'none' -and $obs.data.world_reason -eq 'unconfirmed' -and
+                $obs.data.visual_reason -in 'view_changed','no_marker'
+            if ($requestedView) {
+                if ($missingBay -and ($obs.data.captured_us -lt $missingBay.data.captured_us -or
+                    $obs.data.frame_us -le $missingBay.data.frame_us -or
+                    $obs.data.observation_id -le $missingBay.data.observation_id)) {
+                    $valid = $false
+                }
+                $missingBay = $obs
+            } elseif ($missingBay) {
+                if (!$viewInTime -or !$held -or $obs.data.accepted -or
+                    $obs.data.captured_us -lt $missingBay.data.captured_us -or $obs.data.frame_us -le $missingBay.data.frame_us -or
+                    $obs.data.observation_id -le $missingBay.data.observation_id) { $valid = $false }
+                $viewConfirmedAt = $obs.mono_us
+                $missingBay = $null
+            } elseif ($viewInTime -and $held -and $obs.data.target_id -eq $accepted.data.target_id -and !$obs.data.accepted) {
+                $viewConfirmedAt = $obs.mono_us
+            }
+            $switching = !$obs.data.target_id -and ($beforeGrant -or $requestedView)
             if (!$switching) {
                 foreach ($key in 'job_id','target_id','world_version') {
                     if ($obs.data.$key -notmatch '^[1-9]\d*$') { $valid = $false }
@@ -177,7 +220,8 @@ function Read-Attempt($File) {
                 if ($obs.mono_us -lt $grant.mono_us) { $targetBeforeGrant = $true }
             }
             foreach ($key in 'job_id','target_id','world_version','depot_id','rig_id') {
-                if (!$obs.data.$key -and ($switching -or !$accepted.data.$key)) { continue }
+                if (!$obs.data.$key -and (($beforeGrant -and $switching) -or
+                    ($requestedView -and $key -eq 'target_id') -or !$accepted.data.$key)) { continue }
                 if ($obs.data.$key -ne $accepted.data.$key) { $valid = $false }
             }
         }
@@ -193,6 +237,11 @@ function Read-Attempt($File) {
         }
         foreach ($control in $events) {
             if ($control.event -ne 'control.request') { continue }
+            if ($viewRequest -and $control.process -eq 'core' -and $control.mono_us -ge $viewRequest.mono_us -and
+                $control.mono_us -lt $viewConfirmedAt -and
+                ($control.data.direction -ne 0 -or $control.data.target_throttle -ne 0 -or $control.data.target_brake -ne 1)) {
+                $valid = $false
+            }
             $reported = $control.data.first_acceptance_us
             if ($control.data.invalid_first_acceptance -or ($null -ne $reported -and
                 ($reported -is [bool] -or $reported -is [string] -or $reported -ne $firstAcceptance -or
@@ -200,7 +249,7 @@ function Read-Attempt($File) {
                 $valid = $false
             }
         }
-        $valid = $valid -and $targetBeforeGrant -and $recognizedParked
+        $valid = $valid -and $targetBeforeGrant -and $recognizedParked -and (!$viewRequest -or $viewConfirmedAt)
     }
     $profile = $observations | Where-Object { $_.data.world_version -or $_.data.depot_id } | Select-Object -First 1
     $job = $request.data.job_id

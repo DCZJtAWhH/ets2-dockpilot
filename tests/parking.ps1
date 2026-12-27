@@ -146,6 +146,72 @@ foreach ($change in 'same','job_id','world_version','depot_id','rig_id') {
     $expected = if ($change -eq 'same') { 'completed' } else { 'unknown' }
     $failures += @(Test-AttemptResult "view-$change" $expected)
 }
+# After grant, only a confirmed requested view may briefly lack the locked bay.
+foreach ($change in 'same','same-sample','unrequested','driving','rolling','stale','old-image','detach',
+    'job_id','world_version','depot_id','rig_id','target_id','view') {
+    $extra = 0
+    $lines | ForEach-Object {
+        $row = $_ | ConvertFrom-Json
+        if (!$extra -and $row.attempt_id -eq $id -and $row.event -eq 'observation' -and $row.data.target_id -and
+            !$row.data.accepted -and $row.data.captured_us -gt $grant.mono_us + 3000) {
+            $issued = [Math]::Min($row.mono_us - 2000, $row.data.frame_us - 2500)
+            if ($change -ne 'unrequested') {
+                $hold = $_ | ConvertFrom-Json
+                $hold.mono_us -= 2000
+                $hold.event = 'control.request'
+                $hold.data = @{
+                    dropped=0; queue_peak=0; write_failures=0; authorization_id=$id; command_id=1; phase_id=2
+                    view=1; requested_view=2; direction=0; target_throttle=0; target_brake=1; stop=$false
+                    issued_us=$issued; observation_id=$row.data.observation_id - 2
+                }
+                $hold | ConvertTo-Json -Depth 4 -Compress
+                ++$extra
+                if ($change -eq 'driving') {
+                    ++$hold.seq
+                    $hold.mono_us += 500
+                    $hold.data.direction = -1
+                    $hold.data.target_throttle = .2
+                    $hold.data.target_brake = 0
+                    $hold | ConvertTo-Json -Depth 4 -Compress
+                    ++$extra
+                }
+            }
+            $view = $_ | ConvertFrom-Json
+            $view.seq += $extra
+            $view.mono_us -= 1000
+            $view.data.target_id = $null
+            $view.data.view = 2
+            $view.data.speed_mps = if ($change -eq 'rolling') { .1 } else { 0 }
+            $view.data.brake = 1
+            --$view.data.observation_id
+            if ($change -ne 'stale') {
+                $view.data.captured_us -= 2000
+                $view.data.frame_us -= 2000
+            }
+            if ($change -eq 'same-sample') {
+                $view.data.captured_us -= 1000
+                $row.data.captured_us = $view.data.captured_us
+            }
+            if ($change -eq 'old-image') { $view.data.captured_us = $view.data.frame_us = $issued }
+            $view.data.visual_reason = 'no_marker'
+            $view.data.world_reason = 'unconfirmed'
+            $view.data | Add-Member -NotePropertyName requested_view -NotePropertyValue 2
+            if ($change -in 'job_id','world_version','depot_id','rig_id') { $view.data.$change = 999 }
+            $view | ConvertTo-Json -Depth 4 -Compress
+            $row.data.speed_mps = 0
+            $row.data.brake = 1
+            if ($change -ne 'view') { $row.data.view = 2 }
+            if ($change -eq 'detach') { $row.data.prompt = 'detach' }
+            if ($change -eq 'target_id') { $row.data.target_id = 999 }
+            ++$extra
+        }
+        if ($extra) { $row.seq += $extra }
+        $row | ConvertTo-Json -Depth 4 -Compress
+    } | Set-Content -LiteralPath (Join-Path $copy.FullName $core.Name) -Encoding Ascii
+    if (!$extra) { throw 'No granted observation for the requested view transition' }
+    $expected = if ($change -in 'same','same-sample') { 'completed' } else { 'unknown' }
+    $failures += @(Test-AttemptResult "granted-view-$change" $expected)
+}
 $motion = @($trace | Where-Object event -eq 'input.motion')
 foreach ($change in 'motionTime','shiftedTime','zeroTime','negativeTime','fractionTime','flagTime','sparseTime',
     'issuedBefore','issuedEqual') {

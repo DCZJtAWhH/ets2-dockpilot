@@ -41,6 +41,7 @@ struct RearAxleAuthorization {
 };
 
 struct Status {
+    static constexpr Id viewTimeoutUs = 3000000;
     Phase phase{};
     std::array<char, 32> reason{};
     unsigned seconds{}, view{}, requestedView{};

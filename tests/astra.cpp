@@ -96,10 +96,11 @@ struct Lyon {
         scene.rig = {{14.6, 0, 0}, {8, 0, 0}, 0};
         scene.yard = {{}, 45, 32};
     }
-    Command tick(ParkingSession& session, unsigned alternate = 0) {
+    Command tick(ParkingSession& session, unsigned alternate = 0, bool sameTelemetry = false) {
         ++request.seq;
         if (!observation) session.update(request);
-        auto now = obs.sample.captured = simulatedTime ? simulatedTime.fetch_add(20000) + 20000 : monoUs();
+        const auto now = simulatedTime ? simulatedTime.fetch_add(20000) + 20000 : monoUs();
+        if (!sameTelemetry) obs.sample.captured = now;
         obs.rig = scene.rig;
         ObservationData data{evidence(observation + 1, obs, Frame{now, image}, scene), {}};
         session.observe(request.attempt, ++observation, obs, Frame{now, image}, scene,
@@ -130,7 +131,7 @@ std::string plan() {
 )";
 }
 
-std::string actionsReply(std::string_view kind, std::initializer_list<ParkingAction> actions) {
+std::string actionsReply(std::string_view kind, std::initializer_list<ParkingAction> actions, unsigned view = 1) {
     auto response = plan();
     const auto offset = response.find('{');
     auto event = JsonObject::Parse(winrt::to_hstring(response.substr(offset)));
@@ -139,6 +140,7 @@ std::string actionsReply(std::string_view kind, std::initializer_list<ParkingAct
     auto proposal = JsonObject::Parse(message.GetNamedString(L"text"));
     using JsonValue = winrt::Windows::Data::Json::JsonValue;
     proposal.SetNamedValue(L"kind", JsonValue::CreateStringValue(winrt::to_hstring(kind)));
+    proposal.SetNamedValue(L"view", JsonValue::CreateNumberValue(view));
     winrt::Windows::Data::Json::JsonArray list;
     for (const auto& action : actions) {
         JsonObject stop;
@@ -213,6 +215,49 @@ void fullPlanShiftsWithoutAskingAgain() {
     CHECK(calls == 1);
 }
 
+void firstDirectionNeedsTheLatestWholeRouteCheck() {
+    Lyon yard;
+    yard.request.attempt = yard.simulatedTime = 1000000;
+    const auto pipe = std::this_thread::get_id();
+    std::atomic<unsigned> beforeDirection{}, calls{};
+    std::atomic<bool> computing{}, resume{}, rejectedLaterAction{};
+    ParkingSession session(yard.log, [&](std::string body) {
+        if (++calls == 1) return actionsReply("full", {{1, {10, 0, 0}, 0}, {-1, {}, 0}});
+        const auto previous = planningInput(std::move(body)).GetNamedObject(L"previous");
+        rejectedLaterAction = previous.GetNamedString(L"result") == L"rejected" &&
+            previous.GetNamedNumber(L"action") == 2;
+        return completed("stop");
+    }, [&] {
+        if (std::this_thread::get_id() != pipe && beforeDirection && ++beforeDirection == 3) {
+            // The release check has finished and the controller is about to decide.
+            computing = true;
+            eventually([&] { return resume.load(); });
+        }
+        return yard.simulatedTime.load();
+    });
+    authorize(yard, session);
+    yard.obs.sample.engineGear = -1; // Forward with zero throttle can still request a shift.
+    CHECK(!session.update(yard.request).direction);
+    beforeDirection = 1;
+    CHECK(!yard.tick(session).direction);
+    eventually([&] { return computing.load(); });
+    yard.scene.obstacles = {{{-1, 0, 0}, .4, 3}};
+    yard.scene.occupiedCount = 1;
+    const auto intervening = yard.tick(session, 0, true);
+    resume = true;
+    CHECK(!intervening.direction && intervening.brake == 1);
+    // This frame reuses the last telemetry sample. Its image still replaces
+    // the old route's clearance evidence before any further telemetry arrives.
+    eventually([&] { return yard.rejectedRound.load(); });
+    eventually([&] {
+        const auto c = yard.tick(session);
+        CHECK(!c.direction && !c.throttle && c.brake == 1);
+        return rejectedLaterAction.load();
+    });
+    CHECK(calls == 2);
+    CHECK(!yard.chosen);
+}
+
 void stageUsesMeasuredArrival(double side) {
     Lyon yard;
     yard.request.attempt = yard.simulatedTime = 1000000;
@@ -248,6 +293,37 @@ void stageUsesMeasuredArrival(double side) {
     driveDirection(yard, session, direction);
     CHECK(calls == 2 && std::abs(reportedSide.load() - side * .06) < 1e-6);
     eventually([&] { return yard.stoppedRound.load(); });
+}
+
+void boundedUnknownLeavesTheStageAvailable() {
+    Lyon yard;
+    yard.request.attempt = yard.simulatedTime = 1000000;
+    yard.scene.calibratedYard = yard.scene.yard;
+    yard.scene.yard.halfWidth = 25;
+    yard.scene.obstacles = {{{25, 12, 0}, 1, 1}};
+    yard.scene.unknown = 2; // One mapped region and one unsurveyed boundary.
+    std::atomic<unsigned> calls{};
+    std::atomic<bool> arrived{};
+    ParkingSession session(yard.log, [&](std::string body) {
+        const auto input = planningInput(std::move(body));
+        const auto unknown = input.GetNamedArray(L"unknown");
+        CHECK(input.GetNamedArray(L"yard").GetNumberAt(4) == 25);
+        CHECK(unknown.Size() == 1 && unknown.GetArrayAt(0).GetNumberAt(0) == 25);
+        CHECK(unknown.GetArrayAt(0).GetNumberAt(1) == 12);
+        if (++calls == 1) return actionsReply("stage", {{1, {10, 0, 0}, 0}});
+        arrived = input.GetNamedObject(L"previous").GetNamedString(L"result") == L"arrived";
+        return completed("stop");
+    }, [&] { return yard.simulatedTime.load(); });
+    authorize(yard, session);
+    yard.obs.sample.engineGear = 1;
+    driveDirection(yard, session, 1);
+    yard.setStop(10);
+    eventually([&] {
+        const auto c = yard.tick(session);
+        CHECK(!c.direction && c.brake == 1);
+        return arrived.load();
+    });
+    CHECK(calls == 2);
 }
 
 void rejectedPrefixIsNeverDriven() {
@@ -410,6 +486,63 @@ void obstacleNoticeUsesFreshObservationAndActualDisplay() {
     CHECK(timeout.stop && !timeout.direction && std::string_view(timeout.status.reason.data()) == "BLOCKED_TIMEOUT");
 }
 
+void settledObstructionReplansWithinTheSameHold() {
+    Lyon yard;
+    yard.request.attempt = yard.simulatedTime = 1000000;
+    std::atomic<unsigned> calls{};
+    std::atomic<bool> rejected{};
+    ParkingSession session(yard.log, [&](std::string body) {
+        if (++calls == 1) return plan();
+        const auto input = planningInput(std::move(body));
+        const auto previous = input.GetNamedObject(L"previous");
+        rejected = previous.GetNamedString(L"result") == L"rejected" &&
+            previous.GetNamedString(L"reason") == L"PLAN_CHANGED" &&
+            previous.GetNamedArray(L"failed_action").GetStringAt(0) == L"reverse" &&
+            input.GetNamedNumber(L"remaining_s") < 15;
+        // The replacement can start in time even though completing the
+        // twelve-metre stage takes longer than the remaining wait budget.
+        return actionsReply("stage", {{1, {20, 0, 0}, 0}});
+    }, [&] { return yard.simulatedTime.load(); });
+    authorize(yard, session);
+    yard.obs.sample.engineGear = -1;
+    driveDirection(yard, session, -1);
+    yard.scene.reason = "blocked";
+    yard.scene.obstacles = {{{3.6, 0, 0}, .3, 3}};
+    yard.scene.occupiedCount = 1;
+    eventually([&] {
+        const auto c = yard.tick(session);
+        CHECK(!c.stop && !c.direction && c.brake == 1);
+        return c.status.phase == Phase::waiting;
+    });
+
+    yard.scene.reason = "clear";
+    yard.scene.obstacles = {{{-1, 0, 0}, .4, 3}};
+    yard.scene.moving = 1;
+    for (int i = 0; i < 3; ++i) {
+        const auto c = yard.tick(session);
+        CHECK(!c.stop && !c.direction && c.brake == 1 && calls == 1);
+    }
+    yard.scene.moving = 0;
+    yard.obs.sample.engineGear = 1;
+    Id round{};
+    eventually([&] {
+        const auto c = yard.tick(session);
+        CHECK(!c.stop && !c.direction && !c.throttle && c.brake == 1);
+        CHECK(c.authorization == yard.request.attempt);
+        if (c.status.phase == Phase::resuming) round = c.status.resumeRound;
+        return round != 0;
+    });
+    CHECK(rejected && calls == 2);
+    yard.request.countdown = {round, yard.simulatedTime};
+    while (yard.simulatedTime + 60000 < yard.request.countdown.shown + Countdown::durationUs) {
+        yard.simulatedTime += 40000;
+        const auto c = yard.tick(session);
+        CHECK(!c.stop && !c.direction && c.brake == 1 && c.status.resumeRound == round);
+    }
+    driveDirection(yard, session, 1);
+    CHECK(calls == 2);
+}
+
 void validatesThenReleasesOnlyAfterGrant() {
     Lyon yard;
     std::atomic<unsigned> calls{};
@@ -556,6 +689,63 @@ void requestMoreViews() {
     CHECK(calls == 2);
 }
 
+void requestedViewMustRecoverTheLockedBay(bool sameBay, bool expired = false) {
+    Lyon yard;
+    yard.request.attempt = yard.simulatedTime = 1000000;
+    std::atomic<unsigned> calls{};
+    ParkingSession session(yard.log, [&](std::string body) {
+        const auto call = ++calls;
+        if (call == 1) return actionsReply("stage", {{1, {10, 0, 0}, 0}});
+        if (call == 2) return moreViews(1);
+        const auto input = planningInput(std::move(body));
+        CHECK(input.GetNamedNumber(L"view") == 2 && input.GetNamedNumber(L"target_id") == 1);
+        return actionsReply("full", {{-1, {}, 0}}, 2);
+    }, [&] { return yard.simulatedTime.load(); });
+    authorize(yard, session);
+    yard.obs.sample.engineGear = 1;
+    driveDirection(yard, session, 1);
+    yard.setStop(10);
+    eventually([&] {
+        const auto c = yard.tick(session, 2);
+        CHECK(!c.direction && !c.stop && c.brake == 1);
+        return c.status.phase == Phase::switching && c.status.requestedView == 2;
+    });
+    const auto original = yard.obs;
+    yard.obs.view = 2;
+    yard.obs.marker.reset();
+    yard.obs.candidates = 0;
+    yard.obs.reason = "no_marker";
+    yard.scene.targetId = 0;
+    yard.scene.reason = "unconfirmed";
+    for (int i = 0; i < 3; ++i) {
+        const auto c = yard.tick(session, 2);
+        CHECK(!c.direction && !c.stop && c.brake == 1 && calls == 2);
+        CHECK(c.status.phase == Phase::switching && c.status.requestedView == 2);
+    }
+    yard.obs = original;
+    yard.obs.view = 2;
+    yard.obs.sample.engineGear = -1;
+    yard.scene.reason = "clear";
+    yard.scene.targetId = sameBay ? 1 : 2;
+    if (expired) {
+        yard.simulatedTime += Status::viewTimeoutUs;
+        const auto c = yard.tick(session, 2);
+        CHECK(c.stop && !c.direction && c.brake == 1 && calls == 2);
+        CHECK(std::string_view(c.status.reason.data()) == "ASTRA_VIEW_UNAVAILABLE");
+    } else if (sameBay) {
+        eventually([&] {
+            const auto c = yard.tick(session, 2);
+            CHECK(!c.stop && c.authorization == yard.request.attempt);
+            return c.direction == -1 && c.throttle > 0;
+        });
+        CHECK(calls == 3);
+    } else {
+        const auto c = yard.tick(session, 2);
+        CHECK(c.stop && !c.direction && c.brake == 1 && calls == 2);
+        CHECK(std::string_view(c.status.reason.data()) == "TARGET_CHANGED");
+    }
+}
+
 void rejectReply(std::string response, std::string_view expected = {}) {
     Lyon yard;
     ParkingSession session(yard.log, [&](std::string) {
@@ -631,6 +821,13 @@ int main() try {
     CHECK(!astra::openAI());
     staleDuringWait([](Lyon& a) { a.obs.sample.angles.valid = 16; });
     staleDuringWait([](Lyon& a) { a.scene.unknown = 1; });
+    staleDuringWait([](Lyon& a) {
+        a.scene.unknown = 1;
+        a.scene.calibratedYard = a.scene.yard;
+        a.scene.intrusionMetres = .5;
+        a.scene.yard.halfLength -= .5;
+        a.scene.yard.halfWidth -= .5;
+    });
     staleDuringWait([](Lyon& a) { a.scene.targetOccupied = true; });
     staleDuringWait([](Lyon& a) { ++a.obs.sample.job; });
     staleDuringWait([](Lyon& a) { a.scene.rig.truck.x += .5; });
@@ -664,14 +861,17 @@ int main() try {
     };
     run("release validated plan", validatesThenReleasesOnlyAfterGrant);
     run("full plan with shift", fullPlanShiftsWithoutAskingAgain);
+    run("first direction rechecks the full route against the newest observation", firstDirectionNeedsTheLatestWholeRouteCheck);
     run("stage with left deviation", [] { stageUsesMeasuredArrival(-1); });
     run("stage with right deviation", [] { stageUsesMeasuredArrival(1); });
+    run("bounded unknown space leaves a safe stage available", boundedUnknownLeavesTheStageAvailable);
     run("reject blocked prefix", rejectedPrefixIsNeverDriven);
     run("three attempts with unresolved conflict", repeatedRejectionStopsOneAttempt);
     run("authorization revoked while replanning", [] { changesDuringModelWait(false); });
     run("acceptance while replanning", [] { changesDuringModelWait(true); });
     run("model wait exhausts the attempt budget", modelWaitExpiresWithinOriginalAttempt);
     run("obstacle hold and display countdown", obstacleNoticeUsesFreshObservationAndActualDisplay);
+    run("settled obstruction replans without bypassing the displayed countdown", settledObstructionReplansWithinTheSameHold);
     auto adjacent = plan();
     adjacent.replace(adjacent.find("[755,60]"), 8, "[300,250]");
     rejectReply(adjacent, "TARGET_CHANGED");
@@ -679,6 +879,9 @@ int main() try {
     rejectReply(completed("more_views"), "ASTRA_LEGACY");
     rejectReply(moreViews(1), "ASTRA_VIEW_UNAVAILABLE");
     requestMoreViews();
+    run("requested view recovers the same bay under the grant", [] { requestedViewMustRecoverTheLockedBay(true); });
+    run("requested view cannot replace the granted bay", [] { requestedViewMustRecoverTheLockedBay(false); });
+    run("a late view cannot renew the granted bay", [] { requestedViewMustRecoverTheLockedBay(true, true); });
     seekCalibratedViewBeforeSending();
     calibratedGroundExcludesOtherViews();
     recheckReplyAgainstNewPixels();

@@ -333,7 +333,8 @@ class Maneuver {
             clearance(scene, scene.rig) > stoppingDistance(scene.vehicle, t.speedMps, tick.age);
         // A confirmed grant may already be waiting on an obstruction during brake handover.
         if (!last && (!tick.stopped() || (!safe && !blocked))) return tick.finish("NOT_READY");
-        if (!safe || (blocked && (!tick.stopped() || (!prepared && stillBlocked(scene))))) return wait(tick);
+        if (!safe || (blocked && (!tick.stopped() || (prescribed.empty() && !prepared && stillBlocked(scene)))))
+            return wait(tick);
         if (!prescribed.empty() && route.segments.empty()) return recover(tick, recovery ? recovery : "PLAN_CHANGED");
 
         if (prescribed.empty() && (route.segments.empty() || (blocked && !prepared))) {
@@ -344,7 +345,11 @@ class Maneuver {
         if (!prescribed.empty() && blocked) {
             auto preview = tracking;
             auto projected = preview.follow(route.segments[segment], scene, t, tick.dt, response);
-            if (!recheckSuffix(tick, segment, projected.progress)) return wait(tick);
+            if (!recheckSuffix(tick, segment, projected.progress)) {
+                if (scene.moving || !t.has(dp::brake) || !(t.serviceBrake >= .95 && t.serviceBrake <= 1))
+                    return wait(tick);
+                return recover(tick, "PLAN_CHANGED");
+            }
             tracking = {};
         }
         if (prepared && !profile(route, scene, tick.age)) return wait(tick);
@@ -378,6 +383,15 @@ public:
         recovery = nullptr;
         prepared = false;
         startPlan(observation, sample, scene);
+    }
+    void refreshValidatedStart(Route verified) {
+        route = std::move(verified);
+        // No directional command has left the session. Rebase the first
+        // action while retaining any obstruction and countdown history.
+        segment = 0;
+        last = 0;
+        startSegment();
+        recovery = nullptr;
     }
     // ParkingSession may ask for one longitudinal correction after waiting
     // for a game prompt. Profile and follow it through the usual sweep checks.
