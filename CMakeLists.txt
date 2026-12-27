@@ -70,6 +70,7 @@ if(BUILD_TESTING)
     add_dependencies(simulation_test opencv_runtime)
     add_test(NAME simulation COMMAND simulation_test)
     add_test(NAME simulation_lyon COMMAND simulation_test lyon-regression)
+    add_test(NAME simulation_astra_local COMMAND simulation_test astra-local-baseline)
     add_test(NAME simulation_export COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
         -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/simulation.ps1" "$<TARGET_FILE_DIR:simulation_test>")
     add_test(NAME parking_export COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
@@ -161,6 +162,14 @@ if(BUILD_TESTING)
                      parking_intrusion parking_handover_resume)
         add_test(NAME ${scenario} COMMAND host ${scenario})
         set_tests_properties(${scenario} PROPERTIES TIMEOUT 20 WORKING_DIRECTORY "$<TARGET_FILE_DIR:host>")
+    endforeach()
+    foreach(scenario parking_astra_full parking_astra_shift parking_astra_multi
+                     parking_astra_stage_left parking_astra_stage_right parking_astra_reject
+                     parking_astra_oblique_left parking_astra_oblique_right parking_astra_narrow
+                     parking_astra_adjacent parking_astra_unknown parking_astra_disconnect parking_astra_late parking_astra_saturation
+                     parking_astra_recorded parking_astra_recorded_stage)
+        add_test(NAME ${scenario} COMMAND host ${scenario})
+        set_tests_properties(${scenario} PROPERTIES RUN_SERIAL TRUE TIMEOUT 65 WORKING_DIRECTORY "$<TARGET_FILE_DIR:host>")
     endforeach()
     add_test(NAME parking_handover_timeout COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
         -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/handover.ps1" "$<TARGET_FILE_DIR:host>")

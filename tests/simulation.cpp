@@ -5,6 +5,7 @@
 #include "files.hpp"
 #include "maneuver_log.hpp"
 #include "parking.hpp"
+#include "parking_astra.hpp"
 #include "evidence.hpp"
 #include <limits>
 
@@ -82,23 +83,8 @@ struct Attempt {
         auto& rig = scene.rig;
         auto& v = scene.vehicle;
         const double ds = t.speedMps * dt;
-        auto pin = offset(rig.truck, v.hitch);
-        rig.truck = offset(rig.truck, ds);
-        rig.truck.angle = wrap(rig.truck.angle + ds * std::tan(t.steer * v.maxSteer) / v.wheelbase);
-        auto next = offset(rig.truck, v.hitch);
-        double slip = (next.y - pin.y) * std::cos(rig.trailer.angle) - (next.x - pin.x) * std::sin(rig.trailer.angle);
-        if (v.axle) {
-            // Independent Euler plant. These are synthetic gains, never a game profile.
-            const double along = (next.x - pin.x) * std::cos(rig.trailer.angle) +
-                                 (next.y - pin.y) * std::sin(rig.trailer.angle);
-            slip -= along * std::tan(.35 * rig.axleAngle);
-            const auto demand = rig.articulation * (ds > 0 ? -.5 : -.2);
-            rig.axleAngle += (demand - rig.axleAngle) * std::abs(ds) / .4;
-            t.angles.radians[4] = t.angles.radians[5] = float(rig.axleAngle);
-        }
-        next.angle = wrap(rig.trailer.angle + slip / v.drawbar);
-        rig.trailer = offset(next, -v.drawbar);
-        rig.articulation = wrap(rig.truck.angle - rig.trailer.angle);
+        fixture::advance(rig, v, ds, t.steer);
+        if (v.axle) t.angles.radians[4] = t.angles.radians[5] = float(rig.axleAngle);
         if (std::abs(t.speedMps) > .02) CHECK(std::abs(rig.articulation) < v.hard);
         CHECK(clearance(scene, scene.rig) > stoppingDistance(scene.vehicle, t.speedMps, age));
         auto decision = drive.next(42, guard.authorization(), ++seq, t, scene, age, display, 0, t.captured);
@@ -147,7 +133,42 @@ void refinementFeedback(bool overshoot) {
     CHECK(correction.plan == aligned.plan && correction.tracking && correction.tracking->progress == 0);
 }
 
+void compareLocalOnAstraFixture() {
+    Attempt run;
+    run.scene.vehicle = fixture::lyonVehicle;
+    run.scene.yard = {{0,-15,0}, 20.883,24.883};
+    run.scene.target = fixture::bayTarget;
+    run.scene.rig = fixture::LyonPlant{}.rig;
+    run.t.engineGear = -1;
+    run.t.geometry.config.steerable = run.t.angles.valid = run.t.angles.subscribed = 48;
+    const auto start = run.t.captured;
+    double minimum = INFINITY;
+    int direction{};
+    unsigned shifts{};
+    for (unsigned step = 0; step < 9000 && run.guard.attempt(); ++step) {
+        run.step();
+        minimum = std::min(minimum, clearance(run.scene, run.scene.rig));
+        if (run.t.speedMps != 0 && direction != run.t.engineGear) {
+            if (direction) ++shifts;
+            direction = run.t.engineGear;
+        }
+    }
+    CHECK(!run.guard.attempt() && run.t.parked && direction == -1);
+    CHECK(std::ranges::find(run.reasons, "ALIGNED") != run.reasons.end());
+    CHECK(atTarget(run.scene.rig, run.scene.target, run.scene.vehicle.arrival));
+    const auto e = poseError(run.scene.rig.trailer, run.scene.target);
+    const auto result = std::format(
+        R"({{"source":"local_free_search_virtual_time","elapsed_ms":{},"requests":0,"shifts":{},"minimum_static_clearance_m":{},"final_error_m":{},"final_heading_error_rad":{},"terminal":"ALIGNED_AND_PARKED"}})",
+        (run.t.captured - start) / 1000, shifts, minimum, std::hypot(e.x, e.y), std::abs(e.angle));
+    std::ofstream("astra-local-baseline.json") << result << '\n';
+    std::cout << result << '\n';
+}
+
 int main(int argc, char** argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "astra-local-baseline") {
+        compareLocalOnAstraFixture();
+        return 0;
+    }
     if (argc == 2 && (std::string_view(argv[1]) == "lyon-approach" ||
                       std::string_view(argv[1]) == "lyon-regression")) {
         lyonApproaches(std::string_view(argv[1]) == "lyon-approach");
