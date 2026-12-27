@@ -60,6 +60,7 @@ if(BUILD_TESTING)
     target_link_libraries(simulation_test PRIVATE astra)
     add_dependencies(simulation_test opencv_runtime)
     add_test(NAME simulation COMMAND simulation_test)
+    add_test(NAME simulation_lyon COMMAND simulation_test lyon-regression)
     add_test(NAME simulation_export COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
         -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/simulation.ps1" "$<TARGET_FILE_DIR:simulation_test>")
     add_test(NAME parking_export COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass

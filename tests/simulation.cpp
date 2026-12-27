@@ -117,39 +117,7 @@ struct Attempt {
 
 #include "placements.hpp"
 
-// Only the starting and parked poses come from the Lyon recording.
-// No recorded commands, inferred wheel angles or real yard clearance.
-void lyonReverse(bool trace, double side = 1.) {
-    Attempt a;
-    auto& v = a.scene.vehicle;
-    v.wheelbase = 3.824060;
-    v.hitch = .460763;
-    v.axle = AxleResponse{1, -.5, -.2, .4, .45, .35, .04, .08};
-    a.t.geometry.config.steerable = 0x30;
-    a.t.angles.valid = a.t.angles.subscribed = 0x30;
-    // Convert SDK poses #3076 and #4099 to the synthetic model's reference point.
-    const auto reference = 5.065781 - v.drawbar;
-    a.place(offset({-22.785675, side * 7.151077, side * 2.914291}, reference), side * -.004025);
-    a.scene.target = offset({-.700562, side * .106064, side * 2.808566}, reference);
-    if (trace) std::cout << "step,truck_x_m,truck_y_m,truck_rad,trailer_x_m,trailer_y_m,trailer_rad,"
-                            "speed_mps,steering,parked\n";
-    bool reversed{};
-    for (int i = 0; i < 9000 && a.guard.attempt(); ++i) {
-        a.step();
-        reversed |= a.t.speedMps < -.02;
-        if (trace) {
-            const auto& rig = a.scene.rig;
-            auto sdk = offset(rig.trailer, -reference);
-            std::cout << std::format("{},{},{},{},{},{},{},{},{},{}\n", a.seq, rig.truck.x, rig.truck.y,
-                rig.truck.angle, sdk.x, sdk.y, sdk.angle, a.t.speedMps, a.t.steer, int(a.t.parked));
-        }
-    }
-    CHECK(reversed && !a.guard.attempt() && a.t.parked && std::abs(a.t.speedMps) <= .02);
-    CHECK(std::ranges::find(a.reasons, "ALIGNED") != a.reasons.end());
-    CHECK(atTarget(a.scene.rig, a.scene.target));
-    CHECK(std::abs(a.scene.rig.articulation) < .1);
-    CHECK(a.output == Output{});
-}
+#include "lyon.hpp"
 
 void refinementFeedback(bool overshoot) {
     Attempt a;
@@ -180,12 +148,18 @@ void refinementFeedback(bool overshoot) {
 }
 
 int main(int argc, char** argv) try {
+    if (argc == 2 && (std::string_view(argv[1]) == "lyon-approach" ||
+                      std::string_view(argv[1]) == "lyon-regression")) {
+        lyonApproaches(std::string_view(argv[1]) == "lyon-approach");
+        return 0;
+    }
     if (argc == 1) {
-        lyonReverse(false);
-        lyonReverse(false, -1.);
+        lyonRun(lyonStarts.back(), 1., false);
+        lyonRun(lyonStarts.back(), -1., false);
     }
     if (argc == 2 && std::string_view(argv[1]) == "lyon") {
-        lyonReverse(true);
+        std::cout << lyonColumns;
+        lyonRun(lyonStarts.back(), 1., true);
         return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "superseded") {
