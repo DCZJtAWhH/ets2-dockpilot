@@ -27,7 +27,7 @@
 
 ## 大模型规划与分阶段入库
 
-以下是 [ADR 0014](adr/0014-model-led-parking.md) 的目标架构。当前 [ParkingSession](../src/parking.hpp) 接收策略建议，[Maneuver](../src/maneuver.hpp) 只据此调整首次搜索顺序。模型指定停稳位姿和跨轮反馈尚未实现。
+以下是 [ADR 0014](adr/0014-model-led-parking.md) 的目标架构。[规划协议 v1](astra-protocol.md) 已支持停稳位姿和跨轮反馈的离线验证。[ParkingSession](../src/parking.hpp) 拒绝旧策略回复，收到有效方案仍保持制动。轨迹验证、执行和跨轮调度尚未接通。
 
 | Astra 的规划结果 | 程序执行范围 | 下一次决策 |
 |---|---|---|

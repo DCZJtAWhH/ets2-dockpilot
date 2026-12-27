@@ -36,7 +36,6 @@ class ParkingSession {
         Telemetry sample;
         Scene scene;
         Response response;
-        Strategy strategy;
         ObservationData evidence;
         fs::path folder;
     };
@@ -59,7 +58,6 @@ class ParkingSession {
         std::optional<Reading> reading;
         std::optional<astra::Request> request;
         std::optional<astra::Reply> reply;
-        Strategy strategy{};
         struct Result { Decision decision; Work work; };
         std::optional<Result> result;
         void blocked(Id capturedAt) {
@@ -120,7 +118,7 @@ class ParkingSession {
                 const bool current = currentReading(request);
                 if (current) active.reply = reply;
                 lock.unlock();
-                log.record("astra.review", !current ? "SUPERSEDED" : reply.strategy ? "" : reply.failure,
+                log.record("astra.review", !current ? "SUPERSEDED" : reply.proposal ? "" : reply.failure,
                            request.attempt, {}, {reply.diagnostics(request), {}});
                 continue;
             }
@@ -143,7 +141,7 @@ class ParkingSession {
                 std::ifstream cache(work.folder / (std::to_string(work.scene.targetId) + ".dps"),
                                     std::ios::binary);
                 if (!search.load(work.scene, cache)) search.prepare(work.scene);
-                drive.emplace(work.response, std::move(search), work.strategy);
+                drive.emplace(work.response, std::move(search));
             }
             auto decision = drive->next(work.instance, attempt, 0, work.sample, work.scene,
                                         double(monoUs() - work.captured) / 1e6, countdown, obstruction, work.observation);
@@ -174,15 +172,6 @@ class ParkingSession {
                     log.record("recovery", decision.recoveryReason, attempt, {}, std::move(evidence));
                 else {
                     log.record("plan", decision.reason, attempt, {}, std::move(evidence));
-                    if (active.reading && decision.plan == 1 && decision.firstDirection) {
-                        const bool adopted = decision.firstDirection == active.reply->suggestion;
-                        auto fields = std::format(
-                            R"(,"request_observation":{},"observation_id":{},"target_id":{},"plan_id":{})"
-                            R"(,"first_direction":{},"adopted":{},"search_stage":{})",
-                            active.reading->observation, work.observation, active.target, decision.plan,
-                            decision.firstDirection, adopted, decision.search.stage);
-                        log.record("astra.route", adopted ? "" : "LOCAL_OVERRIDE", attempt, {}, {std::move(fields), {}});
-                    }
                 }
             }
             if (decision.blockedSince) active.blocked(decision.blockedSince);
@@ -363,8 +352,8 @@ public:
                     active.reading.emplace(Attempt::Reading{t.job, t.epoch, seq, captured, view, scene.rig, *local});
                     active.target = scene.targetId;
                     active.world = scene.version;
-                    active.request.emplace(astra::Request{active.instance, id, seq, captured, view, scene.rig,
-                        t.speedMps, image.image, scene.groundMask, *local});
+                    active.request.emplace(astra::Request{active.instance, id, seq, captured, view, std::move(scene),
+                        t.speedMps, image.image, *local, frame, double(id + Command::parkingLimitUs - captured) / 1e6});
                     status.phase = Phase::interpreting;
                     changed.notify_one();
                     return;
@@ -376,9 +365,11 @@ public:
                 if (!unchanged(reading.rig.truck, scene.rig.truck) || !unchanged(reading.rig.trailer, scene.rig.trailer) ||
                     !local->matches(reading.target)) return stop("TARGET_CHANGED");
                 if (!active.reply || captured <= reading.captured || seq <= reading.observation) return;
-                if (!active.reply->strategy) return stop(active.reply->failure);
-                if (!local->matches(active.reply->target)) return stop("TARGET_CHANGED");
-                active.strategy = *active.reply->strategy;
+                // Planning replies still require local trajectory validation.
+                if (!active.reply->proposal) return stop(active.reply->failure);
+                if (active.reply->proposal->kind == astra::Kind::hold) return stop("ASTRA_STOP");
+                if (active.reply->proposal->kind == astra::Kind::moreViews) return stop("VIEW_LOST");
+                return stop("ASTRA_UNVERIFIED");
             }
             const auto& v = scene.vehicle;
             const double curvature = std::tan(v.maxSteer) / v.wheelbase;
@@ -418,7 +409,7 @@ public:
         if (!active.released || active.controlled >= t.captured) return;
         active.controlled = t.captured;
         active.pending.emplace(Work{active.instance, id, seq, captured, t, std::move(scene),
-                                    *response, active.strategy, logNow ? ObservationData{} : std::move(evidence), folder});
+                                    *response, logNow ? ObservationData{} : std::move(evidence), folder});
         changed.notify_one();
     }
 };

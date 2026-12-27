@@ -55,6 +55,15 @@ if(BUILD_TESTING)
     target_link_libraries(astra_test PRIVATE astra)
     add_dependencies(astra_test opencv_runtime)
     add_test(NAME astra_session COMMAND astra_test)
+    if(Python3_Interpreter_FOUND)
+        add_executable(astra_protocol_test tests/astra_protocol.cpp)
+        target_link_libraries(astra_protocol_test PRIVATE astra)
+        add_dependencies(astra_protocol_test opencv_runtime)
+        add_test(NAME astra_protocol COMMAND ${CMAKE_COMMAND} -E env
+            "ASTRA_PROTOCOL_TEST=$<TARGET_FILE:astra_protocol_test>"
+            "${Python3_EXECUTABLE}" -B -m unittest discover -s tests -p test_astra_protocol.py
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+    endif()
     add_executable(simulation_test tests/simulation.cpp)
     target_compile_definitions(simulation_test PRIVATE DOCKPILOT_FAKE_CAPTURE)
     target_link_libraries(simulation_test PRIVATE astra)

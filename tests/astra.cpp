@@ -92,7 +92,13 @@ data: {"type":"response.completed","response":{"status":"completed","model":"gpt
 )";
 }
 
-void rejectReply(std::string response) {
+std::string plan() {
+    return R"(data: {"type":"response.completed","response":{"status":"completed","model":"gpt-6.3-astra","usage":{"input_tokens":803,"output_tokens":43},"output":[{"type":"message","content":[{"type":"output_text","text":"{\"version\":1,\"units\":\"m,rad\",\"frame\":\"target\",\"reference\":\"trailer_sdk\",\"target_id\":1,\"view\":1,\"kind\":\"full\",\"reason\":\"private explanation\",\"evidence\":{\"status\":\"complete\",\"corners\":[[755,60],[845,60],[740,140],[860,140],[732,183],[868,183]],\"front_rad\":-1.57,\"conflict\":false,\"obstacles\":[],\"unknown\":[]},\"actions\":[{\"direction\":\"reverse\",\"x_m\":0,\"y_m\":0,\"heading_rad\":0,\"articulation_rad\":0}]}"}]}]}}
+
+)";
+}
+
+void rejectReply(std::string response, std::string_view expected = {}) {
     Lyon yard;
     ParkingSession session(yard.log, [&](std::string) {
         if (response.empty()) throw std::runtime_error("network offline");
@@ -101,7 +107,10 @@ void rejectReply(std::string response) {
     eventually([&] {
         auto c = yard.tick(session);
         CHECK(!c.direction && c.brake == 1 && c.status.phase != Phase::ready);
-        return c.status.phase == Phase::rejected;
+        if (c.status.phase != Phase::rejected) return false;
+        CHECK(expected.empty() || expected == c.status.reason.data());
+        CHECK(!session.lockedTarget(yard.request.attempt, yard.obs));
+        return true;
     });
     if (response.empty()) eventually([&] { return yard.unknownUsage.load(); });
 }
@@ -160,36 +169,19 @@ int main() try {
         auto lateReply = worker.update(revoked.request);
         CHECK(!lateReply.seq && !worker.attempt());
     }
-    {
-        Lyon yard;
-        ParkingSession session(yard.log, [](std::string) { return completed("reverse"); });
-        eventually([&] { return yard.tick(session).status.phase == Phase::ready; });
-        yard.request.authorization = yard.request.attempt;
-        yard.tick(session);
-        CHECK(!session.lockedTarget(yard.request.attempt, yard.obs));
-        yard.request.released = true;
-        yard.tick(session);
-        CHECK(!session.lockedTarget(yard.request.attempt, yard.obs));
-        yard.request.firstMotion = monoUs();
-        yard.tick(session);
-        yard.tick(session);
-        CHECK(session.lockedTarget(yard.request.attempt, yard.obs) == yard.scene.targetId);
-        // A new blind spot invalidates clearance.
-        yard.scene.unknown = 1;
-        auto stop = yard.tick(session);
-        CHECK(stop.stop && stop.brake == 1 && !stop.direction);
-    }
-    auto adjacent = completed();
+    rejectReply(completed("reverse"), "ASTRA_LEGACY");
+    rejectReply(plan(), "ASTRA_UNVERIFIED");
+    auto adjacent = plan();
     adjacent.replace(adjacent.find("[755,60]"), 8, "[300,250]");
-    rejectReply(adjacent);
+    rejectReply(adjacent, "TARGET_CHANGED");
     rejectReply(completed("stop"));
     rejectReply(completed("more_views"));
     rejectReply("data: {}");
     rejectReply("");
-    auto obstacle = completed();
+    auto obstacle = plan();
     obstacle.replace(obstacle.find("[]"), 2, "[[100,200,50,50]]");
     rejectReply(obstacle);
-    auto unknown = completed();
+    auto unknown = plan();
     unknown.replace(unknown.rfind("[]"), 2, "[[100,200,50,50]]");
     rejectReply(unknown);
     auto maskedRequest = [](int brightness) {
@@ -204,7 +196,8 @@ int main() try {
             });
             eventually([&] { return yard.tick(session).status.phase == Phase::rejected; });
         }
-        CHECK(!sent.empty());
+        CHECK(!sent.empty() && sent.find("strategy") == sent.npos && sent.find("remaining_s") == sent.npos &&
+              sent.find("target_id") == sent.npos && sent.find("previous") == sent.npos);
         return sent;
     };
     CHECK(maskedRequest(10) == maskedRequest(250));
@@ -218,26 +211,18 @@ int main() try {
         called = payload.find("data:image/jpeg;base64,") != payload.npos && payload.find("articulation_rad") != payload.npos &&
             payload.find("lyon") == payload.npos && payload.find("job_id") == payload.npos;
         eventually([&] { return release.load(); });
-        return completed();
+        return plan();
     });
     auto wait = yard.tick(cloud);
     release = true;
     CHECK(wait.brake == 1 && !wait.direction && wait.status.phase != Phase::ready);
     eventually([&] {
         auto c = yard.tick(cloud);
-        CHECK(c.status.phase != Phase::rejected);
-        return called && c.status.phase == Phase::ready;
+        CHECK(!c.direction && c.brake == 1 && c.status.phase != Phase::ready);
+        return called && c.status.phase == Phase::rejected;
     });
-    yard.request.authorization = yard.request.attempt;
-    yard.request.released = true;
-    eventually([&] {
-        yard.tick(cloud);
-        Sleep(10);
-        ++yard.request.seq;
-        return cloud.update(yard.request).direction == 1;
-    });
-    eventually([&] { return yard.recorded && yard.chosen; });
-    CHECK(!yard.leaked && yard.sourceSaved);
+    eventually([&] { return yard.recorded.load(); });
+    CHECK(!yard.chosen && !yard.leaked && yard.sourceSaved);
 } catch (const std::exception& error) {
     std::cerr << error.what();
     return 1;
