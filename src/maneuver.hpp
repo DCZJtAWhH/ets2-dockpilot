@@ -23,6 +23,7 @@ struct Decision {
     bool preferPull{};
     bool replan{};
     std::optional<ParkingAction> action{};
+    Id stoppedAction{};
 };
 
 enum class Strategy { reverse, pullForward };
@@ -168,6 +169,7 @@ class Maneuver {
             Decision stopped{tick.hold, reason};
             stopped.replan = true;
             stopped.action = prescribed[segment];
+            stopped.stoppedAction = segment + 1;
             route.segments.clear();
             return stopped;
         }
@@ -269,12 +271,16 @@ class Maneuver {
                     Decision stopped{tick.hold, stage ? "STAGE_REACHED" : "ALIGNED"};
                     stopped.replan = stage;
                     stopped.action = prescribed[segment];
+                    stopped.stoppedAction = segment + 1;
                     return stopped;
                 }
                 if (!recheckSuffix(tick, segment + 1)) return recover(tick, "PLAN_CHANGED");
+                Decision stopped{tick.hold, "ACTION_STOPPED"};
+                stopped.action = prescribed[segment];
+                stopped.stoppedAction = segment + 1;
                 ++segment;
                 startSegment();
-                return {tick.hold};
+                return stopped;
             }
             if (atTarget(tick.scene.rig, tick.scene.target)) return tick.finish("ALIGNED");
             if (segment + 1 == route.segments.size()) return recover(tick, "DEVIATION");

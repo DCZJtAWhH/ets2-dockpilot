@@ -13,6 +13,7 @@
 
 namespace dp {
 using Write = std::function<bool(std::string_view)>;
+inline constexpr size_t astraDiagnosticActionLimit = 64;
 inline bool enabled(const wchar_t* name) {
     wchar_t flag[2]{};
     return GetEnvironmentVariableW(name, flag, 2) == 1 && flag[0] == '1';
@@ -40,6 +41,11 @@ struct ObservationData {
     enum class Change { none, target, acceptance, lost, parked, blocked } change{};
 };
 
+inline std::string planTraceFields(PlanTrace trace) {
+    if (!trace.round) return {};
+    return std::format(R"(,"astra_round":{},"observation_id":{})", trace.round, trace.observation);
+}
+
 struct ControlData {
     static constexpr size_t contextLimit = 24;
     Id authorization{}, command{};
@@ -47,6 +53,8 @@ struct ControlData {
     Telemetry sample{};
     Command request{};
     bool detailed{true};
+    PlanTrace trace{};
+    Id axleModel{};
     std::string fields() const {
         auto value = [](bool known, auto v) { return known ? std::format("{}", v) : "null"; };
         const auto& t = sample;
@@ -59,10 +67,13 @@ struct ControlData {
                 value(request.status.requestedView, request.status.requestedView));
         if (request.status.firstAcceptance)
             result += std::format(R"(,"first_acceptance_us":{})", request.status.firstAcceptance);
+        result += planTraceFields(request.status.trace.round ? request.status.trace : trace);
+        const auto model = request.status.rearAxle.version ? request.status.rearAxle.version : axleModel;
+        if (model) result += std::format(R"(,"axle_model":{})", model);
         if (!detailed || !t.captured) return result;
         result += std::format(R"(,"connected":{},"sample_epoch":{},"sample_job":{})",
                               value(t.has(coupling), !!t.connected), t.epoch, t.job);
-        if (t.angles.subscribed)
+        if (model || t.angles.subscribed)
             result += std::format(R"(,"wheel_subscribed":{},"wheel_valid":{},"left_rad":{},"right_rad":{})",
                 t.angles.subscribed, t.angles.valid, value(t.angles.measured(4), t.angles.radians[4]),
                 value(t.angles.measured(5), t.angles.radians[5]));
@@ -100,7 +111,8 @@ struct Row {
     } target;
     static bool isWarning(std::string_view code) {
         return !code.empty() && code != "COMPLETED" && code != "ALIGNED" &&
-               code != "RESUMING" && code != "SUPERSEDED" && code != "REVOKED";
+               code != "RESUMING" && code != "STAGE_REACHED" && code != "ACTION_STOPPED" &&
+               code != "SUPERSEDED" && code != "REVOKED";
     }
     bool warning() const { return isWarning(reason); }
     static bool isManeuverEvidence(std::string_view name) {
@@ -124,7 +136,7 @@ struct Row {
             utc, mono, observation.simulation ? std::to_string(*observation.simulation) : "null",
             attempt ? std::to_string(attempt) : "null", observation.recording ? std::to_string(observation.recording) : "null",
             warning() ? "warning" : "info",
-            event, maneuverEvidence() ? "M5" : control ? "M3" : m2 ? "M2" : "M1",
+            event, event.starts_with("astra.") ? "M6" : maneuverEvidence() ? "M5" : control ? "M3" : m2 ? "M2" : "M1",
             reason, dropped, peak, failures, connection.fields(), observation.fields);
     }
 };
@@ -254,7 +266,8 @@ class Log {
         if (event == "authorization.granted") nextDetail = {};
         const bool revoked = event == "authorization.revoked";
         const bool blocked = event == "observation" && item.observation.change == ObservationData::Change::blocked;
-        const bool fault = (revoked || blocked || event == "control.request" || Row::isManeuverEvidence(event)) &&
+        const bool fault = (revoked || blocked || event == "control.request" || event.starts_with("astra.") ||
+                            Row::isManeuverEvidence(event)) &&
                            Row::isWarning(item.reason) && item.reason != "TEST_STOP";
         if (revoked || fault) protectionUntil = item.mono + 2000000;
         if (fault) attachContext(item);

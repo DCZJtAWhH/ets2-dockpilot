@@ -2,24 +2,11 @@
 #include "maneuver_log.hpp"
 #include "plan_validation.hpp"
 #include "files.hpp"
+#include "compatibility.hpp"
 #include <fstream>
 #include <utility>
 
 namespace dp {
-// A world version binds one exact vehicle, site, view and control calibration.
-// Local developer files do not put a combination on the supported list.
-inline bool supported(const Telemetry& t, Id world, Id profile) {
-    struct Combination { std::string_view build; Id world, profile; };
-#ifdef DOCKPILOT_FAKE_CAPTURE
-    constexpr std::array<Combination, 2> verified{{{"1.62.0.65535", 1, 7}, {"1.62.0.65535", 5, 7}}};
-#else
-    constexpr std::array<Combination, 0> verified{};
-#endif
-    return std::ranges::any_of(verified, [&](auto c) {
-        return c.world == world && c.profile == profile && matchesCode(t.geometry.build, c.build);
-    });
-}
-
 inline std::optional<Response> parkingProfile(const fs::path& folder) {
     std::ifstream file(folder / "parking.txt");
     Id world{};
@@ -39,6 +26,7 @@ class ParkingSession {
         ObservationData evidence;
         fs::path folder;
         std::optional<Observation> seen{};
+        Id round{}, sourceObservation{};
 
         astra::PlanSnapshot snapshot() const { return {scene, *seen, instance, attempt, observation, captured, true}; }
     };
@@ -46,6 +34,8 @@ class ParkingSession {
         Id id{}, instance{}, grant{}, target{}, world{}, observation{}, captured{}, controlled{};
         Id logged{}, plan{}, segment{};
         Id obstruction{}, waitUntil{}, firstMotion{};
+        Id round{};
+        Id finalStopRound{};
         Countdown countdown{};
         Phase phase{};
         std::string_view lastReason{};
@@ -122,8 +112,14 @@ class ParkingSession {
     static auto deadline(Id attempt, Id now) {
         return astra::plan_validation::roomInAttempt(attempt, now, std::chrono::steady_clock::now());
     }
-    void ready(const Scene& scene) {
+    void ready(const Scene& scene, const Observation& obs) {
         const auto& v = scene.vehicle;
+        if (v.axle) {
+            if (!scene.rearLayout || !scene.rearLayout->valid()) return stop("INVALID_PROFILE");
+            active.status.rearAxle = {v.axle->version, *scene.rearLayout, v.axle->maxAngle, v.axle->angleTolerance,
+                                      obs.sample.geometry.build, scene.maxCargoKg};
+        }
+        active.status.parkingProfile = {scene.version, obs.profileVersion};
         const double curvature = std::tan(v.maxSteer) / v.wheelbase;
         constexpr double inputDelay = Command::lifetimeSeconds, telemetryDelay = .15, speedLimit = 5. / 3.6;
         active.status.reserve = (curvature + v.yawBound(1 + std::abs(v.hitch) * curvature)) *
@@ -182,6 +178,51 @@ class ParkingSession {
         if (failure.action && failure.action <= actions.size()) feedback.failed = actions[failure.action - 1];
         return feedback;
     }
+    static std::string roundFields(PlanTrace trace, Id source, Id captured, Id target, std::string_view check) {
+        return planTraceFields(trace) + std::format(
+            R"(,"request_observation":{},"captured_us":{},"target_id":{},"route_check":"{}")",
+            source, captured, target, check);
+    }
+    static std::string roundFields(const Work& work, std::string_view check) {
+        return roundFields({work.round, work.observation}, work.sourceObservation,
+                           work.captured, work.scene.targetId, check);
+    }
+    void recordObservation(Id attempt, ObservationData& evidence) {
+        if (!evidence.fields.empty()) log.record("observation", "", attempt, {}, std::exchange(evidence, {}));
+    }
+    void logRoute(const Work& work, std::string_view check, Id elapsedUs,
+                  const astra::PlanValidation& validation) {
+        auto fields = roundFields(work, check) + std::format(R"(,"validation_us":{})", elapsedUs);
+        const char* reason = "";
+        if (const auto* rejected = std::get_if<astra::PlanRejection>(&validation)) {
+            reason = rejected->code();
+            auto value = [](std::optional<double> v) { return v ? std::format("{}", *v) : "null"; };
+            fields += std::format(R"(,"adopted":false,"failed_action":{},"available_m":{},"required_m":{})",
+                rejected->action ? std::to_string(rejected->action) : "null",
+                value(rejected->available), value(rejected->required));
+            if (rejected->conflict) fields += std::format(R"(,"conflict_x_m":{},"conflict_y_m":{})",
+                rejected->conflict->x, rejected->conflict->y);
+        } else {
+            const auto& plan = std::get<astra::ValidatedPlan>(validation);
+            fields += std::format(R"(,"adopted":{},"first_direction":{},"action_count":{})",
+                check == "release", plan.actions.front().direction, plan.actions.size());
+        }
+        log.record("astra.route", reason, work.attempt, {}, {std::move(fields), {}});
+    }
+    void logMeasuredStop(const Work& work, const Decision& decision) {
+        const auto& action = *decision.action;
+        const auto& rig = work.scene.rig;
+        const auto actual = trailerSdkPose(work.scene, rig.trailer);
+        const auto error = poseError(actual, action.trailer);
+        auto fields = roundFields(work, "stop") + std::format(
+            R"(,"action":{},"direction":{},"expected_x_m":{},"expected_y_m":{},"expected_rad":{},"expected_articulation_rad":{})"
+            R"(,"actual_x_m":{},"actual_y_m":{},"actual_rad":{},"actual_articulation_rad":{})"
+            R"(,"error_x_m":{},"error_y_m":{},"error_rad":{},"error_articulation_rad":{})",
+            decision.stoppedAction, action.direction, action.trailer.x, action.trailer.y, action.trailer.angle,
+            action.articulation, actual.x, actual.y, actual.angle, rig.articulation,
+            error.x, error.y, error.angle, wrap(rig.articulation - action.articulation));
+        log.record("astra.route", decision.reason, work.attempt, {}, {std::move(fields), {}});
+    }
     void changeView(Id frame, const Observation& obs, unsigned requested) {
         active.viewChange.emplace(Attempt::ViewChange{frame, obs.sample.job, obs.sample.epoch,
                                                        obs.profileVersion, *obs.rig});
@@ -221,7 +262,8 @@ class ParkingSession {
             }
             active.controlled = t.captured;
             active.pending.emplace(Work{active.instance, active.id, seq, captured, t, std::move(scene), response,
-                                        logNow ? ObservationData{} : std::move(evidence), folder, obs});
+                                        logNow ? ObservationData{} : std::move(evidence), folder, obs,
+                                        active.round, active.reading->observation});
             changed.notify_one();
             return;
         }
@@ -243,8 +285,7 @@ class ParkingSession {
                 return;
             }
             if (t.captured <= active.stoppedAt || (active.grant && !active.released)) return;
-            if (!logNow && !evidence.fields.empty())
-                log.record("observation", "", active.id, {}, std::exchange(evidence, {}));
+            if (!logNow) recordObservation(active.id, evidence);
             if (!active.binding) active.binding.emplace(latest);
             active.target = scene.targetId;
             active.world = scene.version;
@@ -260,7 +301,7 @@ class ParkingSession {
             }
             active.request.emplace(astra::Request{active.instance, active.id, seq, captured, obs.view, std::move(scene),
                 t.speedMps, image.image, *local, image.captured,
-                double(active.id + Command::parkingLimitUs - captured) / 1e6, {}, std::move(previous)});
+                double(active.id + Command::parkingLimitUs - captured) / 1e6, {}, std::move(previous), ++active.round});
             changed.notify_one();
             return;
         }
@@ -279,10 +320,21 @@ class ParkingSession {
             return;
         }
         const auto& modelEvidence = reply.proposal->evidence;
-        if (!modelEvidence.confirms(*local)) return stop("TARGET_CHANGED");
-        if (!modelEvidence.hazardsAgreeWith(scene)) return stop("ASTRA_EVIDENCE");
+        const bool targetConfirmed = modelEvidence.confirms(*local);
+        const bool spaceConfirmed = targetConfirmed && modelEvidence.hazardsAgreeWith(scene);
+        if (!targetConfirmed || !spaceConfirmed) {
+            const auto* reason = targetConfirmed ? "ASTRA_EVIDENCE" : "TARGET_CHANGED";
+            if (!logNow) recordObservation(active.id, evidence);
+            auto fields = roundFields({active.round, seq}, reading.observation, captured, scene.targetId, "evidence");
+            fields += std::format(R"(,"model_confirms_target":{})", targetConfirmed);
+            if (targetConfirmed) fields += R"(,"model_hazards_confirmed":false)";
+            log.record("astra.route", reason, active.id, {}, {std::move(fields), {}});
+            return stop(reason);
+        }
         active.validation.emplace(Attempt::Validation{
-            {active.instance, active.id, seq, captured, t, std::move(scene), response, {}, folder, obs},
+            {active.instance, active.id, seq, captured, t, std::move(scene), response,
+             logNow ? ObservationData{} : std::move(evidence), folder, obs,
+             active.round, reading.observation},
             std::move(*reply.proposal)});
         changed.notify_one();
     }
@@ -300,6 +352,7 @@ class ParkingSession {
                 auto request = std::move(*active.request);
                 active.request.reset();
                 lock.unlock();
+                log.record("astra.request", "", request.attempt, {}, {request.diagnostics(), {}});
                 auto reply = astra::interpret(request, [&](std::string body) {
                     {
                         std::lock_guard guard(mutex);
@@ -321,16 +374,20 @@ class ParkingSession {
                 auto work = std::move(*active.validation);
                 active.validation.reset();
                 auto source = *active.reading;
-                const auto& latest = work.latest;
+                auto& latest = work.latest;
                 lock.unlock();
                 const astra::PlanSnapshot requested{source.scene, source.source, latest.instance, latest.attempt,
                                                     source.observation, source.captured, true};
                 const auto now = time();
+                const auto began = monoUs();
                 auto validated = astra::validatePlan(modelSearch, work.proposal, requested, latest.snapshot(),
                                                      latest.response, now, deadline(latest.attempt, now));
+                const auto elapsed = monoUs() - began;
                 lock.lock();
                 if (stopping() || active.id != latest.attempt || active.instance != latest.instance ||
                     !active.reading || active.reading->observation != source.observation) continue;
+                recordObservation(latest.attempt, latest.evidence);
+                logRoute(latest, "validate", elapsed, validated);
                 if (const auto* bad = std::get_if<astra::PlanRejection>(&validated)) {
                     if (bad->reason == astra::RejectPlan::timeout || bad->reason == astra::RejectPlan::identity ||
                         bad->reason == astra::RejectPlan::target || bad->reason == astra::RejectPlan::profile) {
@@ -338,7 +395,7 @@ class ParkingSession {
                     } else replan(bad->code(), failedAction(*bad, work.proposal.actions), false);
                 } else {
                     active.candidate.emplace(std::get<astra::ValidatedPlan>(std::move(validated)));
-                    if (!active.grant) ready(latest.scene);
+                    if (!active.grant) ready(latest.scene, *latest.seen);
                 }
                 continue;
             }
@@ -371,7 +428,9 @@ class ParkingSession {
             }
             if (candidate) {
                 const auto now = time();
+                const auto began = monoUs();
                 auto checked = astra::recheckPlan(*candidate, work.snapshot(), work.response, now, deadline(attempt, now));
+                const auto elapsed = monoUs() - began;
                 lock.lock();
                 if (active.grant != attempt || active.instance != work.instance || stopping()) continue;
                 active.arming = false;
@@ -383,6 +442,8 @@ class ParkingSession {
                     active.candidate = std::move(candidate);
                     continue;
                 }
+                recordObservation(work.attempt, work.evidence);
+                logRoute(work, "release", elapsed, checked);
                 if (const auto* bad = std::get_if<astra::PlanRejection>(&checked)) {
                     if (bad->reason == astra::RejectPlan::timeout || bad->reason == astra::RejectPlan::target ||
                         bad->reason == astra::RejectPlan::identity) stop(bad->code());
@@ -398,6 +459,7 @@ class ParkingSession {
             }
             auto decision = drive->next(work.instance, attempt, 0, work.sample, work.scene,
                                         double(time() - work.captured) / 1e6, countdown, obstruction, work.observation);
+            decision.command.status.trace = {work.round, work.observation};
             if (std::string_view(decision.reason) == "ALIGNED") {
                 if (!aligned) aligned = work.captured;
                 decision.command.stop = false;
@@ -417,6 +479,12 @@ class ParkingSession {
                 evidence = maneuverData(work.observation, decision, work.sample, work.scene);
             lock.lock();
             if (active.grant != attempt || active.instance != work.instance || stopping() || !active.released) continue;
+            if (decision.action &&
+                (std::string_view(decision.reason) != "ALIGNED" || active.finalStopRound != work.round)) {
+                if (std::string_view(decision.reason) == "ALIGNED") active.finalStopRound = work.round;
+                recordObservation(work.attempt, work.evidence);
+                logMeasuredStop(work, decision);
+            }
             if (decision.replan && active.observation == work.observation) {
                 const auto& action = *decision.action;
                 if (std::string_view(decision.reason) == "STAGE_REACHED") {
@@ -527,10 +595,12 @@ public:
         Command command{request.instance, active.grant, request.seq, now, now + Command::lifetimeUs, 0, 0, 0, 1};
         command.stop = active.grant && stopping();
         command.status = status;
+        command.status.trace = {active.round, active.observation};
         if (status.phase == Phase::ready) active.offered = true;
         if (active.result) {
             auto [d, work] = std::move(*active.result);
             active.result.reset();
+            command.status.trace = d.command.status.trace;
             command.direction = d.command.direction;
             command.steer = d.command.steer;
             command.throttle = d.command.throttle;
@@ -581,7 +651,9 @@ public:
             return stop("TARGET_CHANGED");
         if (active.target && active.world != scene.version) return stop("TARGET_CHANGED");
         if (!response) return stop(failure);
-        if (t.captured >= id && !supported(t, scene.version, obs.profileVersion)) return stop("UNSUPPORTED");
+        const auto axleModel = scene.vehicle.axle ? scene.vehicle.axle->version : 0;
+        if (t.captured >= id && !supportedParking(t, {scene.version, obs.profileVersion}, axleModel))
+            return stop("UNSUPPORTED");
         if (active.target && !frame) return stop("VIEW_LOST");
         if (frame < id || t.captured < id) return;
         auto captured = std::min(frame, t.captured);
@@ -632,7 +704,7 @@ public:
         active.observation = seq;
         active.result.reset();
         if (active.grant && obs.accepted) {
-            if (scene.reason != "clear" || (lyon && (active.firstMotion <= id || t.captured <= active.firstMotion)))
+            if (scene.reason != "clear" || active.firstMotion <= id || t.captured <= active.firstMotion)
                 return stop("UNCONFIRMED");
             const bool parked = t.has(parkingBrake) && t.parked && std::abs(t.speedMps) <= .02;
             if (parked && !atTarget(scene.rig, scene.target)) return stop("UNCONFIRMED");
@@ -652,7 +724,7 @@ public:
             if (scene.reason == "blocked") return stop("BLOCKED");
             if (scene.reason != "clear" || obs.prompt != "none" || std::abs(t.speedMps) > .02)
                 return stop("NOT_READY");
-            ready(scene);
+            ready(scene, obs);
             active.target = scene.targetId;
             active.world = scene.version;
             return;

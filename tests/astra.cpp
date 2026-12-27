@@ -4,6 +4,7 @@
 #include "parking.hpp"
 #include "decode.hpp"
 #include "evidence.hpp"
+#include <set>
 
 using namespace dp;
 
@@ -15,11 +16,16 @@ struct Lyon {
     Id observation{};
     std::atomic<Id> simulatedTime{};
     Source source{18, 42, "core"};
-    std::atomic<bool> recorded{}, chosen{}, leaked{}, unknownUsage{}, sourceSaved{};
+    std::set<Id> observationLog;
+    std::atomic<bool> recorded{}, chosen{}, leaked{}, unknownUsage{}, sourceSaved{}, rejectedRound{}, stoppedRound{};
     Log log{[this](std::string_view line) {
         if (line.find("private explanation") != line.npos || line.find("base64") != line.npos) leaked = true;
-        if (line.find(R"("event":"observation")") != line.npos &&
-            line.find(R"("axle_model":1)") != line.npos) sourceSaved = true;
+        if (line.find(R"("event":"observation")") != line.npos) {
+            if (line.find(R"("axle_model":1)") != line.npos) sourceSaved = true;
+            JsonApartment apartment;
+            auto data = JsonObject::Parse(winrt::to_hstring(line)).GetNamedObject(L"data");
+            if (data.HasKey(L"observation_id")) observationLog.insert(number(data, L"observation_id"));
+        }
         if (line.find("astra.review") != line.npos || line.find("astra.route") != line.npos) {
             JsonApartment apartment;
             auto row = decode(line, "18");
@@ -33,6 +39,18 @@ struct Lyon {
                 recorded = true;
             if (row.event == "astra.route" && fields.find(R"("first_direction":1)") != fields.npos &&
                 fields.find(R"("adopted":true)") != fields.npos) chosen = true;
+            if (row.event == "astra.route" && fields.find(R"("astra_round":1)") != fields.npos &&
+                fields.find(R"("failed_action":2)") != fields.npos &&
+                fields.find(R"("request_observation":)") != fields.npos &&
+                fields.find(R"("observation_id":)") != fields.npos &&
+                fields.find(R"("available_m":)") != fields.npos) {
+                const auto data = JsonObject::Parse(winrt::to_hstring(line)).GetNamedObject(L"data");
+                rejectedRound = observationLog.contains(number(data, L"observation_id"));
+            }
+            if (row.event == "astra.route" && row.reason == "STAGE_REACHED" &&
+                fields.find(R"("astra_round":1)") != fields.npos &&
+                fields.find(R"("expected_x_m":10)") != fields.npos &&
+                fields.find(R"("actual_y_m":)") != fields.npos) stoppedRound = true;
         }
         return true;
     }, source};
@@ -50,6 +68,7 @@ struct Lyon {
         t.geometry.build = {"1.62.0.65535"};
         fixedTrailer(t.geometry);
         t.geometry.config.steerable = 48;
+        for (unsigned i = 0; i < 6; ++i) t.geometry.config.wheels[i].x = i % 2 ? 1.f : -1.f;
         t.geometry.updateTrailerModel();
         t.angles.valid = t.angles.subscribed = 48;
         paintOutline(image, 800);
@@ -72,6 +91,8 @@ struct Lyon {
         scene.vehicle = {3.6, .4, 7, .6, .8, .12, .15, .85, 1.15, .1,
             {{false, 3, 0, 2, 1.25}, {false, 0, 0, 2, 1}, {true, 2, 0, 6, 1.25}}, .35, .5};
         scene.vehicle.axle = AxleResponse{1, -.5, -.2, .4, .45, .35, .04, .08};
+        scene.rearLayout = AxleLayout{-3, {4, 5, 6}, 1};
+        scene.maxCargoKg = 10000;
         scene.rig = {{14.6, 0, 0}, {8, 0, 0}, 0};
         scene.yard = {{}, 45, 32};
     }
@@ -226,6 +247,7 @@ void stageUsesMeasuredArrival(double side) {
     yard.obs.sample.engineGear = direction;
     driveDirection(yard, session, direction);
     CHECK(calls == 2 && std::abs(reportedSide.load() - side * .06) < 1e-6);
+    eventually([&] { return yard.stoppedRound.load(); });
 }
 
 void rejectedPrefixIsNeverDriven() {
@@ -245,6 +267,7 @@ void rejectedPrefixIsNeverDriven() {
     }, [&] { return yard.simulatedTime.load(); });
     authorize(yard, session);
     CHECK(calls == 2 && conflict);
+    eventually([&] { return yard.rejectedRound.load(); });
     yard.obs.sample.engineGear = 1;
     driveDirection(yard, session, 1);
 }

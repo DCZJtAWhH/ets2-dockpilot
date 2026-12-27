@@ -69,7 +69,10 @@ class Display {
         case Phase::checking: return L"检查入库条件";
         case Phase::switching: return n.retained ? L"保留玩家视角" : L"即将切换原生视角";
         case Phase::ready: return reason == "BRAKE_HELD" ? L"请松开行车制动" : L"复核起步条件";
-        case Phase::planning: return L"规划路线";
+        case Phase::planning:
+            if (reason == "STAGE_REACHED") return L"阶段停稳，等待 Astra 重新规划";
+            if (reason == "ACTION_STOPPED") return L"已停稳，复核下一段";
+            return L"规划路线";
         case Phase::adjusting: return L"调整车组姿态";
         case Phase::reversing: return L"倒车入库";
         case Phase::waiting:
@@ -108,6 +111,10 @@ class Display {
         if (reason == "ASTRA_VIEW_UNAVAILABLE") return L"没有可用于复核的新视角";
         if (reason == "ASTRA_DISABLED") return L"未许可 Astra 地址和外发字段";
         if (reason == "ASTRA_EVIDENCE") return L"无法复核 Astra 现场证据";
+        if (reason == "ASTRA_UNAVAILABLE") return L"Astra 暂不可用";
+        if (reason == "ASTRA_STOP") return L"Astra 建议保持停车";
+        if (reason == "WHEEL_MISSING" || reason == "WHEEL_UNSUBSCRIBED") return L"末轴轮角不可用";
+        if (reason == "REAR_AXLE_LIMIT") return L"末轴轮角超出标定范围";
         if (reason == "TARGET_CHANGED") return L"目标车位失效";
         if (reason == "NO_SAFE_PLAN") return L"未找到安全路线";
         if (reason == "NO_PROGRESS") return L"调整无进展";

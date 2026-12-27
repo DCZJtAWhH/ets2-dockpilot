@@ -92,6 +92,45 @@ $arc = ($exported | ConvertFrom-Json | Where-Object event -eq 'observation').dat
 if ($LASTEXITCODE -or $exported -match 'PRIVATE' -or $arc.color -ne 'green' -or
     $arc.score -ne 0.8 -or ($arc.px -join ',') -ne '1209,561') { throw 'Lost or unsanitized arc evidence' }
 
+$review = New-Event core 3 60 astra.review 44 | ConvertFrom-Json
+$review.reason_code = ''
+$review.data | Add-Member -NotePropertyMembers @{
+    astra_round=1; request_observation=10; target_id=2; view=1; verified_corners=6; astra_us=2400
+    model='gpt-6.3-astra'; input_tokens=24; output_tokens=25; plan_kind=0; action_count=1; image='PRIVATE'
+    actions=@(@{direction=-1; trailer_x_m=2; trailer_y_m=3; trailer_rad=0.1; articulation_rad=-0.2; reason='PRIVATE'})
+}
+$route = New-Event core 4 61 astra.route 44 | ConvertFrom-Json
+$route.reason_code = 'PLAN_UNSAFE'
+$route.data | Add-Member -NotePropertyMembers @{
+    astra_round=1; request_observation=10; observation_id=11; route_check='validate'
+    target_id=2; failed_action=1; available_m=0.4; required_m=0.8; adopted=$false; reason='PRIVATE'
+}
+$review, $route | ForEach-Object { $_ | ConvertTo-Json -Depth 6 -Compress } |
+    Add-Content -LiteralPath $core -Encoding Ascii
+$firstEnd = New-Event plugin 6 62 attempt.finished 44 | ConvertFrom-Json
+$firstEnd.reason_code = 'PLAN_UNSAFE'
+$conflictingEnd = New-Event plugin 7 63 attempt.finished 44 | ConvertFrom-Json
+$conflictingEnd.reason_code = 'CORE_LOST'
+@(
+    New-Event plugin 5 59 attempt.requested 44
+    $firstEnd | ConvertTo-Json -Compress
+    $conflictingEnd | ConvertTo-Json -Compress
+) | Add-Content -LiteralPath $plugin -Encoding Ascii
+$roundExport = & (Join-Path $Bin 'dockpilot-diag.exe') export 123 44
+$rows = $roundExport | ConvertFrom-Json
+$reply = ($rows | Where-Object event -eq 'astra.review').data
+$checkedRoute = ($rows | Where-Object event -eq 'astra.route').data
+if ($LASTEXITCODE -or $roundExport -match 'PRIVATE' -or $reply.model -ne 'gpt-6.3-astra' -or
+    $reply.actions[0].direction -ne -1 -or $reply.actions[0].trailer_y_m -ne 3 -or
+    $reply.astra_round -ne 1 -or $reply.request_observation -ne $checkedRoute.request_observation -or
+    $checkedRoute.observation_id -ne 11 -or $checkedRoute.failed_action -ne 1 -or
+    $checkedRoute.available_m -ne 0.4 -or $checkedRoute.required_m -ne 0.8 -or $checkedRoute.adopted) {
+    throw 'Lost or unsanitized Astra round evidence'
+}
+if ($rows[-1].result -ne 'unknown' -or $null -ne $rows[-1].final_reason) {
+    throw 'Contradictory terminals cannot become a known outcome'
+}
+
 $locked = [IO.File]::Open($core, 'Open', 'ReadWrite', 'Read')
 $unrelated = Join-Path $folder 'notes.jsonl'
 Set-Content -LiteralPath $unrelated -Value 'keep'
@@ -119,7 +158,7 @@ if ($LASTEXITCODE -ne 0 -or $trace[-1].gaps -ne 0 -or $trace[-1].result -ne 'rej
 }
 
 $startup = $trace | Where-Object event -eq 'plugin.loaded'
-if ($startup.mod_version -ne '0.1.0' -or $startup.protocol_version -ne 10 -or
+if ($startup.mod_version -ne '0.1.0' -or $startup.protocol_version -ne 11 -or
     $startup.game_sdk_version -ne 65538 -or !($startup.PSObject.Properties.Name -contains 'game_build')) {
     throw 'missing version evidence'
 }

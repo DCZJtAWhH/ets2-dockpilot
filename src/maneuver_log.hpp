@@ -21,6 +21,7 @@ inline ObservationData maneuverData(Id observation, const Decision& d, const Tel
     add("authorization_id", c.authorization, c.authorization != 0);
     add("command_id", c.seq, c.seq != 0);
     add("observation_id", observation, observation != 0);
+    if (c.status.trace.round) add("astra_round", c.status.trace.round);
     add("captured_us", t.captured, t.captured != 0);
     add("age_us", d.ageSeconds * 1e6, d.ageSeconds >= 0);
     add("world_version", scene.version, scene.version != 0);
@@ -40,7 +41,7 @@ inline ObservationData maneuverData(Id observation, const Decision& d, const Tel
     add("plan_articulation_rad", start.rig.articulation, planned);
     add("prefer_pull", d.preferPull, planned);
     add("search_stage", s.stage, planned && s.stage != 0);
-    add("planning_us", d.elapsedUs, planned);
+    add("planning_us", d.elapsedUs, planned && !c.status.trace.round);
     add("nodes", s.nodes, planned);
     add("collision_rejects", s.collision, planned);
     add("fold_rejects", s.fold, planned);

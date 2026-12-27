@@ -24,9 +24,12 @@ class Exchange {
         }
     }
     void reject(const Command& command, Id id, const char* reason) {
-        if (journal && command.seq)
+        if (journal && command.seq) {
+            ControlData evidence{command.authorization, command.seq};
+            evidence.trace = command.status.trace;
             journal->record("input.rejected", reason, id, {command.instance, command.seq}, {},
-                            ControlData{command.authorization, command.seq});
+                            evidence);
+        }
     }
 public:
     void attach(Log* log) {
@@ -57,6 +60,8 @@ public:
                 {e.authorization ? authorizedPeer : sampledPeer, evidence.command}, {}, evidence);
         };
         ControlData evidence{e.authorization, e.seq, e.output, t};
+        evidence.trace = e.trace;
+        evidence.axleModel = e.axleModel;
         if (name == "input.applied") lastInput = evidence;
         if (name == "input.feedback") lastFeedback = evidence;
         if (name == "authorization.revoked") {
