@@ -62,8 +62,10 @@ class Search {
         const double x = std::max(3., e.x);
         const double beta = std::atan(scene.vehicle.drawbar * (4 * e.angle - 6 * e.y / x) / x);
         const double heading = std::atan2(e.y, x);
+        // Near the dock restore the same straightening weight as on a forward pull.
+        const double blend = std::min(1., distance / 5);
         return distance + 4 * std::abs(e.y) + 10 * std::abs(e.angle - heading) +
-            2 * std::min(1., distance / 5) * std::abs(rig.articulation - beta);
+            2 * blend * std::abs(rig.articulation - beta) + 6 * (1 - blend) * std::abs(rig.articulation);
     }
 
     double fieldPenalty(Pose truck, Pose target) const {
