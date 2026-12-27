@@ -120,7 +120,7 @@ std::string Request::planningInput() const {
     JsonApartment apartment;
     const auto& v = scene.vehicle;
     const auto& rig = scene.rig;
-    if (!scene.targetId || frame < captured || frame - captured > 200000 ||
+    if (!scene.targetId || !v.arrival.valid() || frame < captured || frame - captured > 200000 ||
         !(remainingSeconds > 0 && remainingSeconds <= 180) || !(std::abs(speedMps) <= .02))
         throw std::invalid_argument("invalid planning observation");
     const auto sdkTarget = trailerSdkPose(scene, scene.target);
@@ -184,7 +184,8 @@ std::string Request::planningInput() const {
         localPose(rig.truck), localPose(trailerSdkPose(scene, rig.trailer)), beta(rig), speedMps, rig.axleAngle,
         box(scene.yard), jsonList(obstacles, box), jsonList(unknown, box),
         v.wheelbase, v.hitch, v.drawbar, v.maxSteer, v.steerRate, v.recoverable, v.hard, v.margin, v.stopMetres, bodies,
-        Arrival::longitudinal, Arrival::lateral, Arrival::heading, Arrival::articulation,
+        v.arrival.longitudinalMetres, v.arrival.lateralMetres, v.arrival.headingRadians,
+        v.arrival.finalArticulationRadians,
         scene.positionError, scene.headingError, jsonList(missing, quotedText), remainingSeconds, feedback);
     auto fields = JsonObject::Parse(winrt::to_hstring(json));
     constexpr unsigned fieldCount = 23;
@@ -382,7 +383,7 @@ Action readAction(const JsonObject& obj, const Scene& scene, bool final) {
     require(std::abs(relative.x) <= scene.yard.halfLength && std::abs(relative.y) <= scene.yard.halfWidth &&
             std::abs(localStop.angle) <= std::numbers::pi && std::abs(beta) < scene.vehicle.hard, "ASTRA_RANGE");
     // The protocol bounds the SDK pose. Local validation checks the solved axle pose.
-    if (final) require(atTarget(Rig{{}, localStop, beta}, {}), "ASTRA_ENDPOINT");
+    if (final) require(atTarget(Rig{{}, localStop, beta}, {}, scene.vehicle.arrival), "ASTRA_ENDPOINT");
     auto stop = offset(sdkTarget, localStop.x, localStop.y);
     stop.angle = wrap(sdkTarget.angle + localStop.angle);
     return {direction == L"forward" ? 1 : -1, stop, beta};

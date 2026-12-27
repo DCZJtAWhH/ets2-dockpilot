@@ -44,7 +44,7 @@ $env:DOCKPILOT_ASTRA_FIELDS = @(
 | `yard, obstacles, unknown` | 货场边界框、障碍框数组和未知区框数组。各框为 [x,y,航向,半长,半宽] |
 | `limits` | 轴距、铰接点偏移、挂车有效轴距、最大转角与转角速度、可恢复角与硬限、余量及停车距离。车身框 bodies 为 [是否挂车,前向偏移,左向偏移,半长,半宽]，牵引车偏移相对后轴，挂车偏移相对 SDK 参考点 |
 | `error, missing, remaining_s` | 目标位置和方向误差、缺测项列表、同一次尝试剩余秒数（至多 180） |
-| `arrival` | 由本地 [atTarget](../src/motion.hpp) 采用的纵向、横向、航向和铰接角容差。模型无权覆盖 |
+| `arrival` | 本地档案的纵向、横向、航向容差和最终绝对铰接角上限，模型无权覆盖。逐动作铰接角误差留在本地档案，不进入 v1 请求 |
 | `previous` | 首轮为 null。到达时 result=arrived，actual 和 expected 各为 [x,y,挂车航向,铰接角]。拒绝时 result=rejected，给出动作序号 action（从 1 起，整轮拒绝为 0）、原因 reason、冲突点 conflict_m 和欠缺余量 shortfall_m。未知冲突点或余量填 null。可附所需余量 required_m、可用余量下界 available_m、缺测项 missing 和 failed_action [方向,x,y,挂车航向,铰接角]。space_change 汇报两轮之间新增和消失的占用框及未知区框数量，以本轮几何为准 |
 
 位姿为 [x,y,航向]，用米和弧度，逆时针为正。以货场中的目标挂车 SDK 参考点 T 为原点，目标航向 θ 为 +x，左侧为 +y。货场点 P 的局部坐标为 R(−θ)(P−T)，局部航向为 wrap(航向−θ)。回复中的局部停稳点 p 转回 T+R(θ)p，航向为 wrap(θ+局部航向)。R 是二维旋转。铰接角为 wrap(牵引车航向−挂车航向)，wrap 归一到 [−π,π)。画面角度不参与此变换。
@@ -54,7 +54,7 @@ $env:DOCKPILOT_ASTRA_FIELDS = @(
 只接收一个 JSON 对象，禁止重复字段、额外字段和控制指令。回显协议四个常量、view 和 target_id，给出 kind、非空 reason 和 evidence。只读停车类判断可省略 target_id，提供时必须一致。
 
 - `full` 和 `stage` 必须给非空有序 actions。每项严格包含 direction（forward 或 reverse）、x_m、y_m、heading_rad 和 articulation_rad。位置取停稳时的挂车 SDK 参考点，航向为挂车航向。点须在货场内，航向在 ±π 内，铰接角绝对值小于车辆硬限。
-- `full` 最后一站按挂车 SDK 参考点核对纵横向误差，绝对值分别不超过 0.23 和 0.22 m。航向误差不超过 0.045 rad，铰接角绝对值小于 0.48 rad。整份方案验证继续核对实际求解的挂车轴心与本地目标。`stage` 另需非空 improvement 和非空字符串数组 recheck。
+- `full` 最后一站按挂车 SDK 参考点应用请求的本地 `arrival`，纵横向及航向误差不得超过各自上限，铰接角绝对值须小于最终上限。整份方案验证继续核对求解所得的挂车轴心和本地目标。`stage` 另需非空 improvement 和非空字符串数组 recheck。 [到达容差档案](world.md#档案格式)
 - `more_views` 和 `hold` 不得带 actions 或阶段字段。
 
 evidence 含 status、corners、front_rad、conflict、obstacles 和 unknown。1920×1080 画面左上为原点，右下为正。弧角为不重复的 [x,y]。complete 恰好六点，partial 1 至 6 点，ambiguous 至多 12 点，none 和 unknown_view 无点。画面方向从尾端指向牵引车端，向右为零、逆时针为正，非完整或方向未知填 null。障碍和未知区保留画面内的 [x,y,宽,高] 框。运动方案要求完整框、方向已知、无冲突，六点在 6 px 内一一对应，方向误差不超过 0.10 rad。保留风险证据不代表空间可通行。

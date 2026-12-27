@@ -163,8 +163,8 @@ class Search {
         }
 
         bool atGoal(const Rig& rig, int direction) const {
-            if (!action) return direction < 0 && atTarget(rig, scene.target);
-            return atActionStop(scene, rig, *action) && (!dock || atTarget(rig, scene.target));
+            if (!action) return direction < 0 && atTarget(rig, scene.target, scene.vehicle.arrival);
+            return atActionStop(scene, rig, *action) && (!dock || atTarget(rig, scene.target, scene.vehicle.arrival));
         }
 
         double actionEstimate(const Rig& rig) const {
@@ -357,10 +357,11 @@ class Search {
     // Exact static inputs only. A changing view, load bucket, or actual
     // occupancy must never be persisted as a static map.
     static std::string identity(const Scene& scene) {
-        if (!scene.version || !scene.targetId || scene.fixedCount > scene.obstacles.size()) return {};
         const auto& v = scene.vehicle;
+        if (!scene.version || !scene.targetId || !v.arrival.valid() || scene.fixedCount > scene.obstacles.size())
+            return {};
         std::ostringstream buffer;
-        buffer << "DockPilot.Search.2";
+        buffer << "DockPilot.Search.3";
         auto put = [&](const auto& x) { buffer.write(reinterpret_cast<const char*>(&x), sizeof(x)); };
         put(scene.version);
         put(scene.targetId);
@@ -369,6 +370,9 @@ class Search {
         put(scene.calibratedYard);
         for (double x : {v.wheelbase, v.hitch, v.drawbar, v.maxSteer, v.steerRate, v.lag, v.creep,
                          v.recoverable, v.hard, v.margin}) put(x);
+        const auto& arrival = v.arrival;
+        for (double x : {arrival.longitudinalMetres, arrival.lateralMetres, arrival.headingRadians,
+                         arrival.finalArticulationRadians, arrival.actionArticulationRadians}) put(x);
         if (v.axle) {
             const auto& a = *v.axle;
             put(a.version);
@@ -450,7 +454,8 @@ public:
             const bool dock = full && i + 1 == stops.size();
             if ((stop.direction != 1 && stop.direction != -1) || !finitePose(stop.trailer) ||
                 !(std::abs(stop.articulation) < scene.vehicle.hard) ||
-                (dock && !atTarget(Rig{{}, trailerModelPose(scene, stop.trailer), stop.articulation}, scene.target)))
+                (dock && !atTarget(Rig{{}, trailerModelPose(scene, stop.trailer), stop.articulation},
+                                   scene.target, scene.vehicle.arrival)))
                 return {{}, i + 1, PlanFailure::invalidAction};
             if (stop.direction < 0 && std::abs(from.rig.articulation) >= scene.vehicle.recoverable)
                 return {{}, i + 1, PlanFailure::reverseUnrecoverable};
