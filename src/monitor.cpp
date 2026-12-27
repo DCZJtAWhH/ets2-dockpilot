@@ -197,7 +197,7 @@ Monitor::Monitor(Log& log, DWORD game, Id run) : parking(log, astra::openAI()), 
             }
             if (attempt) parking.observe(attempt, seq, obs, frame, std::move(scene),
                                          response, world.calibratedView(), data,
-                                         site ? site->folder : fs::path{}, failure, changed);
+                                         site ? site->folder : fs::path{}, failure, changed, world.additionalView());
             if (changed && !data.fields.empty()) {
                 if ((trial.batch || manual) && latest.captured) {
                     auto reason = now - latest.captured > 150000 || latest.paused ? "STALE_TELEMETRY" :

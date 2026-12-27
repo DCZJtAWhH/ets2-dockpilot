@@ -105,6 +105,9 @@ class Display {
         if (reason == "ALREADY_ACCEPTED") return L"游戏已认可停靠，请保持原位";
         if (reason == "UNCONFIRMED") return L"无法确认安全";
         if (reason == "VIEW_LOST") return L"视角或画面不可用";
+        if (reason == "ASTRA_VIEW_UNAVAILABLE") return L"没有可用于复核的新视角";
+        if (reason == "ASTRA_DISABLED") return L"未许可 Astra 地址和外发字段";
+        if (reason == "ASTRA_EVIDENCE") return L"无法复核 Astra 现场证据";
         if (reason == "TARGET_CHANGED") return L"目标车位失效";
         if (reason == "NO_SAFE_PLAN") return L"未找到安全路线";
         if (reason == "NO_PROGRESS") return L"调整无进展";
