@@ -20,8 +20,9 @@ struct Arrived {
 struct Rejected {
     unsigned action;
     std::string reason;
-    cv::Point2d conflict;
-    double shortfall;
+    std::optional<cv::Point2d> conflict{};
+    std::optional<double> shortfall{}, required{}, available{};
+    std::vector<std::string> missing{};
 };
 struct Request {
     Id instance, attempt, observation, captured;

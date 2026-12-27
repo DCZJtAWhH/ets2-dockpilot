@@ -29,7 +29,7 @@ ctest --test-dir build/vs -C Release -R 'astra_(offline|protocol|session)' --out
 | `limits` | 轴距、铰接点偏移、挂车有效轴距、最大转角与转角速度、可恢复角与硬限、余量及停车距离。车身框 bodies 为 [是否挂车,前向偏移,左向偏移,半长,半宽] |
 | `error, missing, remaining_s` | 目标位置和方向误差、缺测项列表、同一次尝试剩余秒数（至多 180） |
 | `arrival` | 由本地 [atTarget](../src/motion.hpp) 采用的纵向、横向、航向和铰接角容差。模型无权覆盖 |
-| `previous` | 首轮为 null。到达时 result=arrived，actual 和 expected 各为 [x,y,挂车航向,铰接角]。拒绝时 result=rejected，给出动作序号 action（从 1 起）、原因 reason、冲突点 conflict_m 和欠缺余量 shortfall_m |
+| `previous` | 首轮为 null。到达时 result=arrived，actual 和 expected 各为 [x,y,挂车航向,铰接角]。拒绝时 result=rejected，给出动作序号 action（从 1 起，整轮拒绝为 0）、原因 reason、冲突点 conflict_m 和欠缺余量 shortfall_m。未知冲突点或余量填 null。可附所需余量 required_m、可用余量下界 available_m 和缺测项 missing |
 
 位姿为 [x,y,航向]，用米和弧度，逆时针为正。以货场中的目标挂车 SDK 参考点 T 为原点，目标航向 θ 为 +x，左侧为 +y。货场点 P 的局部坐标为 R(−θ)(P−T)，局部航向为 wrap(航向−θ)。回复中的局部停稳点 p 转回 T+R(θ)p，航向为 wrap(θ+局部航向)。R 是二维旋转。铰接角为 wrap(牵引车航向−挂车航向)，wrap 归一到 [−π,π)。画面角度不参与此变换。
 

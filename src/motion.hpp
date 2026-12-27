@@ -96,8 +96,15 @@ inline Rig advanceRig(const Vehicle& v, Rig rig, double ds, double steer) {
     return rig;
 }
 
+struct SweepClearance {
+    Pose trailer;
+    double available, required;
+};
+
 inline bool sweep(const Scene& scene, Rig from, double ds, double steer,
-                  double speedMps, double ageSeconds, double& minimum, bool stopping = false) {
+                  double speedMps, double ageSeconds, double& minimum, bool stopping = false,
+                  std::optional<SweepClearance>* conflict = nullptr) {
+    if (conflict) conflict->reset();
     const auto& v = scene.vehicle;
     const double required = stoppingDistance(v, speedMps, ageSeconds);
     const auto limit = ds < 0 && !stopping ? v.recoverable : v.hard;
@@ -124,7 +131,11 @@ inline bool sweep(const Scene& scene, Rig from, double ds, double steer,
                 break;
             }
             gap = std::min(gap, clearance(scene, mid) - half * bound);
-            if (!(gap > required)) break;
+            if (!(gap > required)) {
+                if (conflict && count == 32 && std::isfinite(gap))
+                    *conflict = SweepClearance{trailerSdkPose(scene, mid.trailer), gap, required};
+                break;
+            }
         }
         if (gap > required) {
             minimum = std::min(minimum, gap);

@@ -121,7 +121,7 @@ class PlanningProtocol(unittest.TestCase):
     def test_local_request_is_in_target_frame_and_includes_feedback(self):
         if not self.native:
             return
-        for mode in ("initial", "arrived", "rejected"):
+        for mode in ("initial", "arrived", "rejected", "unknown"):
             print(json.dumps({"request": mode}), file=self.native.stdin, flush=True)
             request = json.loads(self.native.stdout.readline())
             previous = request.pop("previous")
@@ -131,9 +131,13 @@ class PlanningProtocol(unittest.TestCase):
             elif mode == "arrived":
                 self.assertEqual(previous, {"result": "arrived", "actual": [8, 0, 0, .25],
                                             "expected": [8, 1, 0, .2]})
-            else:
+            elif mode == "rejected":
                 self.assertEqual(previous, {"result": "rejected", "action": 2,
                                             "reason": "BLOCKED", "conflict_m": [3, 5], "shortfall_m": .4})
+            else:
+                self.assertEqual(previous, {"result": "rejected", "action": 0, "reason": "PLAN_OBSERVATION",
+                                            "conflict_m": None, "shortfall_m": None,
+                                            "required_m": .8, "missing": ["rear_axle_angles"]})
 
     def test_ambiguous_or_nonfinite_action_is_rejected(self):
         raw = json.dumps(SAMPLES["replies"]["reverse"])

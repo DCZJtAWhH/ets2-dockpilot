@@ -34,6 +34,7 @@ struct Status {
 
 struct Command {
     static constexpr Id parkingLimitUs = 180000000;
+    static constexpr Id shiftTimeoutUs = 2000000;
     static constexpr Id lifetimeUs = 160000;
     static constexpr double lifetimeSeconds = double(lifetimeUs) / 1e6;
     static constexpr Id motionExpiry(Id attempt, Id captured, Id waitUntil = 0) {

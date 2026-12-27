@@ -8,6 +8,7 @@ namespace dp {
 struct Body {
     bool trailer;
     double forward, left, halfLength, halfWidth;
+    bool operator==(const Body&) const = default;
 };
 struct Box {
     Pose center;
@@ -42,6 +43,7 @@ struct Vehicle {
     double stopMetres{}, stopSeconds{};
     double commandWindowSeconds{};
     std::optional<AxleResponse> axle{};
+    bool operator==(const Vehicle&) const = default;
 
     // Motion expires relative to capture, so processing time is already
     // inside the command window. Offline observations have no pending input.

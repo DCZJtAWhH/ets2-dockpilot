@@ -134,7 +134,7 @@ class Guard {
         }
         if (std::abs(t.speedMps) > 5.0 / 3.6) return "OVERSPEED";
         if (t.engineGear * t.speedMps < 0 && !stopped(t)) return "WRONG_DIRECTION";
-        if (shifting && now - shifting >= 2000000) return "SHIFT_FAILED";
+        if (shifting && now - shifting >= Command::shiftTimeoutUs) return "SHIFT_FAILED";
         if (unparking && now - unparking >= 2000000) return "PARK_FAILED";
         return nullptr;
     }

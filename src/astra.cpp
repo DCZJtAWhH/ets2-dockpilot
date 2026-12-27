@@ -80,9 +80,20 @@ std::string Request::planningInput() const {
         feedback = std::format(R"({{"result":"arrived","actual":[{},{}],"expected":[{},{}]}})",
             localPose(a->actual.trailer), beta(a->actual), localPose(a->expected), a->articulation);
     } else if (auto r = std::get_if<Rejected>(&previous)) {
-        auto p = poseError({r->conflict.x, r->conflict.y, 0}, scene.target);
-        feedback = std::format(R"({{"result":"rejected","action":{},"reason":{},"conflict_m":[{:.12g},{:.12g}],"shortfall_m":{}}})",
-            r->action, quotedText(r->reason), p.x, p.y, r->shortfall);
+        std::string conflict = "null";
+        if (r->conflict) {
+            auto p = poseError({r->conflict->x, r->conflict->y, 0}, trailerSdkPose(scene, scene.target));
+            conflict = std::format("[{:.12g},{:.12g}]", p.x, p.y);
+        }
+        auto measure = [](const std::optional<double>& value) {
+            return value ? std::format("{:.12g}", *value) : std::string("null");
+        };
+        feedback = std::format(R"({{"result":"rejected","action":{},"reason":{},"conflict_m":{},"shortfall_m":{})",
+            r->action, quotedText(r->reason), conflict, measure(r->shortfall));
+        if (r->required) feedback += R"(,"required_m":)" + measure(r->required);
+        if (r->available) feedback += R"(,"available_m":)" + measure(r->available);
+        if (!r->missing.empty()) feedback += R"(,"missing":)" + jsonList(r->missing, quotedText);
+        feedback += '}';
     }
     auto json = std::format(
         R"({{"version":1,"units":"m,rad","reference":"trailer_sdk","frame":"target","target_id":{},"target":[0,0,0],)"

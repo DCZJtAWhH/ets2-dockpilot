@@ -16,6 +16,7 @@ struct ActionPlan {
     Route route;
     size_t action{}; // One-based failed action, zero for plan-level failures.
     PlanFailure failure{};
+    std::optional<SweepClearance> conflict{};
 };
 
 class Search {
@@ -136,6 +137,7 @@ class Search {
         Clock::time_point deadline;
         const ParkingAction* action{};
         bool dock{};
+        std::optional<SweepClearance>* conflict{};
 
         bool allowed(const Node& n, int direction) const {
             if (action) return direction == action->direction;
@@ -185,7 +187,14 @@ class Search {
                     ++stats.fold;
                     break;
                 }
-                if (!sweep(scene, n.rig, ds, mid, v.creep, age, n.minimum)) {
+                std::optional<SweepClearance> blocked;
+                if (!sweep(scene, n.rig, ds, mid, v.creep, age, n.minimum, false, conflict ? &blocked : nullptr)) {
+                    if (blocked) {
+                        auto error = [&](const SweepClearance& gap) {
+                            return std::hypot(gap.trailer.x - action->trailer.x, gap.trailer.y - action->trailer.y);
+                        };
+                        if (!*conflict || error(*blocked) < error(**conflict)) *conflict = blocked;
+                    }
                     ++stats.collision;
                     break;
                 }
@@ -446,9 +455,10 @@ public:
             if (stop.direction < 0 && std::abs(from.rig.articulation) >= scene.vehicle.recoverable)
                 return {{}, i + 1, PlanFailure::reverseUnrecoverable};
             SearchStats stats{};
-            auto leg = expand({from, ageSeconds, stats, false, deadline, &stop, dock}, steer, 8000);
+            std::optional<SweepClearance> conflict;
+            auto leg = expand({from, ageSeconds, stats, false, deadline, &stop, dock, &conflict}, steer, 8000);
             if (Clock::now() >= deadline) return {{}, i + 1, PlanFailure::timeout};
-            if (leg.segments.empty()) return {{}, i + 1, PlanFailure::noSolution};
+            if (leg.segments.empty()) return {{}, i + 1, PlanFailure::noSolution, conflict};
             auto& segment = leg.segments.front();
             from.rig = segment.knots.back().rig;
             steer = segment.knots.back().steer;
