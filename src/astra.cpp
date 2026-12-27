@@ -123,8 +123,9 @@ std::string Request::planningInput() const {
     if (!scene.targetId || frame < captured || frame - captured > 200000 ||
         !(remainingSeconds > 0 && remainingSeconds <= 180) || !(std::abs(speedMps) <= .02))
         throw std::invalid_argument("invalid planning observation");
+    const auto sdkTarget = trailerSdkPose(scene, scene.target);
     auto localPose = [&](Pose p) {
-        auto q = poseError(p, scene.target);
+        auto q = poseError(p, sdkTarget);
         return std::format("{:.9f},{:.9f},{:.9f}", q.x, q.y, q.angle);
     };
     auto box = [&](const Box& b) {
@@ -134,18 +135,20 @@ std::string Request::planningInput() const {
     std::vector<Box> obstacles, unknown;
     for (size_t i = 0; i < scene.obstacles.size(); ++i)
         (scene.obstacleKind(i) == "unknown" ? unknown : obstacles).push_back(scene.obstacles[i]);
-    auto bodies = jsonList(v.bodies, [](Body b) {
-        return std::format("[{},{},{},{},{}]", b.trailer, b.forward, b.left, b.halfLength, b.halfWidth);
+    auto bodies = jsonList(v.bodies, [&](Body b) {
+        const auto forward = b.trailer ? b.forward + scene.trailerSdkToModel : b.forward;
+        return std::format("[{},{},{},{},{}]", b.trailer, forward, b.left, b.halfLength, b.halfWidth);
     });
     auto corners = jsonList(target.corners, [](auto p) { return std::format("[{},{}]", p.x, p.y); });
     std::string feedback = "null";
     if (auto a = std::get_if<Arrived>(&previous)) {
         feedback = std::format(R"({{"result":"arrived","actual":[{},{}],"expected":[{},{}]}})",
-            localPose(a->actual.trailer), beta(a->actual), localPose(a->expected), a->articulation);
+            localPose(trailerSdkPose(scene, a->actual.trailer)), beta(a->actual),
+            localPose(a->expected), a->articulation);
     } else if (auto r = std::get_if<Rejected>(&previous)) {
         std::string conflict = "null";
         if (r->conflict) {
-            auto p = poseError({r->conflict->x, r->conflict->y, 0}, trailerSdkPose(scene, scene.target));
+            auto p = poseError({r->conflict->x, r->conflict->y, 0}, sdkTarget);
             conflict = std::format("[{:.12g},{:.12g}]", p.x, p.y);
         }
         auto measure = [](const std::optional<double>& value) {
@@ -168,7 +171,7 @@ std::string Request::planningInput() const {
         R"("arrival":{{"longitudinal_m":{},"lateral_m":{},"heading_rad":{},"articulation_rad":{}}},)"
         R"("error":{{"position_m":{},"heading_rad":{}}},"missing":{},"remaining_s":{},"previous":{}}})",
         scene.targetId, view, frame - captured, corners, target.front,
-        localPose(rig.truck), localPose(rig.trailer), beta(rig), speedMps, rig.axleAngle,
+        localPose(rig.truck), localPose(trailerSdkPose(scene, rig.trailer)), beta(rig), speedMps, rig.axleAngle,
         box(scene.yard), jsonList(obstacles, box), jsonList(unknown, box),
         v.wheelbase, v.hitch, v.drawbar, v.maxSteer, v.steerRate, v.recoverable, v.hard, v.margin, v.stopMetres, bodies,
         Arrival::longitudinal, Arrival::lateral, Arrival::heading, Arrival::articulation,
@@ -363,13 +366,15 @@ Action readAction(const JsonObject& obj, const Scene& scene, bool final) {
     };
     Pose localStop{scalar(L"x_m"), scalar(L"y_m"), scalar(L"heading_rad")};
     double beta = scalar(L"articulation_rad");
-    auto yard = poseError(scene.yard.center, scene.target);
+    const auto sdkTarget = trailerSdkPose(scene, scene.target);
+    auto yard = poseError(scene.yard.center, sdkTarget);
     auto relative = poseError(localStop, yard);
     require(std::abs(relative.x) <= scene.yard.halfLength && std::abs(relative.y) <= scene.yard.halfWidth &&
             std::abs(localStop.angle) <= std::numbers::pi && std::abs(beta) < scene.vehicle.hard, "ASTRA_RANGE");
+    // The protocol bounds the SDK pose. Local validation checks the solved axle pose.
     if (final) require(atTarget(Rig{{}, localStop, beta}, {}), "ASTRA_ENDPOINT");
-    auto stop = offset(scene.target, localStop.x, localStop.y);
-    stop.angle = wrap(scene.target.angle + localStop.angle);
+    auto stop = offset(sdkTarget, localStop.x, localStop.y);
+    stop.angle = wrap(sdkTarget.angle + localStop.angle);
     return {direction == L"forward" ? 1 : -1, stop, beta};
 }
 

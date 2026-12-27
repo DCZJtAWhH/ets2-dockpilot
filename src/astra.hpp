@@ -21,9 +21,9 @@ struct Target {
 };
 std::optional<Target> verify(const Observation&, const Scene&, cv::Size);
 struct Arrived {
-    Pose expected;
+    Pose expected; // SDK reference in yard coordinates, as in Action.
     double articulation;
-    Rig actual;
+    Rig actual; // Axle references in yard coordinates.
 };
 struct Rejected {
     unsigned action;
