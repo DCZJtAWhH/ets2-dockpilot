@@ -27,10 +27,14 @@ inline Pose poseError(Pose actual, Pose reference) {
     return {c * dx + s * dy, c * dy - s * dx, wrap(actual.angle - reference.angle)};
 }
 
+struct Arrival {
+    static constexpr double longitudinal = .23, lateral = .22, heading = .045, articulation = .48;
+};
+
 inline bool atTarget(const Rig& rig, Pose target) {
     auto e = poseError(rig.trailer, target);
-    return std::abs(e.x) <= .23 && std::abs(e.y) <= .22 && std::abs(e.angle) <= .045 &&
-        std::abs(rig.articulation) < .48;
+    return std::abs(e.x) <= Arrival::longitudinal && std::abs(e.y) <= Arrival::lateral &&
+        std::abs(e.angle) <= Arrival::heading && std::abs(rig.articulation) < Arrival::articulation;
 }
 
 struct AxleStep {

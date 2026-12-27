@@ -1,0 +1,247 @@
+{
+  "request": {
+    "version": 1,
+    "units": "m,rad",
+    "frame": "target",
+    "reference": "trailer_sdk",
+    "target_id": 7,
+    "view": 1,
+    "target": [0,0,0],
+    "yard": [0,0,0,45,32],
+    "limits": {
+      "wheelbase_m": 3.6,
+      "hitch_m": 0.4,
+      "drawbar_m": 7,
+      "max_steer_rad": 0.6,
+      "steer_rate_rad_s": 0.8,
+      "recoverable_rad": 0.85,
+      "hard_rad": 1.15,
+      "margin_m": 0.1,
+      "stop_m": 0.35,
+      "bodies": [
+        [
+          false,
+          3,
+          0,
+          2,
+          1.25
+        ],
+        [
+          true,
+          2,
+          0,
+          6,
+          1.25
+        ]
+      ]
+    },
+    "arrival": {
+      "longitudinal_m": 0.23,
+      "lateral_m": 0.22,
+      "heading_rad": 0.045,
+      "articulation_rad": 0.48
+    },
+    "marker": {
+      "corners": [[755,60],[845,60],[740,140],[860,140],[732,183],[868,183]],
+      "front_rad": -1.57
+    },
+    "frame_delay_us": 10000,
+    "truck": [14,1,0.25],
+    "trailer": [8,0,0],
+    "articulation_rad": 0.25,
+    "speed_mps": 0,
+    "axle_rad": 0.1,
+    "obstacles": [[3,5,0,2,1]],
+    "unknown": [
+      [7,-9,0,1,1]
+    ],
+    "error": {
+      "position_m": 0.05,
+      "heading_rad": 0.01
+    },
+    "missing": [
+      "rear_view"
+    ],
+    "remaining_s": 120,
+    "previous": null
+  },
+  "replies": {
+    "reverse": {
+      "version": 1,
+      "units": "m,rad",
+      "frame": "target",
+      "reference": "trailer_sdk",
+      "target_id": 7,
+      "view": 1,
+      "kind": "full",
+      "reason": "Aligned behind tractor",
+      "evidence": {
+        "status": "complete",
+        "corners": [[755,60],[845,60],[740,140],[860,140],[732,183],[868,183]],
+        "front_rad": -1.57,
+        "conflict": false,
+        "obstacles": [],
+        "unknown": []
+      },
+      "actions": [
+        {
+          "direction": "reverse",
+          "x_m": 0,
+          "y_m": 0,
+          "heading_rad": 0,
+          "articulation_rad": 0
+        }
+      ]
+    },
+    "pull": {
+      "version": 1,
+      "units": "m,rad",
+      "frame": "target",
+      "reference": "trailer_sdk",
+      "target_id": 7,
+      "view": 1,
+      "kind": "full",
+      "reason": "Gain room to turn",
+      "evidence": {
+        "status": "complete",
+        "corners": [[755,60],[845,60],[740,140],[860,140],[732,183],[868,183]],
+        "front_rad": -1.57,
+        "conflict": false,
+        "obstacles": [],
+        "unknown": []
+      },
+      "actions": [
+        {
+          "direction": "forward",
+          "x_m": 11,
+          "y_m": 1,
+          "heading_rad": 0.1,
+          "articulation_rad": -0.2
+        },
+        {
+          "direction": "reverse",
+          "x_m": 0,
+          "y_m": 0,
+          "heading_rad": 0,
+          "articulation_rad": 0
+        }
+      ]
+    },
+    "reposition": {
+      "version": 1,
+      "units": "m,rad",
+      "frame": "target",
+      "reference": "trailer_sdk",
+      "target_id": 7,
+      "view": 1,
+      "kind": "full",
+      "reason": "Clear entrance in two adjustments",
+      "evidence": {
+        "status": "complete",
+        "corners": [[755,60],[845,60],[740,140],[860,140],[732,183],[868,183]],
+        "front_rad": -1.57,
+        "conflict": false,
+        "obstacles": [],
+        "unknown": []
+      },
+      "actions": [
+        {
+          "direction": "forward",
+          "x_m": 11,
+          "y_m": 1,
+          "heading_rad": 0.1,
+          "articulation_rad": -0.2
+        },
+        {
+          "direction": "reverse",
+          "x_m": 5,
+          "y_m": 0.3,
+          "heading_rad": 0,
+          "articulation_rad": 0
+        },
+        {
+          "direction": "forward",
+          "x_m": 7,
+          "y_m": 0,
+          "heading_rad": 0,
+          "articulation_rad": 0
+        },
+        {
+          "direction": "reverse",
+          "x_m": 0,
+          "y_m": 0,
+          "heading_rad": 0,
+          "articulation_rad": 0
+        }
+      ]
+    },
+    "align": {
+      "version": 1,
+      "units": "m,rad",
+      "frame": "target",
+      "reference": "trailer_sdk",
+      "target_id": 7,
+      "view": 1,
+      "kind": "stage",
+      "reason": "Make room at entry",
+      "evidence": {
+        "status": "complete",
+        "corners": [[755,60],[845,60],[740,140],[860,140],[732,183],[868,183]],
+        "front_rad": -1.57,
+        "conflict": false,
+        "obstacles": [],
+        "unknown": []
+      },
+      "actions": [
+        {
+          "direction": "forward",
+          "x_m": 11,
+          "y_m": 1,
+          "heading_rad": 0.1,
+          "articulation_rad": -0.2
+        }
+      ],
+      "improvement": "Increase lateral clearance",
+      "recheck": [
+        "Verify blind side",
+        "Check remaining time"
+      ]
+    },
+    "blind": {
+      "version": 1,
+      "units": "m,rad",
+      "frame": "target",
+      "reference": "trailer_sdk",
+      "target_id": 7,
+      "view": 1,
+      "kind": "more_views",
+      "reason": "Inspect occluded rear",
+      "evidence": {
+        "status": "partial",
+        "corners": [[755,60]],
+        "front_rad": null,
+        "conflict": false,
+        "obstacles": [],
+        "unknown": [[690,70,200,350]]
+      }
+    },
+    "blocked": {
+      "version": 1,
+      "units": "m,rad",
+      "frame": "target",
+      "reference": "trailer_sdk",
+      "target_id": 7,
+      "view": 1,
+      "kind": "hold",
+      "reason": "Entrance occupied",
+      "evidence": {
+        "status": "complete",
+        "corners": [[755,60],[845,60],[740,140],[860,140],[732,183],[868,183]],
+        "front_rad": -1.57,
+        "conflict": false,
+        "obstacles": [[740,80,70,50]],
+        "unknown": []
+      }
+    }
+  }
+}
