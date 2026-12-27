@@ -122,7 +122,7 @@ class PlanningProtocol(unittest.TestCase):
     def test_local_request_is_in_target_frame_and_includes_feedback(self):
         if not self.native:
             return
-        for mode in ("initial", "arrived", "rejected", "unknown"):
+        for mode in ("initial", "arrived", "rejected", "unknown", "changed"):
             print(json.dumps({"request": mode}), file=self.native.stdin, flush=True)
             request = json.loads(self.native.stdout.readline())
             previous = request.pop("previous")
@@ -135,10 +135,14 @@ class PlanningProtocol(unittest.TestCase):
             elif mode == "rejected":
                 self.assertEqual(previous, {"result": "rejected", "action": 2,
                                             "reason": "BLOCKED", "conflict_m": [3, 5], "shortfall_m": .4})
-            else:
+            elif mode == "unknown":
                 self.assertEqual(previous, {"result": "rejected", "action": 0, "reason": "PLAN_OBSERVATION",
                                             "conflict_m": None, "shortfall_m": None,
                                             "required_m": .8, "missing": ["rear_axle_angles"]})
+            else:
+                self.assertEqual(previous["failed_action"], ["reverse", 8, 1, 0, .2])
+                self.assertEqual(previous["space_change"], {"occupied_added": 2, "occupied_removed": 1,
+                                                            "unknown_added": 0, "unknown_removed": 3})
 
     def test_rotated_sdk_origin_in_request_and_feedback(self):
         if not self.native:

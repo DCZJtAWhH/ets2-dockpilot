@@ -205,6 +205,7 @@ class Guard {
             phase == Phase::ready || (phase == Phase::rejected && !code.empty()));
         if (c.stop) return hold && (phase == Phase::accepted || (phase == Phase::incomplete && !code.empty()));
         if (firstAcceptance) return false;
+        if (phase == Phase::switching) return hold && c.status.requestedView != 0;
         if (phase == Phase::resuming) {
             const auto round = c.status.resumeRound;
             return hold && round >= grant && round <= c.issued && (round == notice.round || round > lastRound);

@@ -185,26 +185,6 @@ inline PlanRejection cannotSolve(const ActionPlan& failure, const Proposal& prop
     }
 }
 
-inline bool hasAdjustmentSpace(const Scene& scene, const Knot& stop, double age) {
-    const auto& v = scene.vehicle;
-    if (!(std::abs(stop.rig.articulation) < v.recoverable)) return false;
-    // Prove room to make a meaningful crawl in at least one direction while
-    // retaining the verified wheel angle. The probe is never an action.
-    constexpr double step = .2;
-    constexpr unsigned checks = 9;
-    for (const int direction : {-1, 1}) {
-        Rig rig = stop.rig;
-        double minimum = INFINITY;
-        unsigned i{};
-        for (; i < checks; ++i) {
-            if (!sweep(scene, rig, direction * step, stop.steer, v.creep, age, minimum)) break;
-            rig = advanceRig(v, rig, direction * step, stop.steer);
-        }
-        if (i == checks && std::abs(rig.articulation) < v.recoverable) return true;
-    }
-    return false;
-}
-
 inline std::optional<PlanRejection> checkRoute(ValidatedPlan& plan, const Scene& scene, const Telemetry& sample,
                                                double age, Clock::time_point deadline) {
     if (plan.route.segments.size() != plan.actions.size() || plan.actions.empty())
@@ -236,9 +216,8 @@ inline std::optional<PlanRejection> checkRoute(ValidatedPlan& plan, const Scene&
         if (Clock::now() >= deadline) return PlanRejection{RejectPlan::timeout, actionId};
         std::optional<SweepClearance> conflict;
         if (!profile(leg, scene, age, route.stats.minimum, &conflict)) return unsafe(actionId, conflict);
-        seconds += v.stopSeconds + v.reactionDelay(age);
-        if (leg.direction * double(direction) <= 0)
-            seconds += double(Command::shiftTimeoutUs) / 1e6 * std::abs(double(direction) - leg.direction);
+        seconds += estimatedSegmentSeconds(leg, v, direction, age);
+        if (!std::isfinite(seconds)) return PlanRejection{RejectPlan::unsafe, actionId};
         direction = leg.direction;
         for (size_t j = 1; j < leg.knots.size(); ++j) {
             if (Clock::now() >= deadline) return PlanRejection{RejectPlan::timeout, actionId};
@@ -246,12 +225,9 @@ inline std::optional<PlanRejection> checkRoute(ValidatedPlan& plan, const Scene&
             const auto& b = leg.knots[j];
             const auto ds = b.s - a.s;
             const auto speed = std::max(a.speed, b.speed);
-            const auto speedSum = a.speed + b.speed;
             const auto steer = .5 * (a.steer + b.steer);
-            if (!(speedSum > 0 && std::isfinite(speedSum))) return PlanRejection{RejectPlan::unsafe, actionId};
             if (!sweep(scene, a.rig, leg.direction * ds, steer, speed, age, route.stats.minimum, false, &conflict))
                 return unsafe(actionId, conflict);
-            seconds += 2 * ds / speedSum;
         }
         if (!(seconds < std::chrono::duration<double>(deadline - Clock::now()).count()))
             return PlanRejection{RejectPlan::timeout, actionId};

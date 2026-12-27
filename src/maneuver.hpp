@@ -21,6 +21,8 @@ struct Decision {
     const char* recoveryReason{};
     int firstDirection{};
     bool preferPull{};
+    bool replan{};
+    std::optional<ParkingAction> action{};
 };
 
 enum class Strategy { reverse, pullForward };
@@ -51,6 +53,9 @@ class Maneuver {
     Id current{}, last{}, target{}, resumeRound{}, blocked{}, plan{}, elapsed{};
     std::vector<Box> obstruction;
     Route route;
+    std::vector<ParkingAction> prescribed;
+    bool stage{};
+    Id stopSample{};
     PlanStart planStart;
     size_t segment{};
     bool prepared{}, braking{}, plannedLastTick{};
@@ -108,6 +113,7 @@ class Maneuver {
         resumeRound = 0;
         prepared = false;
         obstruction.clear();
+        if (!prescribed.empty()) progressAt = saturated = 0;
     }
     Decision wait(const Tick& tick) {
         obstructed(tick.t.captured);
@@ -120,6 +126,7 @@ class Maneuver {
         feedback.reset();
         progressAt = saturated = 0;
         braking = false;
+        stopSample = 0;
     }
 
     void startPlan(Id observation, const Telemetry& t, const Scene& scene) {
@@ -157,6 +164,13 @@ class Maneuver {
     Decision recover(const Tick& tick, const char* reason) {
         recovery = reason;
         if (!tick.stopped()) return brake(tick, reason);
+        if (!prescribed.empty()) {
+            Decision stopped{tick.hold, reason};
+            stopped.replan = true;
+            stopped.action = prescribed[segment];
+            route.segments.clear();
+            return stopped;
+        }
         auto e = poseError(tick.scene.rig.trailer, tick.scene.target);
         const double error = std::hypot(e.x, e.y) + tick.scene.vehicle.drawbar * std::abs(e.angle);
         if (error + .25 < bestError) {
@@ -186,16 +200,82 @@ class Maneuver {
         return nullptr;
     }
 
+    // Recheck the same remaining actions from the measured stop without
+    // choosing any new direction or endpoint.
+    bool recheckSuffix(const Tick& tick, size_t first, std::optional<double> progressAlong = {}) {
+        auto suffix = std::vector<TravelSegment>(route.segments.begin() + first, route.segments.end());
+        auto rig = tick.scene.rig;
+        auto steer = response.angle(tick.t.steer);
+        const auto& v = tick.scene.vehicle;
+        double minimum = INFINITY;
+        double seconds{};
+        int gear = tick.t.engineGear;
+        if (progressAlong) {
+            auto& path = suffix.front().knots;
+            auto next = std::ranges::upper_bound(path, *progressAlong + 1e-6, {}, &Knot::s);
+            if (next == path.end()) return false;
+            if (next != path.begin()) path.erase(path.begin() + 1, next);
+            path.front().s = std::max(0., *progressAlong);
+        }
+        for (size_t i = 0; i < suffix.size(); ++i) {
+            auto& leg = suffix[i];
+            auto& knots = leg.knots;
+            knots.front().rig = rig;
+            knots.front().steer = steer;
+            for (size_t j = 1; j < knots.size(); ++j) {
+                const double ds = leg.direction * (knots[j].s - knots[j - 1].s);
+                rig = advanceRig(v, rig, ds, .5 * (steer + knots[j].steer));
+                knots[j].rig = rig;
+                steer = knots[j].steer;
+            }
+            if (!atActionStop(tick.scene, rig, prescribed[first + i]) || !profile(leg, tick.scene, tick.age, minimum))
+                return false;
+            seconds += estimatedSegmentSeconds(leg, v, gear, tick.age);
+            gear = leg.direction;
+        }
+        if (stage ? !hasAdjustmentSpace(tick.scene, suffix.back().knots.back(), tick.age)
+                  : !atTarget(rig, tick.scene.target)) return false;
+        const double attemptSeconds = double(tick.t.captured - tick.hold.authorization) / 1e6 + tick.age +
+            std::chrono::duration<double>(Clock::now() - tick.started).count();
+        if (!(seconds + attemptSeconds < double(timeLimit) / 1e6)) return false;
+        std::move(suffix.begin(), suffix.end(), route.segments.begin() + first);
+        return true;
+    }
+
     Decision follow(const Tick& tick) {
         const auto& leg = route.segments[segment];
         feedback = tracking.follow(leg, tick.scene, tick.t, tick.dt, response);
         const auto& f = *feedback;
         if (model && std::abs(tick.scene.rig.axleAngle - f.expected.axleAngle) > model->angleTolerance)
-            return tick.finish("DEVIATION");
+            return prescribed.empty() ? tick.finish("DEVIATION") : recover(tick, "DEVIATION");
         if (auto reason = recovery ? recovery : failure(tick, leg.direction, f)) return recover(tick, reason);
         if (braking || f.arrived) {
             braking = true;
-            if (!tick.stopped()) return brake(tick, "");
+            if (!tick.stopped()) {
+                stopSample = 0;
+                return brake(tick, "");
+            }
+            if (!prescribed.empty()) {
+                if (!tick.t.has(dp::brake) || !(tick.t.serviceBrake >= .95)) return {tick.hold};
+                if (!stopSample) {
+                    stopSample = tick.t.captured;
+                    return {tick.hold};
+                }
+                if (tick.t.captured <= stopSample) return {tick.hold};
+                if (!atActionStop(tick.scene, tick.scene.rig, prescribed[segment]))
+                    return recover(tick, "DEVIATION");
+                if (segment + 1 == route.segments.size()) {
+                    if (!stage && !atTarget(tick.scene.rig, tick.scene.target)) return recover(tick, "DEVIATION");
+                    Decision stopped{tick.hold, stage ? "STAGE_REACHED" : "ALIGNED"};
+                    stopped.replan = stage;
+                    stopped.action = prescribed[segment];
+                    return stopped;
+                }
+                if (!recheckSuffix(tick, segment + 1)) return recover(tick, "PLAN_CHANGED");
+                ++segment;
+                startSegment();
+                return {tick.hold};
+            }
             if (atTarget(tick.scene.rig, tick.scene.target)) return tick.finish("ALIGNED");
             if (segment + 1 == route.segments.size()) return recover(tick, "DEVIATION");
             ++segment;
@@ -247,11 +327,18 @@ class Maneuver {
         // A confirmed grant may already be waiting on an obstruction during brake handover.
         if (!last && (!tick.stopped() || (!safe && !blocked))) return tick.finish("NOT_READY");
         if (!safe || (blocked && (!tick.stopped() || (!prepared && stillBlocked(scene))))) return wait(tick);
+        if (!prescribed.empty() && route.segments.empty()) return recover(tick, recovery ? recovery : "PLAN_CHANGED");
 
-        if (route.segments.empty() || (blocked && !prepared)) {
+        if (prescribed.empty() && (route.segments.empty() || (blocked && !prepared))) {
             if (!tick.stopped()) return brake(tick, "UNCONFIRMED");
             if (atTarget(scene.rig, scene.target)) return tick.finish("ALIGNED");
             return makePlan(tick, remaining, waitRemaining);
+        }
+        if (!prescribed.empty() && blocked) {
+            auto preview = tracking;
+            auto projected = preview.follow(route.segments[segment], scene, t, tick.dt, response);
+            if (!recheckSuffix(tick, segment, projected.progress)) return wait(tick);
+            tracking = {};
         }
         if (prepared && !profile(route, scene, tick.age)) return wait(tick);
         if (blocked) {
@@ -270,6 +357,21 @@ class Maneuver {
 public:
     explicit Maneuver(Response limits, Search precomputed = {}, Strategy preferred = Strategy::reverse)
         : preference(preferred), search(std::move(precomputed)), response(limits) {}
+    bool followsModel() const { return !prescribed.empty(); }
+    void useValidatedRoute(Id authorization, const Telemetry& sample, const Scene& scene,
+                           Id observation, Route verified, std::vector<ParkingAction> actions, bool staged) {
+        current = authorization;
+        target = scene.targetId;
+        model = scene.vehicle.axle;
+        route = std::move(verified);
+        prescribed = std::move(actions);
+        stage = staged;
+        last = blocked = resumeRound = 0;
+        elapsed = 0;
+        recovery = nullptr;
+        prepared = false;
+        startPlan(observation, sample, scene);
+    }
     // ParkingSession may ask for one longitudinal correction after waiting
     // for a game prompt. Profile and follow it through the usual sweep checks.
     bool refine(const Scene& scene, const Telemetry& t, Id observation, Decision& result) {

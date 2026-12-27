@@ -140,11 +140,17 @@ std::string Request::planningInput() const {
         return std::format("[{},{},{},{},{}]", b.trailer, forward, b.left, b.halfLength, b.halfWidth);
     });
     auto corners = jsonList(target.corners, [](auto p) { return std::format("[{},{}]", p.x, p.y); });
+    const auto spaceChange = [](const std::optional<SpaceChange>& space) {
+        if (!space) return std::string{};
+        return std::format(
+            R"(,"space_change":{{"occupied_added":{},"occupied_removed":{},"unknown_added":{},"unknown_removed":{}}})",
+            space->occupiedAdded, space->occupiedRemoved, space->unknownAdded, space->unknownRemoved);
+    };
     std::string feedback = "null";
     if (auto a = std::get_if<Arrived>(&previous)) {
-        feedback = std::format(R"({{"result":"arrived","actual":[{},{}],"expected":[{},{}]}})",
+        feedback = std::format(R"({{"result":"arrived","actual":[{},{}],"expected":[{},{}]{}}})",
             localPose(trailerSdkPose(scene, a->actual.trailer)), beta(a->actual),
-            localPose(a->expected), a->articulation);
+            localPose(a->expected), a->articulation, spaceChange(a->space));
     } else if (auto r = std::get_if<Rejected>(&previous)) {
         std::string conflict = "null";
         if (r->conflict) {
@@ -159,6 +165,10 @@ std::string Request::planningInput() const {
         if (r->required) feedback += R"(,"required_m":)" + measure(r->required);
         if (r->available) feedback += R"(,"available_m":)" + measure(r->available);
         if (!r->missing.empty()) feedback += R"(,"missing":)" + jsonList(r->missing, quotedText);
+        if (r->failed)
+            feedback += std::format(R"(,"failed_action":["{}",{},{}])",
+                r->failed->direction > 0 ? "forward" : "reverse", localPose(r->failed->trailer), r->failed->articulation);
+        feedback += spaceChange(r->space);
         feedback += '}';
     }
     auto json = std::format(
