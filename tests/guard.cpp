@@ -637,6 +637,45 @@ int main() try {
     turn.t.engineGear = -1;
     CHECK(turn.tick(turn.request(-1)).throttle == .2f);
 
+    for (int direction : {1, -1}) {
+        Drive automatic;
+        automatic.t.subscribed = automatic.t.available;
+        automatic.t.engineGear = 0;
+        automatic.t.dashboardGear = -direction;
+        CHECK(automatic.tick().brake);
+        automatic.t.serviceBrake = 1;
+        CHECK(automatic.tick(automatic.request(direction)).brake);
+        auto shift = automatic.tick(automatic.request(direction));
+        CHECK(shift.brake && shift.up == (direction > 0) && shift.down == (direction < 0));
+        automatic.t.dashboardGear = 0;
+        CHECK(automatic.tick(automatic.request(direction)) == (Output{.brake = 1}));
+        shift = automatic.tick(automatic.request(direction));
+        CHECK(shift.brake && shift.up == (direction > 0) && shift.down == (direction < 0));
+        automatic.t.dashboardGear = direction;
+        CHECK(automatic.tick(automatic.request(direction)) == (Output{.brake = 1}));
+        CHECK(automatic.tick(automatic.request(direction), false) == (Output{.brake = 1}));
+        CHECK(automatic.tick(automatic.request(direction)).throttle == .15f);
+        automatic.t.steer = .18f;
+        automatic.t.accelerator = .15f;
+        automatic.t.serviceBrake = 0;
+        auto missing = automatic;
+        missing.t.available &= ~(1u << displayedGear);
+        CHECK(missing.tick(missing.request(direction)).brake && !missing.guard.authorization());
+        auto coasting = automatic;
+        coasting.t.speedMps = direction * .1;
+        CHECK(coasting.tick(coasting.request(direction)) == (Output{.brake = 1}));
+        auto conflict = automatic;
+        conflict.t.engineGear = -direction;
+        CHECK(conflict.tick(conflict.request(direction)) == (Output{.brake = 1}));
+        auto stuck = automatic;
+        for (int i = 0; i < 105 && stuck.guard.authorization(); ++i)
+            stuck.tick(stuck.request(direction));
+        CHECK(std::ranges::find(stuck.reasons, "SHIFT_FAILED") != stuck.reasons.end());
+        automatic.t.engineGear = direction;
+        automatic.t.speedMps = direction * .1;
+        CHECK(automatic.tick(automatic.request(direction)).throttle == .2f);
+    }
+
     Drive parked;
     parked.t.parked = 1;
     parked.tick();

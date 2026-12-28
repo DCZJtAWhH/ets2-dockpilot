@@ -223,8 +223,7 @@ public:
         result.heading = error.angle;
         result.articulation = wrap(scene.rig.articulation - expected.articulation);
 
-        if (result.arrived || segment.direction * t.engineGear <= 0 || t.parked ||
-            segment.direction * t.speedMps < -.02) {
+        if (result.arrived || t.parked || !t.canDrive(segment.direction)) {
             integral = 0;
             result.brake = 1;
             return result;

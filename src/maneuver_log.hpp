@@ -91,6 +91,7 @@ inline ObservationData maneuverData(Id observation, const Decision& d, const Tel
     // The sample predates this request. Guard submissions have their own input.applied events.
     add("speed_mps", t.speedMps, t.has(speed));
     add("gear", t.engineGear, t.has(gear));
+    add("displayed_gear", t.dashboardGear, t.has(displayedGear));
     add("steering", t.steer, t.has(steering));
     add("brake", t.serviceBrake, t.has(brake));
     add("throttle", t.accelerator, t.has(throttle));

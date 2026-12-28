@@ -64,7 +64,7 @@ inline std::string controlFields(const JsonObject& data) {
     return typedFields(data,
         {L"phase_id", L"resume_seconds", L"view", L"requested_view", L"sample_epoch", L"sample_job",
          L"astra_round", L"observation_id", L"axle_model",
-         L"authorization_id", L"command_id", L"captured_us", L"speed_mps", L"gear", L"steering",
+         L"authorization_id", L"command_id", L"captured_us", L"speed_mps", L"gear", L"displayed_gear", L"steering",
          L"brake", L"throttle", L"target_steering", L"target_throttle", L"target_brake",
          L"direction", L"issued_us", L"expires_us", L"wheel_subscribed", L"wheel_valid", L"left_rad", L"right_rad"},
         {L"parking_brake", L"connected", L"up", L"down", L"park", L"stop"});
@@ -75,7 +75,7 @@ inline std::string observationFields(const JsonObject& data) {
         {L"available", L"subscribed", L"marker_threshold", L"profile_version", L"patch_threshold",
          L"observation_id", L"captured_us", L"age_us", L"epoch", L"job_id", L"speed_mps",
          L"depot_id", L"rig_id", L"vision_us",
-         L"gear", L"steering", L"brake", L"throttle", L"truck_x_m", L"truck_y_m", L"truck_rad",
+         L"gear", L"displayed_gear", L"steering", L"brake", L"throttle", L"truck_x_m", L"truck_y_m", L"truck_rad",
          L"trailer_x_m", L"trailer_y_m", L"trailer_rad", L"articulation_rad", L"frame_us",
          L"frame_age_us", L"width", L"height", L"view", L"requested_view", L"candidates", L"score",
          L"wheelbase_m", L"hitch_m", L"drawbar_m", L"axle_z_m", L"cargo_kg", L"trailer_wheels",
@@ -322,7 +322,7 @@ inline Row decode(std::string_view line, std::string_view run) {
              L"plan_observation_id", L"plan_captured_us", L"plan_articulation_rad",
              L"plan_truck_x_m", L"plan_truck_y_m", L"plan_truck_rad",
              L"plan_trailer_x_m", L"plan_trailer_y_m", L"plan_trailer_rad",
-             L"speed_mps", L"gear", L"steering", L"brake", L"throttle", L"issued_us", L"expires_us",
+             L"speed_mps", L"gear", L"displayed_gear", L"steering", L"brake", L"throttle", L"issued_us", L"expires_us",
              L"target_steering", L"target_throttle", L"target_brake", L"direction"},
             {L"prefer_pull", L"saturated", L"stop", L"parking_brake", L"connected"});
     } else if (row.control) {

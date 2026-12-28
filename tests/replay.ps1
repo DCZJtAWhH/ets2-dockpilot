@@ -294,7 +294,8 @@ $timeline = & .\dockpilot-diag.exe export $run.Name $attempt.BaseName
 $events = @($timeline | ForEach-Object { $_ | ConvertFrom-Json })
 $obs = $events | Where-Object event -eq 'observation' | Select-Object -First 1
 if ($null -ne $obs.attempt_id -or $obs.recording_id -ne $attempt.BaseName -or
-    $obs.data.subscribed -ne 511 -or $obs.data.available -ne 511 -or $obs.data.marker_threshold -ne 0.65) {
+    $obs.data.subscribed -ne 1023 -or $obs.data.available -ne 1023 -or
+    $obs.data.displayed_gear -ne -1 -or $obs.data.marker_threshold -ne 0.65) {
     throw 'missing instrumentation or confused recording with driving request'
 }
 if ($LASTEXITCODE -or $obs.data.truck_y_m -ne -21.5 -or $obs.data.visual_reason -ne 'no_frame' -or

@@ -277,7 +277,10 @@ void telemetry(dp::Output feedback, int gear, float speed, bool parked, bool cou
             value.value_dplacement.orientation.heading = float(p.angle / (2 * std::numbers::pi) - .25);
         }
         if (name == SCS_TELEMETRY_TRUCK_CHANNEL_speed) value.value_float.value = speed;
-        if (name == SCS_TELEMETRY_TRUCK_CHANNEL_engine_gear) value.value_s32.value = gear;
+        // Real automatic keeps the selection on the dashboard while stopped under brake.
+        if (name == SCS_TELEMETRY_TRUCK_CHANNEL_engine_gear)
+            value.value_s32.value = trial && !speed && feedback.brake ? 0 : gear;
+        if (name == SCS_TELEMETRY_TRUCK_CHANNEL_displayed_gear) value.value_s32.value = gear;
         if (name == SCS_TELEMETRY_TRUCK_CHANNEL_effective_steering) value.value_float.value = feedback.steer;
         if (name == SCS_TELEMETRY_TRUCK_CHANNEL_effective_brake) value.value_float.value = feedback.brake;
         if (name == SCS_TELEMETRY_TRUCK_CHANNEL_input_throttle) value.value_float.value = feedback.throttle;
@@ -1083,9 +1086,10 @@ int main(int argc, char** argv) try {
         CHECK(messages.find("authorization.granted") == std::string::npos);
         eventually([&] {
             CHECK(sample("") == dp::Output{});
-            return readLogs(root, "core-").find("WHEEL_MISSING") != std::string::npos;
+            const auto recordings = root / "DockPilot/recordings";
+            return readLogs(root, "core-").find("WHEEL_MISSING") != std::string::npos &&
+                fs::exists(recordings) && !fs::is_empty(recordings);
         });
-        CHECK(!fs::is_empty(root / "DockPilot/recordings")); // Manual fallback.
         missingWheel = false;
         CHECK(sample("") == dp::Output{});
         CHECK(sample("Z") == dp::Output{}); // Correct vehicle alone cannot identify the save.

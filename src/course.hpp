@@ -24,7 +24,7 @@ public:
         Command cmd{instance, authorization, seq, now, now + Command::lifetimeUs, direction};
         double speedAlong = direction * sample.speedMps;
         if (!direction) cmd.stop = true;
-        else if (direction * sample.engineGear <= 0 || sample.parked || speedAlong < -0.02)
+        else if (sample.parked || !sample.canDrive(direction))
             cmd.brake = 1;
         else {
             cmd.steer = direction * 0.18f;

@@ -16,7 +16,7 @@ struct Placement {
 };
 
 enum Channel : unsigned {
-    truckPose, trailerPose, coupling, speed, steering, gear, brake, parkingBrake, throttle, channelCount
+    truckPose, trailerPose, coupling, speed, steering, gear, brake, parkingBrake, throttle, displayedGear, channelCount
 };
 
 struct TrailerConfig {
@@ -106,6 +106,8 @@ struct Telemetry {
     double speedMps{}, steer{}, serviceBrake{}, accelerator{};
     int32_t engineGear{};
     uint32_t available{}, connected{}, parked{}, paused{1};
+    // Occupies the previous alignment gap. Old recordings lack the channel bit.
+    int32_t dashboardGear{};
     RigGeometry geometry{};
     struct WheelAngles {
         uint32_t subscribed{}, valid{};
@@ -121,6 +123,14 @@ struct Telemetry {
         bool operator==(const WheelAngles&) const = default;
     } angles{};
     bool has(Channel c) const { return (available & (1u << c)) != 0; }
+    bool dashboardSubscribed() const { return (subscribed & (1u << displayedGear)) != 0; }
+    int selectedGear() const { return dashboardSubscribed() ? dashboardGear : engineGear; }
+    bool canDrive(int direction) const {
+        if (dashboardSubscribed() && !has(displayedGear)) return false;
+        if (direction * double(selectedGear()) <= 0 || direction * speedMps < -.02) return false;
+        // Real automatic may disengage the engine while the service brake is held.
+        return direction * double(engineGear) > 0 || (engineGear == 0 && std::abs(speedMps) <= .02);
+    }
     bool operator==(const Telemetry&) const = default;
 };
 inline bool matchesCode(const auto& code, std::string_view expected) {
@@ -164,6 +174,7 @@ struct AxleLayout {
 };
 
 static_assert(std::is_trivially_copyable_v<Telemetry>);
+static_assert(offsetof(Telemetry, dashboardGear) == 292);
 static_assert(offsetof(Telemetry, geometry) == 296);
 static_assert(offsetof(Telemetry, angles) == 688);
 static_assert(offsetof(Telemetry, geometry) + offsetof(RigGeometry, config) == 504);

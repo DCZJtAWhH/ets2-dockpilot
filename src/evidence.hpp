@@ -15,7 +15,8 @@ inline std::string evidence(Id id, const Observation& obs, const Frame& f, const
         value(t.has(steering), t.steer), value(t.has(brake), t.serviceBrake), value(t.has(parkingBrake), !!t.parked),
         value(t.has(throttle), t.accelerator));
     fields += std::format(
-        R"(,"subscribed":{},"available":{},"profile_version":{},"marker_threshold":{},"patch_threshold":{})",
+        R"(,"displayed_gear":{},"subscribed":{},"available":{},"profile_version":{},"marker_threshold":{},"patch_threshold":{})",
+        value(t.has(displayedGear), t.dashboardGear),
         value(t.captured, t.subscribed), value(t.captured, t.available),
         value(obs.profileVersion, obs.profileVersion), markerThreshold, patchThreshold);
     const auto& g = t.geometry;

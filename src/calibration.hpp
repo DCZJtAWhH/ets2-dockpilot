@@ -229,6 +229,8 @@ class CalibrationRun {
 
     void motion(std::ostream& out, const Telemetry& t, const Rig& rig) {
         out << std::format(R"(,"cargo_kg":{},"speed_mps":{},"gear":{})", t.geometry.cargoKg, t.speedMps, t.engineGear);
+        if (t.has(displayedGear)) out << std::format(R"(,"displayed_gear":{})", t.dashboardGear);
+        else out << R"(,"displayed_gear":null)";
         if (t.has(steering)) out << std::format(R"(,"steering":{})", t.steer);
         if (previous && !continuous(*previous, t)) {
             if (stop.onset || (!previous->serviceBrake && t.serviceBrake))

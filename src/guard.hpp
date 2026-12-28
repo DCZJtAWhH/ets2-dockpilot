@@ -48,6 +48,8 @@ class Guard {
     Id braking{}, stationary{};
     Id shifting{}, unparking{};
     int shiftedFrom{};
+    Id selectedAt{}, engaging{};
+    int selectedDirection{};
     bool pulsed{};
     struct SpeedLimit {
         Id seq{}, captured{}, next{};
@@ -76,11 +78,17 @@ class Guard {
         return out;
     }
     Output drive(Id now, const Telemetry& t) {
+        const int selected = t.selectedGear();
+        if (current.direction != selectedDirection || t.parked || current.direction * double(selected) <= 0 ||
+            current.direction * double(t.engineGear) > 0) {
+            selectedAt = engaging = 0;
+            selectedDirection = current.direction;
+        }
         if (parkingMode && current.direction && current.brake == 1 &&
             (current.status.phase == Phase::waiting || current.status.phase == Phase::planning))
             return {.steer = current.steer, .brake = 1};
         if (!current.direction) {
-            if (t.engineGear != shiftedFrom) shifting = 0;
+            if (selected != shiftedFrom) shifting = 0;
             if (!t.parked) unparking = 0;
             stationary = 0;
             pulsed = false;
@@ -92,18 +100,30 @@ class Guard {
             return {.brake = 1, .park = true};
         }
         unparking = 0;
-        if (current.direction * double(t.engineGear) > 0) {
+        if (current.direction * double(selected) > 0) {
             shifting = stationary = 0;
             pulsed = false;
+            if (!t.canDrive(current.direction)) {
+                selectedAt = 0;
+                if (!engaging) engaging = now;
+                return {.brake = 1};
+            }
+            if (!t.engineGear) {
+                // Require two separate stopped samples in the requested dashboard gear.
+                if (!selectedAt && matches(1, t.serviceBrake)) selectedAt = t.captured;
+                if (!selectedAt || t.captured <= selectedAt) return {.brake = 1};
+                if (current.throttle > 0 && !engaging) engaging = now;
+                return {current.steer, std::min(current.throttle, .15f), current.brake};
+            }
             if (!parkingMode || current.brake == 1) return {current.steer, current.throttle, current.brake};
             return moving(now, t);
         }
         Output out{.brake = 1};
         if (!stopped(t)) stationary = 0;
         else if (!stationary) stationary = t.captured;
-        else if (t.captured > stationary && !pulsed && (!shifting || t.engineGear != shiftedFrom)) {
+        else if (t.captured > stationary && !pulsed && (!shifting || selected != shiftedFrom)) {
             shifting = now;
-            shiftedFrom = t.engineGear;
+            shiftedFrom = selected;
             out.up = current.direction > 0;
             out.down = !out.up;
         }
@@ -182,6 +202,8 @@ class Guard {
         }
         if (std::abs(t.speedMps) > 5.0 / 3.6) return "OVERSPEED";
         if (t.engineGear * t.speedMps < 0 && !stopped(t)) return "WRONG_DIRECTION";
+        if (engaging && current.direction * double(t.engineGear) <= 0 && now - engaging >= Command::shiftTimeoutUs)
+            return "SHIFT_FAILED";
         if (shifting && now - shifting >= Command::shiftTimeoutUs) return "SHIFT_FAILED";
         if (unparking && now - unparking >= Command::unparkTimeoutUs) return "PARK_FAILED";
         return nullptr;
@@ -318,6 +340,7 @@ class Guard {
     }
     static bool ready(Id now, const Telemetry& t) {
         return t.captured && now - t.captured <= 150000 && t.has(speed) && t.has(gear) &&
+            (!t.dashboardSubscribed() || t.has(displayedGear)) &&
             t.has(steering) && t.has(throttle) && t.has(brake) && t.has(parkingBrake);
     }
 public:
