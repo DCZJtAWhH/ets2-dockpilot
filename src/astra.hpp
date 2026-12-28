@@ -62,6 +62,7 @@ struct Request {
     std::vector<std::string> missing{};
     std::variant<std::monostate, Arrived, Rejected> previous{};
     Id round{};
+    bool recognitionRecovery{};
 
     // Build the allowlisted planning input used by the offline tool and HTTP client.
     std::string planningInput() const;
