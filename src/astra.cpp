@@ -236,6 +236,8 @@ static std::string payload(const Request& r) {
         "Both are [x m, y m, heading rad, articulation rad] in the target frame. "
         "previous.stop_error is actual minus expected [forward m, left m, heading rad, articulation rad], "
         "using the expected stop heading for the position axes. Use the current observation as the new start. "
+        "For previous.reason NOT_RECOGNIZED or RECOGNITION_LIMIT, use a full plan with one action only if "
+        "the path can finish docking within arrival.longitudinal_m of travel. Otherwise hold. "
         "Stop after each action. Respect local arrival limits, vehicle limits, obstacles and unknown areas. "
         "Use kind more_views to request more evidence or hold to stay stopped. Neither includes actions. "
         "Evidence contains only status (complete/partial/ambiguous/none/unknown_view), "

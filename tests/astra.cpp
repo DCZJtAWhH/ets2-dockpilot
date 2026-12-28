@@ -20,6 +20,8 @@ struct Lyon {
     std::atomic<bool> recorded{}, chosen{}, leaked{}, unknownUsage{}, sourceSaved{}, rejectedRound{}, stoppedRound{};
     std::atomic<Id> blockedObservation{};
     std::atomic<Id> measuredFirstStop{}, failedActionObservation{};
+    std::atomic<bool> supersededRecovery{}, limitedRecoveryLogged{};
+    std::atomic<unsigned> recognitionLimitLogs{};
     std::atomic<double> measuredStopY{};
     std::atomic<bool> releaseObstructionObserved{};
     std::atomic<unsigned> releaseObstructionLogs{};
@@ -45,6 +47,13 @@ struct Lyon {
             JsonApartment apartment;
             auto row = decode(line, "18");
             auto& fields = row.observation.fields;
+            if (row.event == "astra.review" && row.reason == "SUPERSEDED" &&
+                fields.find(R"("astra_round":2)") != fields.npos) supersededRecovery = true;
+            if (row.event == "astra.route" && row.reason == "RECOGNITION_LIMIT") {
+                if (fields.find(R"("required_m":)") != fields.npos && fields.find(R"("available_m":)") != fields.npos)
+                    limitedRecoveryLogged = true;
+                ++recognitionLimitLogs;
+            }
             if (row.reason == "ASTRA_UNAVAILABLE" &&
                 fields.find(R"("input_tokens":null)") != fields.npos &&
                 fields.find(R"("output_tokens":null)") != fields.npos &&
@@ -192,7 +201,8 @@ std::string actionsReply(std::string_view kind, std::initializer_list<ParkingAct
         stop.SetNamedValue(L"articulation_rad", JsonValue::CreateNumberValue(action.articulation));
         list.Append(stop);
     }
-    proposal.SetNamedValue(L"actions", list);
+    if (kind == "hold") proposal.Remove(L"actions");
+    else proposal.SetNamedValue(L"actions", list);
     if (kind == "stage") {
         proposal.SetNamedValue(L"improvement", JsonValue::CreateStringValue(L"Increase adjustment space"));
         winrt::Windows::Data::Json::JsonArray recheck;
@@ -536,6 +546,112 @@ void changesDuringModelWait(bool accepted) {
     CHECK(!late.direction && !late.throttle && calls == 2);
     if (accepted) CHECK(late.stop && late.status.phase == Phase::accepted);
     else CHECK(!late.seq);
+}
+
+enum class RecognitionOutcome { hold, accepted, corrected, noProgress };
+
+void missedRecognitionReplansFromMeasuredStop(RecognitionOutcome outcome) {
+    const bool accepted = outcome == RecognitionOutcome::accepted;
+    const bool corrected = outcome == RecognitionOutcome::corrected;
+    const bool exhausted = outcome == RecognitionOutcome::noProgress;
+    const double expectedX = exhausted ? -.20 : 0;
+    const double actualX = exhausted ? -.22 : .02;
+    Lyon yard;
+    yard.request.attempt = yard.simulatedTime = 1000000;
+    yard.setStop(2);
+    const auto attempted = yard.request.attempt;
+    std::atomic<unsigned> calls{};
+    std::atomic<bool> waiting{}, release{};
+    double initialBudget{};
+    ParkingSession session(yard.log, [&](std::string body) {
+        const auto input = planningInput(std::move(body));
+        const auto budget = input.GetNamedNumber(L"remaining_s");
+        if (++calls == 1) {
+            initialBudget = budget;
+            return actionsReply("full", {{-1, {expectedX, 0, 0}, 0}});
+        }
+        CHECK(input.GetNamedNumber(L"target_id") == 1 && budget > 0 && initialBudget - budget >= .75);
+        const auto previous = input.GetNamedObject(L"previous");
+        CHECK(previous.GetNamedString(L"result") == L"rejected");
+        if (exhausted && calls == 3) {
+            CHECK(previous.GetNamedString(L"reason") == L"RECOGNITION_LIMIT");
+            CHECK(previous.GetNamedNumber(L"required_m") > previous.GetNamedNumber(L"available_m"));
+            return actionsReply("stage", {{1, {-.02, .06, 0}, 0}});
+        }
+        CHECK(calls == 2);
+        CHECK(previous.GetNamedString(L"reason") == L"NOT_RECOGNIZED" && previous.GetNamedNumber(L"action") == 1);
+        const auto expected = previous.GetNamedArray(L"expected");
+        const auto actual = previous.GetNamedArray(L"actual");
+        const auto error = previous.GetNamedArray(L"stop_error");
+        CHECK(expected.GetNumberAt(0) == expectedX && expected.GetNumberAt(1) == 0);
+        CHECK(std::abs(actual.GetNumberAt(0) - actualX) < 1e-6 && std::abs(actual.GetNumberAt(1) - .06) < 1e-6);
+        CHECK(std::abs(error.GetNumberAt(0) - (actualX - expectedX)) < 1e-6 &&
+              std::abs(error.GetNumberAt(1) - .06) < 1e-6);
+        waiting = true;
+        if (accepted || corrected) eventually([&] { return release.load(); });
+        if (exhausted) return actionsReply("full", {{1, {.23, .06, 0}, 0}});
+        if (accepted || corrected) return actionsReply("full", {{1, {.22, .06, 0}, 0}});
+        return actionsReply("hold", {});
+    }, [&] { return yard.simulatedTime.load(); });
+    authorize(yard, session);
+    yard.obs.sample.engineGear = -1;
+    driveDirection(yard, session, -1);
+    yard.setStop(actualX, .06);
+    auto checkHold = [&](const Command& command) {
+        CHECK(!command.direction && !command.throttle && command.brake == 1 && command.authorization == attempted);
+    };
+    eventually([&] {
+        const auto command = yard.tick(session);
+        if (command.stop) throw std::runtime_error(command.status.reason.data());
+        if (std::string_view(command.status.reason.data()) != "ALIGNED") return false;
+        checkHold(command);
+        return true;
+    });
+    eventually([&] {
+        const auto command = yard.tick(session);
+        checkHold(command);
+        if (command.stop) throw std::runtime_error(command.status.reason.data());
+        return std::string_view(command.status.reason.data()) == "NOT_RECOGNIZED";
+    });
+    for (int frame = 0; frame < 3; ++frame) {
+        const auto command = yard.tick(session, 0, true);
+        checkHold(command);
+        CHECK(!command.stop && calls == 1);
+    }
+    eventually([&] {
+        const auto command = yard.tick(session);
+        checkHold(command);
+        return waiting.load();
+    });
+    if (accepted) {
+        yard.obs.accepted = true;
+        yard.obs.prompt = "acceptance";
+        const auto command = yard.tick(session);
+        release = true;
+        checkHold(command);
+        CHECK(command.stop && command.status.phase == Phase::accepted);
+        CHECK(command.status.firstAcceptance > yard.request.firstMotion);
+    } else if (corrected) {
+        yard.obs.sample.engineGear = 1;
+        release = true;
+        driveDirection(yard, session, 1);
+        yard.setStop(.22, .06);
+    }
+    eventually([&] {
+        const auto command = yard.tick(session);
+        checkHold(command);
+        if (!command.stop) return false;
+        if (accepted) {
+            CHECK(command.status.phase == Phase::accepted);
+            return yard.supersededRecovery.load();
+        }
+        CHECK(command.status.phase == Phase::incomplete);
+        CHECK(std::string_view(command.status.reason.data()) ==
+            (exhausted ? "NO_PROGRESS" : corrected ? "NOT_RECOGNIZED" : "ASTRA_STOP"));
+        return true;
+    });
+    CHECK(calls == (exhausted ? 3u : 2u) && session.attempt() == attempted);
+    if (exhausted) eventually([&] { return yard.limitedRecoveryLogged && yard.recognitionLimitLogs == 2; });
 }
 
 void modelWaitExpiresWithinOriginalAttempt() {
@@ -1071,6 +1187,18 @@ int main() try {
     run("three attempts with unresolved conflict", repeatedRejectionStopsOneAttempt);
     run("authorization revoked while replanning", [] { changesDuringModelWait(false); });
     run("acceptance while replanning", [] { changesDuringModelWait(true); });
+    run("unrecognized final stop replans with measured feedback", [] {
+        missedRecognitionReplansFromMeasuredStop(RecognitionOutcome::hold);
+    });
+    run("acceptance preempts final stop replanning", [] {
+        missedRecognitionReplansFromMeasuredStop(RecognitionOutcome::accepted);
+    });
+    run("one measured parking correction may move without earning success", [] {
+        missedRecognitionReplansFromMeasuredStop(RecognitionOutcome::corrected);
+    });
+    run("long and staged corrections exhaust the original recovery limit without motion", [] {
+        missedRecognitionReplansFromMeasuredStop(RecognitionOutcome::noProgress);
+    });
     run("model wait exhausts the attempt budget", modelWaitExpiresWithinOriginalAttempt);
     run("obstacle hold and display countdown", obstacleNoticeUsesFreshObservationAndActualDisplay);
     run("settled obstruction replans without bypassing the displayed countdown", [] { settledObstructionReplansWithinTheSameHold(false); });
