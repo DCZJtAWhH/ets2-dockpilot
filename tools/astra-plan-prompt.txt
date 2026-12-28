@@ -7,6 +7,8 @@
 - hold 保持停车。reason 说明风险。禁止附带动作。
 
 动作只含 direction（forward 前进或 reverse 倒车）、x_m、y_m、heading_rad、articulation_rad。每个动作以停稳结束。可多次换向。到达容差由本地 arrival 决定，回复不提供容差。
+
+上一轮拒绝可能附带执行中刚停车的 previous.expected 和 previous.actual，均为目标坐标系中的 [x,y,航向,铰接角]。previous.stop_error 为实测减预期的 [纵向米数,横向米数,航向弧度,铰接角弧度]，位置偏差以预期停车航向为轴。根据本轮观测的车组姿态开始规划。
 目标挂车 SDK 参考点为原点，目标航向为 +x，左侧为 +y，逆时针为正。坐标用米，角度用弧度。位姿数组为 [x,y,航向]，区域为 [x,y,航向,半长,半宽]。停车位置始终取挂车 SDK 参考点，heading_rad 为挂车航向，articulation_rad 为牵引车航向减挂车航向，归一到 [−π,π)。禁止将画面方向用作货场航向。
 
 evidence 只含 status、corners、front_rad、conflict、obstacles、unknown。画面 1920×1080，左上为原点，向右和向下为正。corners 列出可见停车框弧角质心 [x,y]。status 取 complete（唯一完整六角）、partial（1 至 6 点）、ambiguous（最多 12 点）、none 或 unknown_view（均无点）。front_rad 为画面内从挂车尾端到牵引车端的朝向，向右为零、逆时针为正，非完整或未知填 null。conflict 为是否存在证据冲突的布尔值。obstacles 和 unknown 分别为障碍、未知区的像素框 [x,y,宽,高] 数组。只有无冲突、六角和方向均确认时才能提出运动方案。

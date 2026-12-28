@@ -49,6 +49,7 @@ class ParkingSession {
             astra::Target target;
             Scene scene;
             Observation source;
+            bool motionObserved{};
         };
         std::optional<Reading> reading;
         struct ViewChange {
@@ -147,7 +148,7 @@ class ParkingSession {
         active.previousScene.emplace(std::move(active.reading->scene));
         active.reading.reset();
         active.stoppedAt = stoppedAt;
-        if (const auto* reached = std::get_if<astra::Arrived>(&active.previous)) active.stoppedPose = reached->actual;
+        if (const auto* reached = std::get_if<astra::Arrived>(&active.previous)) active.stoppedPose = reached->stop.actual;
         active.status.phase = active.grant ? Phase::planning : Phase::interpreting;
         strcpy_s(active.status.reason.data(), active.status.reason.size(), reason);
     }
@@ -254,18 +255,18 @@ class ParkingSession {
         if (work.observationQueued && logRoute(work, "release", elapsedUs, rejected))
             logged.push_back({rejected.action, center});
     }
-    void logMeasuredStop(const Work& work, const Decision& decision, const std::optional<astra::PlanRejection>& rejected) {
-        const auto& action = *decision.stopTarget;
-        const auto& rig = work.scene.rig;
-        const auto actual = trailerSdkPose(work.scene, rig.trailer);
-        const auto error = poseError(actual, action.trailer);
+    void logMeasuredStop(const Work& work, const Decision& decision, const astra::MeasuredStop& measured,
+                         const std::optional<astra::PlanRejection>& rejected) {
+        const auto actual = trailerSdkPose(work.scene, measured.actual.trailer);
+        const auto [error, articulationError] = measured.error(actual);
         auto fields = roundFields(work, "stop") + std::format(
             R"(,"action":{},"direction":{},"expected_x_m":{},"expected_y_m":{},"expected_rad":{},"expected_articulation_rad":{})"
             R"(,"actual_x_m":{},"actual_y_m":{},"actual_rad":{},"actual_articulation_rad":{})"
             R"(,"error_x_m":{},"error_y_m":{},"error_rad":{},"error_articulation_rad":{})",
-            decision.stoppedAction, action.direction, action.trailer.x, action.trailer.y, action.trailer.angle,
-            action.articulation, actual.x, actual.y, actual.angle, rig.articulation,
-            error.x, error.y, error.angle, wrap(rig.articulation - action.articulation));
+            decision.stoppedAction, decision.stopTarget->direction,
+            measured.expected.x, measured.expected.y, measured.expected.angle, measured.articulation,
+            actual.x, actual.y, actual.angle, measured.actualArticulation(),
+            error.x, error.y, error.angle, articulationError);
         if (rejected) fields += rejectedRouteFields(*rejected);
         log.record("astra.route", decision.reason, work.attempt, {}, {std::move(fields), {}});
     }
@@ -299,6 +300,8 @@ class ParkingSession {
             if (!local && (!active.following || scene.matches || !active.firstMotion ||
                            obs.reason != "no_marker")) return stop("TARGET_CHANGED");
             if (!active.grant || !active.released || (active.following && active.controlled >= t.captured)) return;
+            if (active.following && t.has(speed) && std::abs(t.speedMps) > .02)
+                active.reading->motionObserved = true;
             if (scene.targetOccupied) scene.reason = "blocked";
             if ((active.following || active.waitUntil) && scene.reason == "blocked") {
                 waitForObstruction(t.captured, evidence);
@@ -351,7 +354,7 @@ class ParkingSession {
             if (active.previousScene) {
                 const auto changes = spaceChange(*active.previousScene, scene);
                 if (auto* arrived = std::get_if<astra::Arrived>(&previous)) {
-                    arrived->actual = scene.rig;
+                    arrived->stop.actual = scene.rig;
                     arrived->space = changes;
                 }
                 if (auto* rejected = std::get_if<astra::Rejected>(&previous)) rejected->space = changes;
@@ -557,24 +560,29 @@ class ParkingSession {
             lock.lock();
             if (active.grant != attempt || active.instance != work.instance || stopping() || !active.released) continue;
             if (candidate && active.observation != work.observation) continue;
-            if (decision.stopTarget && (!decision.failedAction || decision.failedAction->observation == work.observation) &&
-                (std::string_view(decision.reason) != "ALIGNED" || active.finalStopRound != work.round)) {
-                if (std::string_view(decision.reason) == "ALIGNED") active.finalStopRound = work.round;
-                recordObservation(work.attempt, work.evidence);
-                logMeasuredStop(work, decision, rejected);
-            }
-            if (decision.replan && active.observation == work.observation) {
-                if (rejected) {
-                    auto feedback = rejected->feedback();
-                    feedback.reason = decision.reason;
-                    feedback.failed = decision.failedAction->action;
-                    replan(decision.reason, std::move(feedback), improved(work.scene));
-                } else {
-                    const auto& action = *decision.stopTarget;
-                    replan(decision.reason, astra::Arrived{action.trailer, action.articulation, work.scene.rig},
-                           improved(work.scene), work.sample.captured);
+            if (decision.stopTarget) {
+                const auto& action = *decision.stopTarget;
+                const astra::MeasuredStop measured{action.trailer, action.articulation, work.scene.rig};
+                const bool alignedStop = std::string_view(decision.reason) == "ALIGNED";
+                if ((!decision.failedAction || decision.failedAction->observation == work.observation) &&
+                    (!alignedStop || active.finalStopRound != work.round)) {
+                    if (alignedStop) active.finalStopRound = work.round;
+                    recordObservation(work.attempt, work.evidence);
+                    logMeasuredStop(work, decision, measured, rejected);
                 }
-                continue;
+                if (decision.replan && active.observation == work.observation) {
+                    if (rejected) {
+                        auto feedback = rejected->feedback();
+                        feedback.reason = decision.reason;
+                        feedback.failed = decision.failedAction->action;
+                        if (active.following && (active.reading->motionObserved ||
+                            active.firstMotion > active.reading->captured)) feedback.stop = measured;
+                        replan(decision.reason, std::move(feedback), improved(work.scene));
+                    } else {
+                        replan(decision.reason, astra::Arrived{measured}, improved(work.scene), work.sample.captured);
+                    }
+                    continue;
+                }
             }
             // A newer frame can supersede this hold before the pipe polls the result.
             if (!evidence.fields.empty()) {

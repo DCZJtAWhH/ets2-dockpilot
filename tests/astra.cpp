@@ -244,7 +244,7 @@ void laterObstructionIdentifiesTheFailedActionAfterStopping() {
     Lyon yard;
     yard.request.attempt = yard.simulatedTime = 1000000;
     std::atomic<unsigned> calls{};
-    std::atomic<bool> feedbackReceived{}, failedLaterAction{};
+    std::atomic<bool> feedbackReceived{}, failedLaterAction{}, measuredStop{};
     ParkingSession session(yard.log, [&](std::string body) {
         if (++calls == 1) return actionsReply("full", {{1, {10, 0, 0}, 0}, {1, {12, 0, 0}, 0}, {-1, {}, 0}});
         const auto previous = planningInput(std::move(body)).GetNamedObject(L"previous");
@@ -256,13 +256,24 @@ void laterObstructionIdentifiesTheFailedActionAfterStopping() {
             conflict.ValueType() == winrt::Windows::Data::Json::JsonValueType::Array &&
             conflict.GetArray().GetNumberAt(0) == -1 && conflict.GetArray().GetNumberAt(1) == 0 &&
             previous.GetNamedNumber(L"available_m") < previous.GetNamedNumber(L"required_m");
+        const auto matchesPose = [&](const wchar_t* field, const std::array<double, 4>& pose) {
+            if (!previous.HasKey(field)) return false;
+            const auto sent = previous.GetNamedArray(field);
+            if (sent.Size() != pose.size()) return false;
+            for (unsigned i = 0; i < sent.Size(); ++i)
+                if (!(std::abs(sent.GetNumberAt(i) - pose[i]) < 1e-6)) return false;
+            return true;
+        };
+        measuredStop = matchesPose(L"expected", {10, 0, 0, 0}) &&
+            matchesPose(L"actual", {10, -.06, 0, 0}) &&
+            matchesPose(L"stop_error", {0, -.06, 0, 0});
         feedbackReceived = true;
         return completed("stop");
     }, [&] { return yard.simulatedTime.load(); });
     authorize(yard, session);
     yard.obs.sample.engineGear = 1;
     driveDirection(yard, session, 1);
-    yard.setStop(10);
+    yard.setStop(10, -.06);
     yard.scene.obstacles = {{{-1, 0, 0}, .4, 3}};
     yard.scene.occupiedCount = 1;
     eventually([&] {
@@ -271,6 +282,7 @@ void laterObstructionIdentifiesTheFailedActionAfterStopping() {
         return feedbackReceived.load();
     });
     CHECK(failedLaterAction && calls == 2);
+    CHECK(measuredStop);
     eventually([&] { return yard.measuredFirstStop.load(); });
 }
 
@@ -284,7 +296,8 @@ void firstDirectionNeedsTheLatestWholeRouteCheck() {
         if (++calls == 1) return actionsReply("full", {{1, {10, 0, 0}, 0}, {-1, {}, 0}});
         const auto previous = planningInput(std::move(body)).GetNamedObject(L"previous");
         rejectedLaterAction = previous.GetNamedString(L"result") == L"rejected" &&
-            previous.GetNamedNumber(L"action") == 2;
+            previous.GetNamedNumber(L"action") == 2 && !previous.HasKey(L"expected") &&
+            !previous.HasKey(L"actual") && !previous.HasKey(L"stop_error");
         return completed("stop");
     }, [&] {
         if (std::this_thread::get_id() != pipe && beforeDirection && ++beforeDirection == 3) {
@@ -547,11 +560,11 @@ void obstacleNoticeUsesFreshObservationAndActualDisplay() {
     CHECK(timeout.stop && !timeout.direction && std::string_view(timeout.status.reason.data()) == "BLOCKED_TIMEOUT");
 }
 
-void settledObstructionReplansWithinTheSameHold() {
+void settledObstructionReplansWithinTheSameHold(bool gearOnly) {
     Lyon yard;
     yard.request.attempt = yard.simulatedTime = 1000000;
     std::atomic<unsigned> calls{};
-    std::atomic<bool> rejected{};
+    std::atomic<bool> rejected{}, reportedStop{};
     ParkingSession session(yard.log, [&](std::string body) {
         if (++calls == 1) return plan();
         const auto input = planningInput(std::move(body));
@@ -560,13 +573,24 @@ void settledObstructionReplansWithinTheSameHold() {
             previous.GetNamedString(L"reason") == L"PLAN_CHANGED" &&
             previous.GetNamedArray(L"failed_action").GetStringAt(0) == L"reverse" &&
             input.GetNamedNumber(L"remaining_s") < 15;
+        reportedStop = previous.HasKey(L"expected") || previous.HasKey(L"actual") || previous.HasKey(L"stop_error");
         // The replacement can start in time even though completing the
         // twelve-metre stage takes longer than the remaining wait budget.
         return actionsReply("stage", {{1, {20, 0, 0}, 0}});
     }, [&] { return yard.simulatedTime.load(); });
     authorize(yard, session);
-    yard.obs.sample.engineGear = -1;
-    driveDirection(yard, session, -1);
+    if (gearOnly) {
+        yard.obs.sample.engineGear = 1;
+        eventually([&] {
+            const auto c = yard.tick(session);
+            CHECK(!c.stop && !c.throttle && c.brake == 1);
+            return c.direction == -1;
+        });
+        yard.setStop(8.03); // A small pose change in the observation while speed remains zero.
+    } else {
+        yard.obs.sample.engineGear = -1;
+        driveDirection(yard, session, -1);
+    }
     yard.scene.reason = "blocked";
     yard.scene.obstacles = {{{3.6, 0, 0}, .3, 3}};
     yard.scene.occupiedCount = 1;
@@ -594,6 +618,8 @@ void settledObstructionReplansWithinTheSameHold() {
         return round != 0;
     });
     CHECK(rejected && calls == 2);
+    CHECK(reportedStop == !gearOnly);
+    if (gearOnly) return;
     yard.request.countdown = {round, yard.simulatedTime};
     const auto nearby = Box{{3.6, 0, 0}, .3, 3};
     const auto behind = Box{{-1, 0, 0}, .4, 3};
@@ -919,7 +945,7 @@ int main() try {
         L"previous.result,previous.actual,previous.expected,previous.action,previous.reason,previous.conflict_m,"
         L"previous.shortfall_m,previous.required_m,previous.available_m,previous.missing,previous.failed_action,"
         L"previous.space_change,previous.space_change.occupied_added,previous.space_change.occupied_removed,"
-        L"previous.space_change.unknown_added,previous.space_change.unknown_removed";
+        L"previous.space_change.unknown_added,previous.space_change.unknown_removed,previous.stop_error";
     SetEnvironmentVariableW(L"DOCKPILOT_ASTRA_FIELDS", approved);
     for (auto uri : {L"http://localhost/v1/responses", L"https://u:p@example.com/v1/responses",
                      L"https://example.com/v1/responses?send=true", L"https://example.com/v1/responses#part",
@@ -987,7 +1013,8 @@ int main() try {
     run("acceptance while replanning", [] { changesDuringModelWait(true); });
     run("model wait exhausts the attempt budget", modelWaitExpiresWithinOriginalAttempt);
     run("obstacle hold and display countdown", obstacleNoticeUsesFreshObservationAndActualDisplay);
-    run("settled obstruction replans without bypassing the displayed countdown", settledObstructionReplansWithinTheSameHold);
+    run("settled obstruction replans without bypassing the displayed countdown", [] { settledObstructionReplansWithinTheSameHold(false); });
+    run("obstruction during the initial gear shift has no measured stop", [] { settledObstructionReplansWithinTheSameHold(true); });
     auto adjacent = plan();
     adjacent.replace(adjacent.find("[755,60]"), 8, "[300,250]");
     rejectReply(adjacent, "TARGET_CHANGED");

@@ -32,7 +32,7 @@ $env:DOCKPILOT_ASTRA_FIELDS = @(
     'previous.result,previous.actual,previous.expected,previous.action,previous.reason,previous.conflict_m'
     'previous.shortfall_m,previous.required_m,previous.available_m,previous.missing,previous.failed_action'
     'previous.space_change,previous.space_change.occupied_added,previous.space_change.occupied_removed'
-    'previous.space_change.unknown_added,previous.space_change.unknown_removed'
+    'previous.space_change.unknown_added,previous.space_change.unknown_removed,previous.stop_error'
 ) -join ','
 ```
 
@@ -44,10 +44,12 @@ $env:DOCKPILOT_ASTRA_FIELDS = @(
 | `yard, obstacles, unknown` | 货场边界框、障碍框数组和未知区框数组。各框为 [x,y,航向,半长,半宽] |
 | `limits` | 轴距、铰接点偏移、挂车有效轴距、最大转角与转角速度、可恢复角与硬限、余量及停车距离。车身框 bodies 为 [是否挂车,前向偏移,左向偏移,半长,半宽]，牵引车偏移相对后轴，挂车偏移相对 SDK 参考点 |
 | `error, missing, remaining_s` | 目标位置和方向误差、缺测项列表、同一次尝试剩余秒数（至多 180） |
-| `arrival` | 本地档案的纵向、横向、航向容差和最终绝对铰接角上限，模型无权覆盖。逐动作铰接角误差留在本地档案，不进入 v1 请求 |
+| `arrival` | 本地档案的纵向、横向、航向容差和最终绝对铰接角上限，模型无权覆盖。逐动作铰接角容差留在本地档案，不进入 v1 请求 |
 | `previous` | 首轮为 null。到达时 result=arrived，actual 和 expected 各为 [x,y,挂车航向,铰接角]。拒绝时 result=rejected，给出动作序号 action（从 1 起，整轮拒绝为 0）、原因 reason、已知限制区域中心 conflict_m 和欠缺余量 shortfall_m。缺少区域证据或余量时对应字段填 null。可附所需余量 required_m、可用余量下界 available_m、缺测项 missing 和 failed_action [方向,x,y,挂车航向,铰接角]。space_change 汇报两轮之间新增和消失的占用框及未知区框数量，以本轮几何为准 |
 
 `conflict_m` 在同一目标坐标系中标注净空不足样本所受限的占用框或未知区框中心。搜索失败时，坐标只描述其中一个被拒绝的样本。仅受已测边界限制或缺少限制框时填 null。
+
+执行中的车组行驶后停车并拒绝剩余方案时，`previous.expected` 和 `previous.actual` 记录该次停车的预期与实测姿态，沿用上表格式。`previous.stop_error` 为实测减预期的 [纵向米数,横向米数,航向弧度,铰接角弧度]。纵向和横向以预期停车航向为轴，向前和向左为正，角差归一到 [−π,π)。该次停车可对应较早的动作，`action` 和 `failed_action` 仍指被拒动作。车组起步前被拒时省略这三个停车字段。新方案从本轮观测的车组姿态开始。已有云端配置须在同意新增字段后更新 `DOCKPILOT_ASTRA_FIELDS`。
 
 位姿为 [x,y,航向]，用米和弧度，逆时针为正。以货场中的目标挂车 SDK 参考点 T 为原点，目标航向 θ 为 +x，左侧为 +y。货场点 P 的局部坐标为 R(−θ)(P−T)，局部航向为 wrap(航向−θ)。回复中的局部停稳点 p 转回 T+R(θ)p，航向为 wrap(θ+局部航向)。R 是二维旋转。铰接角为 wrap(牵引车航向−挂车航向)，wrap 归一到 [−π,π)。画面角度不参与此变换。
 

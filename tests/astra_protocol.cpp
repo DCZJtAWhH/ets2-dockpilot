@@ -83,7 +83,7 @@ int main() try {
         if (row.HasKey(L"request")) {
             auto mode = row.GetNamedString(L"request");
             request.previous = {};
-            if (mode == L"arrived") request.previous = astra::Arrived{{99, 38, angle}, .2, scene.rig};
+            if (mode == L"arrived") request.previous = astra::Arrived{{{99, 38, angle}, .2, scene.rig}};
             if (mode == L"rejected") request.previous = astra::Rejected{2, "BLOCKED", cv::Point2d{95, 33}, .4};
             if (mode == L"unknown") request.previous = astra::Rejected{0, "PLAN_OBSERVATION", {}, {}, .8, {},
                                                                       {"rear_axle_angles"}};

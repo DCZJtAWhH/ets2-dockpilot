@@ -140,11 +140,14 @@ std::string Request::planningInput() const {
             R"(,"space_change":{{"occupied_added":{},"occupied_removed":{},"unknown_added":{},"unknown_removed":{}}})",
             space->occupiedAdded, space->occupiedRemoved, space->unknownAdded, space->unknownRemoved);
     };
+    const auto stopPoses = [&](const MeasuredStop& stop) {
+        return std::format(R"(,"actual":[{},{}],"expected":[{},{}])",
+            localPose(trailerSdkPose(scene, stop.actual.trailer)), stop.actualArticulation(),
+            localPose(stop.expected), stop.articulation);
+    };
     std::string feedback = "null";
     if (auto a = std::get_if<Arrived>(&previous)) {
-        feedback = std::format(R"({{"result":"arrived","actual":[{},{}],"expected":[{},{}]{}}})",
-            localPose(trailerSdkPose(scene, a->actual.trailer)), beta(a->actual),
-            localPose(a->expected), a->articulation, spaceChange(a->space));
+        feedback = std::format(R"({{"result":"arrived"{}{}}})", stopPoses(a->stop), spaceChange(a->space));
     } else if (auto r = std::get_if<Rejected>(&previous)) {
         std::string conflict = "null";
         if (r->conflict) {
@@ -162,6 +165,12 @@ std::string Request::planningInput() const {
         if (r->failed)
             feedback += std::format(R"(,"failed_action":["{}",{},{}])",
                 r->failed->direction > 0 ? "forward" : "reverse", localPose(r->failed->trailer), r->failed->articulation);
+        if (r->stop) {
+            const auto& stop = *r->stop;
+            const auto [error, articulationError] = stop.error(trailerSdkPose(scene, stop.actual.trailer));
+            feedback += stopPoses(stop) + std::format(R"(,"stop_error":[{:.9f},{:.9f},{:.9f},{:.9f}])",
+                error.x, error.y, error.angle, articulationError);
+        }
         feedback += spaceChange(r->space);
         feedback += '}';
     }
@@ -223,6 +232,10 @@ static std::string payload(const Request& r) {
         "Each action has direction (forward/reverse), x_m, y_m, heading_rad and articulation_rad. "
         "Use the target trailer SDK reference as origin, +x forward, +y left, radians counterclockwise. "
         "Articulation is truck heading minus trailer heading wrapped to [-pi,pi). "
+        "After a rejected action, previous.expected and previous.actual can describe the stop during execution. "
+        "Both are [x m, y m, heading rad, articulation rad] in the target frame. "
+        "previous.stop_error is actual minus expected [forward m, left m, heading rad, articulation rad], "
+        "using the expected stop heading for the position axes. Use the current observation as the new start. "
         "Stop after each action. Respect local arrival limits, vehicle limits, obstacles and unknown areas. "
         "Use kind more_views to request more evidence or hold to stay stopped. Neither includes actions. "
         "Evidence contains only status (complete/partial/ambiguous/none/unknown_view), "
