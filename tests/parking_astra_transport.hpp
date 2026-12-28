@@ -1,6 +1,7 @@
 #pragma once
 #include "astra.hpp"
 #include "decode.hpp"
+#include "lyon_starts.hpp"
 #include "parking_signals.hpp"
 
 namespace fixture {
@@ -45,18 +46,66 @@ inline dp::JsonObject parkingRequest(std::string_view body) {
     return dp::JsonObject::Parse(winrt::to_hstring(text.substr(text.find('\n') + 1)));
 }
 
+inline std::string lyonProbeReply(bool staged, unsigned calls, const dp::JsonObject& request) {
+    CHECK(request.GetNamedArray(L"obstacles").Size() == 0 && request.GetNamedArray(L"unknown").Size() == 0);
+    const auto trailer = request.GetNamedArray(L"trailer");
+    const auto angle = trailer.GetNumberAt(2);
+    CHECK(std::abs(request.GetNamedNumber(L"speed_mps")) <= .02);
+    if (calls == 1) {
+        if (!staged) return parkingReply("full", {{-1, 0}});
+        constexpr double pull = 1.6;
+        return parkingReply("stage", {{1, trailer.GetNumberAt(0) + pull * std::cos(angle),
+            trailer.GetNumberAt(1) + pull * std::sin(angle), angle,
+            request.GetNamedNumber(L"articulation_rad") * .8}});
+    }
+    const auto previous = request.GetNamedObject(L"previous");
+    const auto result = previous.GetNamedString(L"result");
+    if (result == L"rejected") {
+        CHECK(calls <= (staged ? 3u : 2u));
+        CHECK(!previous.GetNamedString(L"reason").empty());
+        return parkingReply("hold");
+    }
+    CHECK(staged && calls == 2 && result == L"arrived");
+    const auto actual = previous.GetNamedArray(L"actual");
+    const auto expected = previous.GetNamedArray(L"expected");
+    CHECK(std::hypot(actual.GetNumberAt(0) - expected.GetNumberAt(0),
+                     actual.GetNumberAt(1) - expected.GetNumberAt(1)) <= .32);
+    CHECK(std::abs(dp::wrap(actual.GetNumberAt(2) - expected.GetNumberAt(2))) <= .046);
+    CHECK(std::abs(dp::wrap(actual.GetNumberAt(3) - expected.GetNumberAt(3))) <= .061);
+    CHECK(std::hypot(actual.GetNumberAt(0) - trailer.GetNumberAt(0),
+                     actual.GetNumberAt(1) - trailer.GetNumberAt(1)) <= .025);
+    CHECK(std::abs(dp::wrap(actual.GetNumberAt(2) - angle)) <= .005);
+    CHECK(std::abs(dp::wrap(actual.GetNumberAt(3) - request.GetNamedNumber(L"articulation_rad"))) <= .005);
+    return parkingReply("full", {{-1, 0}});
+}
+
 inline dp::astra::Transport astraTransport(DWORD game) {
     char scenario[64]{};
     const auto size = GetEnvironmentVariableA("PEER_FAULT", scenario, DWORD(std::size(scenario)));
     if (!size || size >= std::size(scenario)) return {};
     std::string mode(scenario, size);
     if (!mode.starts_with("parking_astra_")) return {};
-    return [game, mode = std::move(mode), calls = 0u, initialSeconds = 0.](std::string body) mutable {
+    const auto probe = lyonProbe(mode);
+    return [game, mode = std::move(mode), probe, calls = 0u, initialSeconds = 0., firstAt = dp::Id{}]
+           (std::string body) mutable {
         const auto request = parkingRequest(body);
         CHECK(request.GetNamedNumber(L"target_id") == 1 && request.GetNamedNumber(L"view") == 1);
         const auto seconds = request.GetNamedNumber(L"remaining_s");
-        if (++calls == 1) {
+        ++calls;
+        if (calls == 1) {
             initialSeconds = seconds;
+            firstAt = dp::monoUs();
+        } else CHECK(seconds < initialSeconds);
+        if (probe) {
+            if (calls == 1) {
+                CHECK(std::abs(request.GetNamedNumber(L"articulation_rad") - probe->start.articulation) <= .0001);
+            } else {
+                const auto elapsed = double(dp::monoUs() - firstAt) / 1e6;
+                CHECK(std::abs(initialSeconds - seconds - elapsed) <= .5);
+            }
+            return lyonProbeReply(probe->staged, calls, request);
+        }
+        if (calls == 1) {
             if (mode == "parking_astra_disconnect") throw std::runtime_error("synthetic transport disconnected");
             if (mode == "parking_astra_late") {
                 ImageSignal received{game, L"astra-received"};
@@ -80,7 +129,6 @@ inline dp::astra::Transport astraTransport(DWORD game) {
             if (mode == "parking_astra_reject") return parkingReply("full", {{1, 7}, {1, 12}, {-1, 0}});
             return parkingReply("stage", {{1, 7}});
         }
-        CHECK(seconds < initialSeconds);
         const auto previous = request.GetNamedObject(L"previous");
         if (mode == "parking_astra_recorded") {
             if (calls == 2 && previous.GetNamedString(L"result") == L"rejected" &&
