@@ -19,6 +19,7 @@ class Sampler {
         {SCS_TELEMETRY_TRUCK_CHANNEL_speed, SCS_VALUE_TYPE_float, speed},
         {SCS_TELEMETRY_TRUCK_CHANNEL_effective_steering, SCS_VALUE_TYPE_float, steering},
         {SCS_TELEMETRY_TRUCK_CHANNEL_engine_gear, SCS_VALUE_TYPE_s32, gear},
+        {SCS_TELEMETRY_TRUCK_CHANNEL_displayed_gear, SCS_VALUE_TYPE_s32, displayedGear},
         {SCS_TELEMETRY_TRUCK_CHANNEL_effective_brake, SCS_VALUE_TYPE_float, brake},
         {SCS_TELEMETRY_TRUCK_CHANNEL_parking_brake, SCS_VALUE_TYPE_bool, parkingBrake},
         {SCS_TELEMETRY_TRUCK_CHANNEL_input_throttle, SCS_VALUE_TYPE_float, throttle}
@@ -72,6 +73,7 @@ class Sampler {
             case speed: t.speedMps = value->value_float.value; break;
             case steering: t.steer = value->value_float.value; break;
             case gear: t.engineGear = value->value_s32.value; break;
+            case displayedGear: t.dashboardGear = value->value_s32.value; break;
             case brake: t.serviceBrake = value->value_float.value; break;
             case parkingBrake: t.parked = value->value_bool.value; break;
             case throttle: t.accelerator = value->value_float.value; break;

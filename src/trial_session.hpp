@@ -90,7 +90,7 @@ public:
             return c;
         }
         c.direction = sign;
-        if (t.parked || sign * t.engineGear <= 0 || sign * t.speedMps < -.02) return c;
+        if (t.parked || !t.canDrive(sign)) return c;
         c.steer = float(turns[leg] * p.steering);
         c.brake = speed > p.speed + .05 ? .25f : 0.f;
         if (speed < p.speed) c.throttle = .15f;

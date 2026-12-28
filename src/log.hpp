@@ -90,10 +90,11 @@ struct ControlData {
                 t.angles.subscribed, t.angles.valid, value(t.angles.measured(4), t.angles.radians[4]),
                 value(t.angles.measured(5), t.angles.radians[5]));
         result += std::format(
-            R"(,"speed_mps":{},"gear":{})"
+            R"(,"speed_mps":{},"gear":{},"displayed_gear":{})"
             R"(,"steering":{},"brake":{},"throttle":{},"parking_brake":{})"
             R"(,"target_steering":{},"up":{},"down":{},"park":{})",
-            value(t.has(speed), t.speedMps), value(t.has(gear), t.engineGear), value(t.has(steering), t.steer),
+            value(t.has(speed), t.speedMps), value(t.has(gear), t.engineGear),
+            value(t.has(displayedGear), t.dashboardGear), value(t.has(steering), t.steer),
             value(t.has(brake), t.serviceBrake), value(t.has(throttle), t.accelerator),
             value(t.has(parkingBrake), !!t.parked), output.steer, output.up, output.down, output.park);
         return result;
