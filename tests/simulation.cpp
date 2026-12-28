@@ -133,40 +133,55 @@ void refinementFeedback(bool overshoot) {
     CHECK(correction.plan == aligned.plan && correction.tracking && correction.tracking->progress == 0);
 }
 
-void compareLocalOnAstraFixture() {
+void compareLocalOnAstraFixture(std::ostream& report, std::optional<LyonStart> recorded = {}) {
+    const auto plant = recorded ? fixture::LyonPlant::fromRecordedStart(*recorded) : fixture::LyonPlant{};
     Attempt run;
     run.scene.vehicle = fixture::lyonVehicle;
-    run.scene.yard = {{0,-15,0}, 20.883,24.883};
+    run.scene.yard = fixture::lyonSafetyYard(recorded.has_value(), run.age);
     run.scene.target = fixture::bayTarget;
-    run.scene.rig = fixture::LyonPlant{}.rig;
-    run.t.engineGear = -1;
+    run.scene.trailerSdkToModel = fixture::sdkToAxle;
+    run.scene.rig = plant.rig;
+    run.t.engineGear = plant.gear;
     run.t.geometry.config.steerable = run.t.angles.valid = run.t.angles.subscribed = 48;
     const auto start = run.t.captured;
-    double minimum = INFINITY;
+    double minimum = clearance(run.scene, run.scene.rig);
+    double distance{};
     int direction{};
     unsigned shifts{};
     for (unsigned step = 0; step < 9000 && run.guard.attempt(); ++step) {
+        const auto previous = run.t.captured;
         run.step();
+        distance += std::abs(run.t.speedMps) * (run.t.captured - previous) / 1e6;
         minimum = std::min(minimum, clearance(run.scene, run.scene.rig));
-        if (run.t.speedMps != 0 && direction != run.t.engineGear) {
+        if (std::abs(run.t.speedMps) > .02 && direction != run.t.engineGear) {
             if (direction) ++shifts;
             direction = run.t.engineGear;
         }
     }
-    CHECK(!run.guard.attempt() && run.t.parked && direction == -1);
-    CHECK(std::ranges::find(run.reasons, "ALIGNED") != run.reasons.end());
+    CHECK(!run.guard.attempt() && run.t.parked && std::abs(run.t.speedMps) <= .02 && run.output == Output{});
+    CHECK(minimum > 0);
+    CHECK(direction == -1 && std::ranges::find(run.reasons, "ALIGNED") != run.reasons.end());
     CHECK(atTarget(run.scene.rig, run.scene.target, run.scene.vehicle.arrival));
     const auto e = poseError(run.scene.rig.trailer, run.scene.target);
+    const auto observation = recorded ? std::format(R"(,"start_observation":{})", recorded->observation) : "";
     const auto result = std::format(
-        R"({{"source":"local_free_search_virtual_time","elapsed_ms":{},"requests":0,"shifts":{},"minimum_static_clearance_m":{},"final_error_m":{},"final_heading_error_rad":{},"terminal":"ALIGNED_AND_PARKED"}})",
-        (run.t.captured - start) / 1000, shifts, minimum, std::hypot(e.x, e.y), std::abs(e.angle));
-    std::ofstream("astra-local-baseline.json") << result << '\n';
+        R"({{"source":"local_free_search_virtual_time","elapsed_ms":{},"requests":0,"shifts":{},"minimum_static_clearance_m":{},"distance_m":{},"final_error_m":{},"final_heading_error_rad":{},"terminal":"ALIGNED_AND_PARKED"{}}})",
+        (run.t.captured - start) / 1000, shifts, minimum, distance, std::hypot(e.x, e.y),
+        std::abs(e.angle), observation);
+    report << result << '\n';
+    CHECK(report.good());
     std::cout << result << '\n';
 }
 
 int main(int argc, char** argv) try {
     if (argc == 2 && std::string_view(argv[1]) == "astra-local-baseline") {
-        compareLocalOnAstraFixture();
+        std::ofstream report("astra-local-baseline.json");
+        compareLocalOnAstraFixture(report);
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "astra-lyon-local") {
+        std::ofstream report("astra-lyon-local.jsonl");
+        for (const auto& start : lyonStarts) compareLocalOnAstraFixture(report, start);
         return 0;
     }
     if (argc == 2 && (std::string_view(argv[1]) == "lyon-approach" ||

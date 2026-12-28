@@ -71,6 +71,7 @@ if(BUILD_TESTING)
     add_test(NAME simulation COMMAND simulation_test)
     add_test(NAME simulation_lyon COMMAND simulation_test lyon-regression)
     add_test(NAME simulation_astra_local COMMAND simulation_test astra-local-baseline)
+    add_test(NAME simulation_astra_lyon_local COMMAND simulation_test astra-lyon-local)
     add_test(NAME simulation_export COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
         -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/simulation.ps1" "$<TARGET_FILE_DIR:simulation_test>")
     add_test(NAME parking_export COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
@@ -170,6 +171,14 @@ if(BUILD_TESTING)
                      parking_astra_recorded parking_astra_recorded_stage)
         add_test(NAME ${scenario} COMMAND host ${scenario})
         set_tests_properties(${scenario} PROPERTIES RUN_SERIAL TRUE TIMEOUT 65 WORKING_DIRECTORY "$<TARGET_FILE_DIR:host>")
+    endforeach()
+    foreach(observation 195 819 1165 1674 1902 2022 2899 3076)
+        foreach(strategy full stage)
+            set(scenario parking_astra_lyon_${strategy}_${observation})
+            add_test(NAME ${scenario} COMMAND host ${scenario})
+            set_tests_properties(${scenario} PROPERTIES RUN_SERIAL TRUE TIMEOUT 190
+                WORKING_DIRECTORY "$<TARGET_FILE_DIR:host>")
+        endforeach()
     endforeach()
     add_test(NAME parking_handover_timeout COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
         -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/handover.ps1" "$<TARGET_FILE_DIR:host>")
