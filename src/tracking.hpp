@@ -159,8 +159,9 @@ public:
           separateDashboard(t.dashboardSubscribed() && t.has(displayedGear)) {}
 
     double shiftAndEngagementSeconds(int direction) {
-        double intervals = separateDashboard && direction * double(engine) <= 0 ? 1 : 0;
-        if (direction * double(selected) <= 0)
+        const bool needsSelection = direction * double(selected) <= 0;
+        double intervals = separateDashboard && (needsSelection || direction * double(engine) <= 0) ? 1 : 0;
+        if (needsSelection)
             intervals += std::abs(double(selected) - direction);
         selected = direction;
         // Each action ends under service brake. The automatic can disengage before the next action.
