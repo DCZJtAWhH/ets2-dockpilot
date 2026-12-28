@@ -164,6 +164,13 @@ inline double estimatedSegmentSeconds(const TravelSegment& leg, const Vehicle& v
     return seconds;
 }
 
+inline double estimatedEngagementSeconds(const Telemetry& t, int direction) {
+    // The requested dashboard gear can already be selected before the engine engages.
+    if (direction * double(t.selectedGear()) > 0 && direction * double(t.engineGear) <= 0)
+        return double(Command::shiftTimeoutUs) / 1e6;
+    return 0;
+}
+
 inline bool hasAdjustmentSpace(const Scene& scene, const Knot& stop, double age) {
     const auto& v = scene.vehicle;
     if (!(std::abs(stop.rig.articulation) < v.recoverable)) return false;
