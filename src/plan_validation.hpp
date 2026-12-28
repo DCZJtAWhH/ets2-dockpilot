@@ -217,16 +217,17 @@ inline std::optional<PlanRejection> checkRoute(ValidatedPlan& plan, const Scene&
         return PlanRejection{RejectPlan::target, finalAction};
     route.stats.minimum = INFINITY;
     double seconds = sample.parked ? double(Command::unparkTimeoutUs) / 1e6 : 0;
-    auto direction = sample.engineGear;
+    seconds += estimatedEngagementSeconds(sample, route.segments.front().direction);
+    auto gear = sample.selectedGear();
     for (size_t i = 0; i < route.segments.size(); ++i) {
         auto& leg = route.segments[i];
         const auto actionId = static_cast<unsigned>(i + 1);
         if (Clock::now() >= verifyUntil) return PlanRejection{RejectPlan::timeout, actionId};
         std::optional<SweepClearance> conflict;
         if (!profile(leg, scene, age, route.stats.minimum, &conflict)) return unsafe(actionId, conflict);
-        seconds += estimatedSegmentSeconds(leg, v, direction, age);
+        seconds += estimatedSegmentSeconds(leg, v, gear, age);
         if (!std::isfinite(seconds)) return PlanRejection{RejectPlan::unsafe, actionId};
-        direction = leg.direction;
+        gear = leg.direction;
         for (size_t j = 1; j < leg.knots.size(); ++j) {
             if (Clock::now() >= verifyUntil) return PlanRejection{RejectPlan::timeout, actionId};
             const auto& a = leg.knots[j - 1];

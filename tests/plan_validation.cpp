@@ -139,6 +139,48 @@ void reservesTimeToReleaseParkingBrake() {
     CHECK(std::holds_alternative<ValidatedPlan>(trial.verify()));
 }
 
+void budgetsDashboardShiftAndEngineEngagement() {
+    Trial trial;
+    auto& sample = trial.current.sample;
+    sample.subscribed |= 1u << displayedGear;
+    sample.engineGear = 0;
+    trial.proposal.kind = Kind::stage;
+    trial.proposal.actions = {{1, {8.4, 0, 0}, 0}};
+    auto withinBudget = [&](auto remaining) {
+        return validatePlan(trial.search, trial.proposal, trial.previous(), trial.newest(),
+                            trial.response, trial.now, Clock::now() + remaining);
+    };
+
+    // The time remaining allows one shift from neutral but not reverse to drive through neutral.
+    constexpr auto oneShiftBudget = 6s;
+    auto original = withinBudget(oneShiftBudget);
+    CHECK(std::holds_alternative<ValidatedPlan>(original));
+    sample.dashboardGear = -1;
+    const auto blocked = withinBudget(oneShiftBudget);
+    const auto* rejection = std::get_if<PlanRejection>(&blocked);
+    CHECK(rejection && rejection->reason == RejectPlan::timeout && rejection->action == 1);
+    const auto checked = recheckPlan(std::get<ValidatedPlan>(std::move(original)), trial.newest(), trial.response,
+                                     trial.now, Clock::now() + oneShiftBudget);
+    rejection = std::get_if<PlanRejection>(&checked);
+    CHECK(rejection && rejection->reason == RejectPlan::timeout && rejection->action == 1);
+    CHECK(std::holds_alternative<ValidatedPlan>(trial.verify()));
+
+    sample.dashboardGear = 1;
+    const auto disengaged = withinBudget(3500ms);
+    rejection = std::get_if<PlanRejection>(&disengaged);
+    CHECK(rejection && rejection->reason == RejectPlan::timeout && rejection->action == 1);
+    CHECK(std::holds_alternative<ValidatedPlan>(withinBudget(oneShiftBudget)));
+    sample.engineGear = 1;
+    CHECK(std::holds_alternative<ValidatedPlan>(withinBudget(3500ms)));
+
+    // Older recordings do not have the dashboard channel. Use the engine's gear in that case.
+    sample.subscribed &= ~(1u << displayedGear);
+    sample.engineGear = -1;
+    const auto legacy = withinBudget(oneShiftBudget);
+    rejection = std::get_if<PlanRejection>(&legacy);
+    CHECK(rejection && rejection->reason == RejectPlan::timeout && rejection->action == 1);
+}
+
 void releasesOnlyACompleteRefreshedRoute() {
     Trial trial;
     auto result = trial.verify();
@@ -274,6 +316,7 @@ int main() try {
     rechecksNewUnknownRegionBeforeRelease();
     rejectsOccupiedBayEvenWhenStageAvoidsIt();
     reservesTimeToReleaseParkingBrake();
+    budgetsDashboardShiftAndEngineEngagement();
     releasesOnlyACompleteRefreshedRoute();
     enforcesCalibratedArrivalAndInvalidatesARefreshedPlan();
     refusesMissingChangedOrExpiredEvidence();
