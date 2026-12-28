@@ -159,6 +159,15 @@ void budgetsDashboardShiftAndEngineEngagement() {
     // Neutral to drive needs one selection and then engine engagement.
     auto original = withinBudget(twoTimeoutBudget);
     CHECK(std::holds_alternative<ValidatedPlan>(original));
+
+    // The engine can disengage while the dashboard still needs to select drive.
+    sample.engineGear = 1;
+    const auto pendingSelection = withinBudget(oneTimeoutBudget);
+    rejection = std::get_if<PlanRejection>(&pendingSelection);
+    CHECK(rejection && rejection->reason == RejectPlan::timeout && rejection->action == 1);
+    CHECK(std::holds_alternative<ValidatedPlan>(withinBudget(twoTimeoutBudget)));
+    sample.engineGear = 0;
+
     // Reverse to drive still needs another selection through neutral.
     sample.dashboardGear = -1;
     const auto blocked = withinBudget(twoTimeoutBudget);
