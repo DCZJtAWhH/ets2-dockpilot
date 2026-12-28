@@ -375,7 +375,7 @@ class ParkingSession {
             }
             active.request.emplace(astra::Request{active.instance, active.id, seq, captured, obs.view, std::move(scene),
                 t.speedMps, image.image, *local, image.captured,
-                double(end - captured) / 1e6, {}, std::move(previous), ++active.round});
+                double(end - captured) / 1e6, {}, std::move(previous), ++active.round, active.recognitionRecovery});
             changed.notify_one();
             return;
         }

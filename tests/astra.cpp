@@ -213,11 +213,13 @@ std::string actionsReply(std::string_view kind, std::initializer_list<ParkingAct
     return "data: " + winrt::to_string(event.Stringify()) + "\n\n";
 }
 
-JsonObject planningInput(std::string body) {
+JsonObject planningInput(std::string body, std::string* instructions = nullptr) {
     auto envelope = JsonObject::Parse(winrt::to_hstring(body));
     auto content = envelope.GetNamedArray(L"input").GetObjectAt(0).GetNamedArray(L"content");
     auto prompt = winrt::to_string(content.GetObjectAt(0).GetNamedString(L"text"));
-    return JsonObject::Parse(winrt::to_hstring(prompt.substr(prompt.find('\n') + 1)));
+    const auto end = prompt.find('\n');
+    if (instructions) *instructions = prompt.substr(0, end);
+    return JsonObject::Parse(winrt::to_hstring(prompt.substr(end + 1)));
 }
 
 void authorize(Lyon& yard, ParkingSession& session) {
@@ -548,12 +550,13 @@ void changesDuringModelWait(bool accepted) {
     else CHECK(!late.seq);
 }
 
-enum class RecognitionOutcome { hold, accepted, corrected, noProgress };
+enum class RecognitionOutcome { hold, accepted, corrected, noProgress, retryAfterRejection };
 
 void missedRecognitionReplansFromMeasuredStop(RecognitionOutcome outcome) {
     const bool accepted = outcome == RecognitionOutcome::accepted;
     const bool corrected = outcome == RecognitionOutcome::corrected;
     const bool exhausted = outcome == RecognitionOutcome::noProgress;
+    const bool retry = outcome == RecognitionOutcome::retryAfterRejection;
     const double expectedX = exhausted ? -.20 : 0;
     const double actualX = exhausted ? -.22 : .02;
     Lyon yard;
@@ -561,18 +564,29 @@ void missedRecognitionReplansFromMeasuredStop(RecognitionOutcome outcome) {
     yard.setStop(2);
     const auto attempted = yard.request.attempt;
     std::atomic<unsigned> calls{};
-    std::atomic<bool> waiting{}, release{};
+    std::atomic<bool> waiting{}, release{}, retryHasRecoveryLimit{};
     double initialBudget{};
     ParkingSession session(yard.log, [&](std::string body) {
-        const auto input = planningInput(std::move(body));
+        std::string instructions;
+        const auto input = planningInput(std::move(body), &instructions);
+        const bool hasRecoveryLimit = instructions.find("The game has not recognized this stop.") != instructions.npos;
         const auto budget = input.GetNamedNumber(L"remaining_s");
         if (++calls == 1) {
+            CHECK(!hasRecoveryLimit);
             initialBudget = budget;
             return actionsReply("full", {{-1, {expectedX, 0, 0}, 0}});
         }
         CHECK(input.GetNamedNumber(L"target_id") == 1 && budget > 0 && initialBudget - budget >= .75);
         const auto previous = input.GetNamedObject(L"previous");
         CHECK(previous.GetNamedString(L"result") == L"rejected");
+        if (retry && calls == 3) {
+            const auto reason = previous.GetNamedString(L"reason");
+            CHECK(reason == L"PLAN_NODE_LIMIT" || reason == L"NO_SAFE_PLAN" || reason == L"PLAN_UNSAFE");
+            CHECK(input.Size() == 23);
+            retryHasRecoveryLimit = hasRecoveryLimit &&
+                instructions.find("within arrival.longitudinal_m of travel") != instructions.npos;
+            return actionsReply("hold", {});
+        }
         if (exhausted && calls == 3) {
             CHECK(previous.GetNamedString(L"reason") == L"RECOGNITION_LIMIT");
             CHECK(previous.GetNamedNumber(L"required_m") > previous.GetNamedNumber(L"available_m"));
@@ -590,6 +604,8 @@ void missedRecognitionReplansFromMeasuredStop(RecognitionOutcome outcome) {
         waiting = true;
         if (accepted || corrected) eventually([&] { return release.load(); });
         if (exhausted) return actionsReply("full", {{1, {.23, .06, 0}, 0}});
+        // The requested SDK point is in the yard, but its stopped trailer overhangs the boundary.
+        if (retry) return actionsReply("stage", {{1, {4, 31.5, 0}, 0}});
         if (accepted || corrected) return actionsReply("full", {{1, {.22, .06, 0}, 0}});
         return actionsReply("hold", {});
     }, [&] { return yard.simulatedTime.load(); });
@@ -650,7 +666,8 @@ void missedRecognitionReplansFromMeasuredStop(RecognitionOutcome outcome) {
             (exhausted ? "NO_PROGRESS" : corrected ? "NOT_RECOGNIZED" : "ASTRA_STOP"));
         return true;
     });
-    CHECK(calls == (exhausted ? 3u : 2u) && session.attempt() == attempted);
+    CHECK(calls == (exhausted || retry ? 3u : 2u) && session.attempt() == attempted);
+    if (retry) CHECK(retryHasRecoveryLimit);
     if (exhausted) eventually([&] { return yard.limitedRecoveryLogged && yard.recognitionLimitLogs == 2; });
 }
 
@@ -1198,6 +1215,9 @@ int main() try {
     });
     run("long and staged corrections exhaust the original recovery limit without motion", [] {
         missedRecognitionReplansFromMeasuredStop(RecognitionOutcome::noProgress);
+    });
+    run("recognition constraint persists after a failed recovery plan", [] {
+        missedRecognitionReplansFromMeasuredStop(RecognitionOutcome::retryAfterRejection);
     });
     run("model wait exhausts the attempt budget", modelWaitExpiresWithinOriginalAttempt);
     run("obstacle hold and display countdown", obstacleNoticeUsesFreshObservationAndActualDisplay);
