@@ -257,6 +257,7 @@ inline Row decode(std::string_view line, std::string_view run) {
             {L"request_observation", L"view", L"astra_us", L"input_tokens", L"output_tokens", L"suggestion",
              L"verified_corners", L"observation_id", L"target_id", L"plan_id", L"first_direction", L"search_stage",
              L"astra_round", L"captured_us", L"plan_kind", L"action_count", L"validation_us", L"failed_action",
+             L"failed_action_observation",
              L"available_m", L"required_m", L"conflict_x_m", L"conflict_y_m", L"action", L"direction",
              L"expected_x_m", L"expected_y_m", L"expected_rad", L"expected_articulation_rad",
              L"actual_x_m", L"actual_y_m", L"actual_rad", L"actual_articulation_rad",
