@@ -203,7 +203,7 @@ inline Row decode(std::string_view line, std::string_view run) {
         "PLAN_OBSERVATION", "PLAN_IDENTITY", "PLAN_ACTION", "PLAN_NODE_LIMIT", "PLAN_UNSAFE",
         "STAGE_NO_SPACE", "STAGE_REACHED", "ACTION_STOPPED", "NOT_STOPPED", "PLAN_CHANGED",
         "AUTHORIZATION_REVOKED", "REAR_AXLE_LIMIT",
-        "LOCAL_OVERRIDE", "REFINING", "NOT_RECOGNIZED", "CONTACT_RISK", "OLD_PROMPT", "LOW_RATE", "UNSUPPORTED_BUILD"};
+        "LOCAL_OVERRIDE", "REFINING", "NOT_RECOGNIZED", "RECOGNITION_LIMIT", "CONTACT_RISK", "OLD_PROMPT", "LOW_RATE", "UNSUPPORTED_BUILD"};
     auto json = JsonObject::Parse(winrt::to_hstring(line));
     auto text = [&](const wchar_t* key) { return winrt::to_string(json.GetNamedString(key)); };
     auto data = json.GetNamedObject(L"data");

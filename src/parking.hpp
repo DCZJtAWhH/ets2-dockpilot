@@ -70,7 +70,7 @@ class ParkingSession {
         Id stoppedAt{};
         Rig stoppedPose{};
         unsigned noProgress{};
-        bool following{};
+        bool following{}, recognitionRecovery{}, recognitionMotionIssued{};
         struct Result { Decision decision; Work work; Id releaseCheckUs; };
         std::optional<Result> result;
         void blocked(Id capturedAt) {
@@ -141,6 +141,7 @@ class ParkingSession {
     }
     void replan(const char* reason, std::variant<std::monostate, astra::Arrived, astra::Rejected> feedback,
                 bool progress, Id stoppedAt = 0) {
+        if (active.recognitionMotionIssued) return stop(reason);
         if (progress) active.noProgress = 0;
         else if (++active.noProgress >= 3) return stop("NO_PROGRESS");
         cancelPlanning();
@@ -149,6 +150,8 @@ class ParkingSession {
         active.reading.reset();
         active.stoppedAt = stoppedAt;
         if (const auto* reached = std::get_if<astra::Arrived>(&active.previous)) active.stoppedPose = reached->stop.actual;
+        else if (const auto* rejected = std::get_if<astra::Rejected>(&active.previous); stoppedAt && rejected && rejected->stop)
+            active.stoppedPose = rejected->stop->actual;
         active.status.phase = active.grant ? Phase::planning : Phase::interpreting;
         strcpy_s(active.status.reason.data(), active.status.reason.size(), reason);
     }
@@ -468,10 +471,28 @@ class ParkingSession {
                         stop(bad->code());
                     } else replan(bad->code(), failedAction(*bad, work.proposal.actions), false);
                 } else {
-                    logRoute(latest, "validate", elapsed, std::get<astra::ValidatedPlan>(validated));
-                    active.candidate = std::make_shared<const astra::ValidatedPlan>(
-                        std::get<astra::ValidatedPlan>(std::move(validated)));
-                    if (!active.grant) ready(latest.scene, *latest.seen);
+                    auto& plan = std::get<astra::ValidatedPlan>(validated);
+                    const auto length = plan.route.stats.length;
+                    const auto limit = latest.scene.vehicle.arrival.longitudinalMetres;
+                    // Rechecking a candidate rebases its poses without changing the arc length.
+                    if (active.recognitionRecovery && (plan.kind != astra::Kind::full ||
+                        plan.route.segments.size() != 1 || !(length <= limit))) {
+                        constexpr auto reason = "RECOGNITION_LIMIT";
+                        auto fields = roundFields(latest, "validate");
+                        astra::Rejected feedback{.action = 0, .reason = reason};
+                        if (length > limit) {
+                            feedback.required = length;
+                            feedback.available = limit;
+                            feedback.shortfall = length - limit;
+                            fields += std::format(R"(,"required_m":{},"available_m":{})", length, limit);
+                        }
+                        log.record("astra.route", reason, latest.attempt, {}, {std::move(fields), {}});
+                        replan(reason, std::move(feedback), false);
+                    } else {
+                        logRoute(latest, "validate", elapsed, plan);
+                        active.candidate = std::make_shared<const astra::ValidatedPlan>(std::move(plan));
+                        if (!active.grant) ready(latest.scene, *latest.seen);
+                    }
                 }
                 continue;
             }
@@ -557,7 +578,8 @@ class ParkingSession {
                         decision.reason = "REFINING";
                         adjusted = true;
                     } else {
-                        decision.command.stop = true;
+                        decision.replan = work.seen && decision.stopTarget;
+                        decision.command.stop = !decision.replan;
                         decision.reason = "NOT_RECOGNIZED";
                     }
                 }
@@ -574,8 +596,11 @@ class ParkingSession {
             if (decision.stopTarget) {
                 const auto& action = *decision.stopTarget;
                 const astra::MeasuredStop measured{action.trailer, action.articulation, work.scene.rig};
-                const bool alignedStop = std::string_view(decision.reason) == "ALIGNED";
+                const std::string_view reason = decision.reason;
+                const bool alignedStop = reason == "ALIGNED";
+                const bool missedRecognition = reason == "NOT_RECOGNIZED";
                 const bool current = active.observation == work.observation;
+                if (missedRecognition && !current) continue;
                 // Keep the original conflict and the measured stop used for replanning.
                 if ((!decision.failedAction || decision.failedAction->observation == work.observation ||
                      (decision.replan && current)) &&
@@ -584,7 +609,11 @@ class ParkingSession {
                     logMeasuredStop(work, decision, measured, rejected);
                 }
                 if (decision.replan && current) {
-                    if (rejected) {
+                    if (missedRecognition) {
+                        active.recognitionRecovery = true;
+                        replan(decision.reason, astra::Rejected{.action = static_cast<unsigned>(decision.stoppedAction),
+                            .reason = decision.reason, .failed = action, .stop = measured}, false, work.sample.captured);
+                    } else if (rejected) {
                         auto feedback = rejected->feedback();
                         feedback.reason = decision.reason;
                         feedback.failed = decision.failedAction->action;
@@ -734,6 +763,7 @@ public:
                     active.candidate.reset();
                     active.following = true;
                 }
+                if (active.recognitionRecovery && command.throttle > 0) active.recognitionMotionIssued = true;
                 if (!d.blockedSince) {
                     active.waitUntil = 0;
                     active.loggedRouteObstructions.clear();
