@@ -19,6 +19,12 @@ inline bool counter(double value) {
     return value >= 0 && value <= 9007199254740991.0 && value == std::floor(value);
 }
 
+inline std::string astraActionFields(int direction, std::array<double, 4> pose) {
+    return std::format(
+        R"({{"direction":{},"trailer_x_m":{},"trailer_y_m":{},"trailer_rad":{},"articulation_rad":{}}})",
+        direction, pose[0], pose[1], pose[2], pose[3]);
+}
+
 inline Id number(const JsonObject& object, const wchar_t* key) {
     double value = object.GetNamedNumber(key);
     if (!counter(value)) throw std::invalid_argument("invalid counter");
@@ -57,6 +63,7 @@ inline std::string typedFields(const JsonObject& data, std::initializer_list<con
 inline std::string controlFields(const JsonObject& data) {
     return typedFields(data,
         {L"phase_id", L"resume_seconds", L"view", L"requested_view", L"sample_epoch", L"sample_job",
+         L"astra_round", L"observation_id", L"axle_model",
          L"authorization_id", L"command_id", L"captured_us", L"speed_mps", L"gear", L"steering",
          L"brake", L"throttle", L"target_steering", L"target_throttle", L"target_brake",
          L"direction", L"issued_us", L"expires_us", L"wheel_subscribed", L"wheel_valid", L"left_rad", L"right_rad"},
@@ -70,7 +77,7 @@ inline std::string observationFields(const JsonObject& data) {
          L"depot_id", L"rig_id", L"vision_us",
          L"gear", L"steering", L"brake", L"throttle", L"truck_x_m", L"truck_y_m", L"truck_rad",
          L"trailer_x_m", L"trailer_y_m", L"trailer_rad", L"articulation_rad", L"frame_us",
-         L"frame_age_us", L"width", L"height", L"view", L"candidates", L"score",
+         L"frame_age_us", L"width", L"height", L"view", L"requested_view", L"candidates", L"score",
          L"wheelbase_m", L"hitch_m", L"drawbar_m", L"axle_z_m", L"cargo_kg", L"trailer_wheels",
          L"axle_model", L"axle_angle_rad", L"axle_sweep_error_m",
          L"trailer_angle_subscribed", L"trailer_angle_mask", L"trailer_angles_us",
@@ -169,7 +176,7 @@ inline Row decode(std::string_view line, std::string_view run) {
         "attempt.finished", "attempt.interrupted", "observation", "observation.failed", "recording.failed",
         "profile.invalid", "profile.loaded", "profile.released", "recording.suspended", "recording.sampled",
         "control.request", "maneuver", "trial.recording", "trial.preflight",
-        "astra.review", "astra.route", "plan", "recovery", "authorization.granted", "authorization.revoked",
+        "astra.request", "astra.review", "astra.route", "plan", "recovery", "authorization.granted", "authorization.revoked",
         "brake.handover", "brake.released", "input.applied", "input.rejected", "input.feedback", "input.motion",
         "input.cleared", "takeover.requested", "takeover.player", "safety.brake_requested",
         "safety.stopped", "safety.parked", "safety.last_input", "safety.last_feedback", "bindings.checked"};
@@ -192,7 +199,10 @@ inline Row decode(std::string_view line, std::string_view run) {
         "ASTRA_LEGACY", "ASTRA_STOP", "ASTRA_INVALID", "ASTRA_UNAVAILABLE", "ASTRA_DISABLED", "ASTRA_UNVERIFIED",
         "ASTRA_VERSION", "ASTRA_UNITS", "ASTRA_FRAME", "ASTRA_REFERENCE", "ASTRA_FIELDS", "ASTRA_REASON",
         "ASTRA_STAGE", "ASTRA_ACTIONS", "ASTRA_ACTION", "ASTRA_NUMBER", "ASTRA_RANGE", "ASTRA_ENDPOINT",
-        "ASTRA_JSON", "ASTRA_EVIDENCE", "ASTRA_STREAM",
+        "ASTRA_JSON", "ASTRA_EVIDENCE", "ASTRA_STREAM", "ASTRA_VIEW_UNAVAILABLE",
+        "PLAN_OBSERVATION", "PLAN_IDENTITY", "PLAN_ACTION", "PLAN_NODE_LIMIT", "PLAN_UNSAFE",
+        "STAGE_NO_SPACE", "STAGE_REACHED", "ACTION_STOPPED", "NOT_STOPPED", "PLAN_CHANGED",
+        "AUTHORIZATION_REVOKED", "REAR_AXLE_LIMIT",
         "LOCAL_OVERRIDE", "REFINING", "NOT_RECOGNIZED", "CONTACT_RISK", "OLD_PROMPT", "LOW_RATE", "UNSUPPORTED_BUILD"};
     auto json = JsonObject::Parse(winrt::to_hstring(line));
     auto text = [&](const wchar_t* key) { return winrt::to_string(json.GetNamedString(key)); };
@@ -242,13 +252,42 @@ inline Row decode(std::string_view line, std::string_view run) {
                                                    L"target_mps", L"fps", L"first"}, {L"review"});
     } else if (row.event == "recording.failed" || row.event == "recording.sampled") {
         row.observation.fields = typedFields(data, {L"observation_id"}, {});
-    } else if (row.event == "astra.review" || row.event == "astra.route") {
+    } else if (row.event.starts_with("astra.")) {
         row.observation.fields = typedFields(data,
             {L"request_observation", L"view", L"astra_us", L"input_tokens", L"output_tokens", L"suggestion",
-             L"verified_corners", L"observation_id", L"target_id", L"plan_id", L"first_direction", L"search_stage"},
-            {L"adopted"});
+             L"verified_corners", L"observation_id", L"target_id", L"plan_id", L"first_direction", L"search_stage",
+             L"astra_round", L"captured_us", L"plan_kind", L"action_count", L"validation_us", L"failed_action",
+             L"available_m", L"required_m", L"conflict_x_m", L"conflict_y_m", L"action", L"direction",
+             L"expected_x_m", L"expected_y_m", L"expected_rad", L"expected_articulation_rad",
+             L"actual_x_m", L"actual_y_m", L"actual_rad", L"actual_articulation_rad",
+             L"error_x_m", L"error_y_m", L"error_rad", L"error_articulation_rad",
+             L"proposal_corners", L"proposal_front_rad"},
+            {L"adopted", L"model_confirms_target", L"model_hazards_confirmed"});
         if (data.GetNamedString(L"model", L"") == L"gpt-6.3-astra")
             row.observation.fields += R"(,"model":"gpt-6.3-astra")";
+        if (data.HasKey(L"route_check")) {
+            auto check = winrt::to_string(data.GetNamedString(L"route_check"));
+            if (check != "validate" && check != "release" && check != "stop" && check != "evidence")
+                throw std::invalid_argument("unknown route check");
+            row.observation.fields += std::format(R"(,"route_check":"{}")", check);
+        }
+        if (data.HasKey(L"actions")) {
+            auto actions = data.GetNamedArray(L"actions");
+            if (actions.Size() != std::min<Id>(number(data, L"action_count"), astraDiagnosticActionLimit))
+                throw std::invalid_argument("invalid action evidence count");
+            auto& fields = row.observation.fields;
+            fields += R"(,"actions":[)";
+            for (uint32_t i = 0; i < actions.Size(); ++i) {
+                const auto action = actions.GetObjectAt(i);
+                const auto direction = action.GetNamedNumber(L"direction");
+                if (direction != -1 && direction != 1) throw std::invalid_argument("unknown action direction");
+                if (i) fields += ',';
+                fields += astraActionFields(static_cast<int>(direction),
+                    {action.GetNamedNumber(L"trailer_x_m"), action.GetNamedNumber(L"trailer_y_m"),
+                     action.GetNamedNumber(L"trailer_rad"), action.GetNamedNumber(L"articulation_rad")});
+            }
+            fields += ']';
+        }
     } else if (row.maneuverEvidence()) {
         // Do not drop a contradictory decision when a supplied ID is malformed.
         auto identity = [&](const wchar_t* key, Id& id) {
@@ -268,7 +307,7 @@ inline Row decode(std::string_view line, std::string_view run) {
         identity(L"world_version", row.target.world);
         if (row.invalidManeuverIdentity) row.observation.fields += R"(,"invalid_maneuver_identity":true)";
         row.observation.fields += typedFields(data,
-            {L"command_id", L"captured_us", L"observation_id", L"plan_id",
+            {L"command_id", L"captured_us", L"observation_id", L"plan_id", L"astra_round",
              L"axle_model", L"axle_angle_rad", L"axle_error_rad",
              L"search_stage", L"planning_us", L"nodes", L"collision_rejects", L"fold_rejects", L"pruned",
              L"path_m", L"changes", L"segment", L"minimum_m", L"retries", L"progress_m",
@@ -291,10 +330,23 @@ inline Row decode(std::string_view line, std::string_view run) {
     } else if (row.event == "observation") {
         row.observation.fields = observationFields(data);
         row.accepted = data.GetNamedBoolean(L"accepted", false);
-        row.promptConflict = row.accepted != (data.GetNamedString(L"prompt") == L"acceptance");
+        const auto prompt = data.GetNamedString(L"prompt");
+        row.promptFree = prompt == L"none";
+        row.promptConflict = row.accepted != (prompt == L"acceptance");
         auto id = [&](const wchar_t* key) { return present(key) ? number(data, key) : Id{}; };
         row.target = {id(L"job_id"), id(L"world_version"), id(L"target_id"), id(L"depot_id"), id(L"rig_id")};
         row.frame = id(L"frame_us");
+        row.observationId = id(L"observation_id");
+        row.view = id(L"view");
+        row.heldBrake = present(L"connected") && data.GetNamedBoolean(L"connected") &&
+            present(L"paused") && !data.GetNamedBoolean(L"paused") &&
+            present(L"speed_mps") && std::abs(data.GetNamedNumber(L"speed_mps")) <= .02 &&
+            present(L"brake") && data.GetNamedNumber(L"brake") >= .95 && data.GetNamedNumber(L"brake") <= 1;
+        const auto reason = data.GetNamedString(L"visual_reason");
+        row.requestedViewTransition = !row.target.bay && (row.view == 1 || row.view == 2) &&
+            row.view == id(L"requested_view") && !row.accepted && row.promptFree &&
+            data.GetNamedString(L"world_reason", L"") == L"unconfirmed" &&
+            (reason == L"view_changed" || reason == L"no_marker");
         if (row.accepted && present(L"required_m") && present(L"available_m")) {
             const auto required = data.GetNamedNumber(L"required_m");
             row.clear = data.GetNamedString(L"world_reason", L"") == L"clear" && required > 0 &&
@@ -315,6 +367,22 @@ inline Row decode(std::string_view line, std::string_view run) {
         fields += ']';
     }
     if (present(L"captured_us")) row.captured = number(data, L"captured_us");
+    if (row.event == "control.request") {
+        row.commandHold = present(L"direction") && data.GetNamedNumber(L"direction") == 0 &&
+            present(L"target_throttle") && data.GetNamedNumber(L"target_throttle") == 0 &&
+            present(L"target_brake") && data.GetNamedNumber(L"target_brake") == 1;
+        if (row.commandHold && !data.GetNamedBoolean(L"stop", true) &&
+            present(L"command_id") && number(data, L"command_id") &&
+            present(L"phase_id") && number(data, L"phase_id") == unsigned(Phase::switching) &&
+            present(L"view") && present(L"requested_view") && present(L"observation_id") && present(L"issued_us")) {
+            const auto view = number(data, L"view"), requested = number(data, L"requested_view");
+            row.issued = number(data, L"issued_us");
+            row.observationId = number(data, L"observation_id");
+            if ((view == 1 || view == 2) && (requested == 1 || requested == 2) && view != requested &&
+                row.issued && row.issued <= row.mono && row.observationId)
+                row.requestedView = requested;
+        }
+    }
     if (row.event == "control.request" && present(L"first_acceptance_us")) {
         // Preserve malformed evidence as a conflict instead of dropping the entire request.
         auto value = data.GetNamedValue(L"first_acceptance_us");

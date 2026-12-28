@@ -21,20 +21,32 @@ struct Route {
     unsigned changes{};
 };
 
+struct ParkingAction {
+    int direction;
+    Pose trailer; // SDK reference in yard coordinates.
+    double articulation;
+};
+
 inline Pose poseError(Pose actual, Pose reference) {
     double c = std::cos(reference.angle), s = std::sin(reference.angle);
     double dx = actual.x - reference.x, dy = actual.y - reference.y;
     return {c * dx + s * dy, c * dy - s * dx, wrap(actual.angle - reference.angle)};
 }
 
-struct Arrival {
-    static constexpr double longitudinal = .23, lateral = .22, heading = .045, articulation = .48;
-};
+inline bool withinArrivalPose(Pose error, const Arrival& arrival) {
+    return std::abs(error.x) <= arrival.longitudinalMetres && std::abs(error.y) <= arrival.lateralMetres &&
+        std::abs(error.angle) <= arrival.headingRadians;
+}
 
-inline bool atTarget(const Rig& rig, Pose target) {
-    auto e = poseError(rig.trailer, target);
-    return std::abs(e.x) <= Arrival::longitudinal && std::abs(e.y) <= Arrival::lateral &&
-        std::abs(e.angle) <= Arrival::heading && std::abs(rig.articulation) < Arrival::articulation;
+inline bool atTarget(const Rig& rig, Pose target, const Arrival& arrival = {}) {
+    return withinArrivalPose(poseError(rig.trailer, target), arrival) &&
+        std::abs(rig.articulation) < arrival.finalArticulationRadians;
+}
+
+inline bool atActionStop(const Scene& scene, const Rig& rig, const ParkingAction& action) {
+    const auto& arrival = scene.vehicle.arrival;
+    return withinArrivalPose(poseError(trailerSdkPose(scene, rig.trailer), action.trailer), arrival) &&
+        std::abs(wrap(rig.articulation - action.articulation)) <= arrival.actionArticulationRadians;
 }
 
 struct AxleStep {
@@ -82,8 +94,16 @@ inline Rig advanceRig(const Vehicle& v, Rig rig, double ds, double steer) {
     return rig;
 }
 
+struct SweepClearance {
+    Pose trailer;
+    double available, required;
+    std::optional<cv::Point2d> limitingObstacle{}; // Center of the mapped region, in yard coordinates.
+};
+
 inline bool sweep(const Scene& scene, Rig from, double ds, double steer,
-                  double speedMps, double ageSeconds, double& minimum, bool stopping = false) {
+                  double speedMps, double ageSeconds, double& minimum, bool stopping = false,
+                  std::optional<SweepClearance>* conflict = nullptr) {
+    if (conflict) conflict->reset();
     const auto& v = scene.vehicle;
     const double required = stoppingDistance(v, speedMps, ageSeconds);
     const auto limit = ds < 0 && !stopping ? v.recoverable : v.hard;
@@ -98,8 +118,10 @@ inline bool sweep(const Scene& scene, Rig from, double ds, double steer,
                                    std::abs(b.left) + b.halfWidth);
         bound = std::max(bound, b.trailer ? pinRate + v.yawBound(pinRate) * radius : 1 + curvature * radius);
     }
+    constexpr int maxSubdivisions = 32;
     int count = 1;
-    while (count <= 32) {
+    while (count <= maxSubdivisions) {
+        const bool recordConflict = conflict && count == maxSubdivisions;
         const double step = ds / count;
         const double half = std::abs(step) * .5;
         double gap = INFINITY;
@@ -109,8 +131,13 @@ inline bool sweep(const Scene& scene, Rig from, double ds, double steer,
                 gap = -INFINITY;
                 break;
             }
-            gap = std::min(gap, clearance(scene, mid) - half * bound);
-            if (!(gap > required)) break;
+            std::optional<cv::Point2d> limitingObstacle;
+            gap = std::min(gap, clearance(scene, mid, recordConflict ? &limitingObstacle : nullptr) - half * bound);
+            if (!(gap > required)) {
+                if (recordConflict && std::isfinite(gap))
+                    *conflict = SweepClearance{trailerSdkPose(scene, mid.trailer), gap, required, limitingObstacle};
+                break;
+            }
         }
         if (gap > required) {
             minimum = std::min(minimum, gap);

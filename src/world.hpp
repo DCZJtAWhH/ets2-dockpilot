@@ -8,6 +8,7 @@ namespace dp {
 struct Body {
     bool trailer;
     double forward, left, halfLength, halfWidth;
+    bool operator==(const Body&) const = default;
 };
 struct Box {
     Pose center;
@@ -20,8 +21,8 @@ struct AxleResponse {
     bool operator==(const AxleResponse&) const = default;
 
     bool valid() const {
-        return version && maxAngle > 0 && maxAngle < 1.57 && effectiveRatio > 0 && effectiveRatio <= 1 &&
-               relaxationMetres > 0 && angleTolerance > 0 && sweepError > 0 &&
+        return version && validRearAxleAngleLimits(maxAngle, angleTolerance) &&
+               effectiveRatio > 0 && effectiveRatio <= 1 && relaxationMetres > 0 && sweepError > 0 &&
                std::isfinite(forwardGain) && std::isfinite(reverseGain);
     }
     bool matches(const Telemetry& t, double measured) const {
@@ -36,12 +37,31 @@ struct AxleResponse {
         return std::abs(measured) <= maxAngle;
     }
 };
+struct Arrival {
+    static constexpr double longitudinal = .23, lateral = .22, heading = .045, articulation = .48;
+    static constexpr double actionArticulationError = .06;
+
+    double longitudinalMetres{longitudinal}, lateralMetres{lateral}, headingRadians{heading};
+    double finalArticulationRadians{articulation}, actionArticulationRadians{actionArticulationError};
+
+    bool operator==(const Arrival&) const = default;
+
+    bool valid() const {
+        return longitudinalMetres > 0 && longitudinalMetres <= longitudinal &&
+               lateralMetres > 0 && lateralMetres <= lateral &&
+               headingRadians > 0 && headingRadians <= heading &&
+               finalArticulationRadians > 0 && finalArticulationRadians <= articulation &&
+               actionArticulationRadians > 0 && actionArticulationRadians <= actionArticulationError;
+    }
+};
 struct Vehicle {
     double wheelbase{}, hitch{}, drawbar{}, maxSteer{}, steerRate{}, lag{}, creep{}, recoverable{}, hard{}, margin{};
     std::vector<Body> bodies;
     double stopMetres{}, stopSeconds{};
     double commandWindowSeconds{};
     std::optional<AxleResponse> axle{};
+    Arrival arrival{};
+    bool operator==(const Vehicle&) const = default;
 
     // Motion expires relative to capture, so processing time is already
     // inside the command window. Offline observations have no pending input.
@@ -67,7 +87,11 @@ struct Scene {
     static constexpr double positionLimit = 0.5, headingLimit = 0.15;
     std::optional<unsigned> matches{};
     double positionError{}, headingError{};
-    cv::Mat groundMask{};
+    cv::Mat groundMask{}, occupiedPixels{}, unknownPixels{};
+    bool targetOccupied{};
+    double trailerSdkToModel{}; // Signed longitudinal offset from the SDK origin.
+    std::optional<AxleLayout> rearLayout{};
+    double maxCargoKg{};
 
     std::string_view obstacleKind(size_t index) const {
         if (index < fixedCount) return "fixed";
@@ -78,6 +102,16 @@ struct Scene {
 inline Pose offset(Pose p, double forward, double left = 0) {
     double c = std::cos(p.angle), s = std::sin(p.angle);
     return {p.x + c * forward - s * left, p.y + s * forward + c * left, p.angle};
+}
+
+inline Pose trailerModelPose(const Scene& scene, Pose sdk) {
+    sdk.angle = wrap(sdk.angle);
+    return offset(sdk, scene.trailerSdkToModel);
+}
+
+inline Pose trailerSdkPose(const Scene& scene, Pose model) {
+    model.angle = wrap(model.angle);
+    return offset(model, -scene.trailerSdkToModel);
 }
 
 // Orthogonal projections give a lower bound on true separation. Nonpositive means contact.
@@ -96,15 +130,30 @@ inline double separation(const Box& a, const Box& b) {
     return gap;
 }
 
-inline double clearance(const Scene& scene, const Rig& rig) {
+inline double clearance(const Scene& scene, const Rig& rig, std::optional<cv::Point2d>* limitingObstacle = nullptr) {
     double gap = INFINITY;
+    const Box* limitingBox{};
     const auto& yard = scene.yard;
     for (const auto& part : scene.vehicle.bodies) {
         Box body{offset(part.trailer ? rig.trailer : rig.truck, part.forward, part.left),
                  part.halfLength, part.halfWidth};
-        gap = std::min({gap, yard.halfLength - std::abs(body.center.x - yard.center.x) - extent(body, 0),
-                       yard.halfWidth - std::abs(body.center.y - yard.center.y) - extent(body, std::numbers::pi / 2)});
-        for (const auto& obstacle : scene.obstacles) gap = std::min(gap, separation(body, obstacle));
+        const auto yardGap = std::min(yard.halfLength - std::abs(body.center.x - yard.center.x) - extent(body, 0),
+                                      yard.halfWidth - std::abs(body.center.y - yard.center.y) - extent(body, std::numbers::pi / 2));
+        if (yardGap <= gap) {
+            gap = yardGap;
+            limitingBox = nullptr;
+        }
+        for (const auto& obstacle : scene.obstacles) {
+            const auto obstacleGap = separation(body, obstacle);
+            if (obstacleGap < gap) {
+                gap = obstacleGap;
+                limitingBox = &obstacle;
+            }
+        }
+    }
+    if (limitingObstacle) {
+        limitingObstacle->reset();
+        if (limitingBox) limitingObstacle->emplace(limitingBox->center.x, limitingBox->center.y);
     }
     return scene.vehicle.bodies.empty() ? 0 : gap;
 }
@@ -121,36 +170,40 @@ class WorldModel {
     std::string build, city, company, truck, trailer;
     Vehicle vehicle;
     double correction{};
-    unsigned wheels{}, view{};
+    unsigned wheels{};
     std::vector<Stop> stops;
     Box yard{};
     std::vector<Box> fixed;
     std::vector<Bay> bays;
+    struct GroundView {
+        unsigned id{};
+        cv::Mat projection, visible;
+        cv::Scalar ground;
+        double threshold{}, intrusion{};
+        Box surveyed{};
+    };
     cv::Size size;
-    cv::Mat projection;
-    cv::Scalar ground;
-    double threshold{}, intrusion{};
-    cv::Mat visible;
-    Box surveyed{};
+    GroundView primary, additional;
     std::vector<Box> previous;
     Id lastFrame{}, lastJob{}, lastEpoch{};
+    unsigned lastView{};
 
-    Box projectBox(cv::Rect r) const {
+    Box projectBox(cv::Rect r, const GroundView& camera) const {
         std::vector<cv::Point2d> corners{
             {double(r.x), double(r.y)}, {double(r.br().x), double(r.y)},
             {double(r.br().x), double(r.br().y)}, {double(r.x), double(r.br().y)}};
-        cv::perspectiveTransform(corners, corners, projection);
+        cv::perspectiveTransform(corners, corners, camera.projection);
         auto [x1, x2] = std::ranges::minmax(corners, {}, &cv::Point2d::x);
         auto [y1, y2] = std::ranges::minmax(corners, {}, &cv::Point2d::y);
         return {{(x1.x + x2.x) / 2, (y1.y + y2.y) / 2, 0}, (x2.x - x1.x) / 2, (y2.y - y1.y) / 2};
     }
 
-    void removeOutline(cv::Mat& road, const cv::Mat& mask, const Bay& bay) const {
+    void removeOutline(cv::Mat& road, const cv::Mat& mask, const Bay& bay, const GroundView& camera) const {
         std::vector<cv::Point> pixels;
-        cv::findNonZero(mask & visible, pixels);
+        cv::findNonZero(mask & camera.visible, pixels);
         std::vector<cv::Point2d> points(pixels.begin(), pixels.end());
         if (points.empty()) return;
-        cv::perspectiveTransform(points, points, projection);
+        cv::perspectiveTransform(points, points, camera.projection);
         double c = std::cos(bay.marker.angle), s = std::sin(bay.marker.angle);
         for (size_t i = 0; i < pixels.size(); ++i) {
             auto dx = points[i].x - bay.marker.x, dy = points[i].y - bay.marker.y;
@@ -161,34 +214,39 @@ class WorldModel {
         }
     }
 
-    void occupancy(Scene& scene, const Observation& obs, const Frame& frame, double age, const Bay& bay) {
+    void occupancy(Scene& scene, const Observation& obs, const Frame& frame, double age, const Bay& bay,
+                   const GroundView& camera) {
         const auto& t = obs.sample;
-        if (t.job != lastJob || t.epoch != lastEpoch || frame.captured - lastFrame > 200000)
+        if (t.job != lastJob || t.epoch != lastEpoch || lastView != obs.view || frame.captured - lastFrame > 200000)
             previous.clear();
+        lastView = obs.view;
         lastJob = t.job;
         lastEpoch = t.epoch;
         lastFrame = frame.captured;
         const auto& image = frame.image;
         cv::Mat road, dark;
-        auto tolerance = cv::Scalar::all(threshold);
-        cv::inRange(image, ground - tolerance, ground + tolerance, road);
+        auto tolerance = cv::Scalar::all(camera.threshold);
+        cv::inRange(image, camera.ground - tolerance, camera.ground + tolerance, road);
         cv::inRange(image, cv::Scalar::all(0), cv::Scalar::all(8), dark);
-        if (obs.marker) removeOutline(road, obs.mask, bay);
+        if (obs.marker) removeOutline(road, obs.mask, bay, camera);
         // No extrapolation beyond the four surveyed ground points.
+        const auto& surveyed = camera.surveyed;
         if (yard.halfLength > surveyed.halfLength || yard.halfWidth > surveyed.halfWidth ||
             yard.center.x != surveyed.center.x || yard.center.y != surveyed.center.y) ++scene.unknown;
         scene.yard = surveyed;
-        const auto span = intrusion * (scene.vehicle.reactionDelay(age) + scene.vehicle.stopSeconds);
+        const auto span = camera.intrusion * (scene.vehicle.reactionDelay(age) + scene.vehicle.stopSeconds);
         scene.intrusionMetres = span;
         scene.yard.halfLength = std::max(0., scene.yard.halfLength - span);
         scene.yard.halfWidth = std::max(0., scene.yard.halfWidth - span);
+        scene.occupiedPixels = ~(road | dark) & camera.visible;
+        scene.unknownPixels = dark & camera.visible;
         std::vector<Box> current;
-        auto collect = [&](cv::Mat mask, bool unknown) {
+        auto collect = [&](const cv::Mat& pixels, bool unknown) {
             std::vector<std::vector<cv::Point>> contours;
-            cv::findContours(mask & visible, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+            cv::findContours(pixels, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
             for (const auto& contour : contours) {
                 auto area = cv::boundingRect(contour);
-                Box box = projectBox(area);
+                Box box = projectBox(area, camera);
                 if (unknown) ++scene.unknown;
                 else {
                     current.push_back(box);
@@ -202,9 +260,9 @@ class WorldModel {
                 scene.obstacles.push_back(box);
             }
         };
-        collect(~(road | dark), false);
+        collect(scene.occupiedPixels, false);
         scene.occupiedCount = current.size();
-        collect(dark, true);
+        collect(scene.unknownPixels, true);
         previous = std::move(current);
     }
 
@@ -239,7 +297,14 @@ class WorldModel {
     }
 
 public:
-    unsigned calibratedView() const { return view; }
+    unsigned calibratedView() const { return primary.id; }
+    unsigned additionalView() const { return additional.id; }
+    std::array<cv::Mat, 2> groundMasks() const {
+        std::array<cv::Mat, 2> masks;
+        if (primary.id) masks[primary.id - 1] = primary.visible;
+        if (additional.id) masks[additional.id - 1] = additional.visible;
+        return masks;
+    }
     Id worldVersion() const { return version; }
 
     // Calibration can compare recorded motion without a visible parking marker.
@@ -305,38 +370,60 @@ public:
                     bay.stroke > 0 && bay.end > 0 && bay.end < bay.halfLength / 2);
             require(bay.id && std::ranges::count(bays, bay.id, &Bay::id) == 1);
         }
-        read(view, size.width, size.height);
-        require(view && view <= 2 && size.width > 0 && size.width <= 7680 && size.height > 0 && size.height <= 4320);
-        cv::Point2f pixel[4], localPoint[4];
-        for (int i = 0; i < 4; ++i) {
-            read(pixel[i].x, pixel[i].y, localPoint[i].x, localPoint[i].y);
-            require(pixel[i].x >= 0 && pixel[i].y >= 0 && pixel[i].x < size.width && pixel[i].y < size.height);
-        }
-        projection = cv::getPerspectiveTransform(pixel, localPoint);
-        std::vector<cv::Point> polygon(pixel, pixel + 4);
-        require(cv::isContourConvex(polygon));
-        visible = cv::Mat::zeros(size, CV_8U);
-        cv::fillConvexPoly(visible, polygon, cv::Scalar(255));
-        require(localPoint[0].x == localPoint[3].x && localPoint[1].x == localPoint[2].x &&
-                localPoint[0].y == localPoint[1].y && localPoint[2].y == localPoint[3].y);
-        auto left = std::max<double>(localPoint[0].x, yard.center.x - yard.halfLength);
-        auto right = std::min<double>(localPoint[1].x, yard.center.x + yard.halfLength);
-        auto north = std::min<double>(localPoint[0].y, yard.center.y + yard.halfWidth);
-        auto south = std::max<double>(localPoint[2].y, yard.center.y - yard.halfWidth);
-        require(left < right && south < north);
-        surveyed = {{(left + right) / 2, (north + south) / 2, 0}, (right - left) / 2, (north - south) / 2};
-        read(ground[0], ground[1], ground[2], threshold, intrusion);
-        require(threshold > 0 && threshold < 64 && intrusion > 0);
-        if (!(input >> std::ws).eof()) {
-            std::string tag;
+        auto readView = [&](GroundView& camera, cv::Size& resolution) {
+            read(camera.id, resolution.width, resolution.height);
+            require(camera.id && camera.id <= 2 && resolution.width > 0 && resolution.width <= 7680 &&
+                    resolution.height > 0 && resolution.height <= 4320);
+            cv::Point2f pixel[4], localPoint[4];
+            for (int i = 0; i < 4; ++i) {
+                read(pixel[i].x, pixel[i].y, localPoint[i].x, localPoint[i].y);
+                require(pixel[i].x >= 0 && pixel[i].y >= 0 && pixel[i].x < resolution.width &&
+                        pixel[i].y < resolution.height);
+            }
+            camera.projection = cv::getPerspectiveTransform(pixel, localPoint);
+            std::vector<cv::Point> polygon(pixel, pixel + 4);
+            require(cv::isContourConvex(polygon));
+            camera.visible = cv::Mat::zeros(resolution, CV_8U);
+            cv::fillConvexPoly(camera.visible, polygon, cv::Scalar(255));
+            require(localPoint[0].x == localPoint[3].x && localPoint[1].x == localPoint[2].x &&
+                    localPoint[0].y == localPoint[1].y && localPoint[2].y == localPoint[3].y);
+            auto left = std::max<double>(localPoint[0].x, yard.center.x - yard.halfLength);
+            auto right = std::min<double>(localPoint[1].x, yard.center.x + yard.halfLength);
+            auto north = std::min<double>(localPoint[0].y, yard.center.y + yard.halfWidth);
+            auto south = std::max<double>(localPoint[2].y, yard.center.y - yard.halfWidth);
+            require(left < right && south < north);
+            camera.surveyed = {{(left + right) / 2, (north + south) / 2, 0}, (right - left) / 2, (north - south) / 2};
+            read(camera.ground[0], camera.ground[1], camera.ground[2], camera.threshold, camera.intrusion);
+            require(camera.threshold > 0 && camera.threshold < 64 && camera.intrusion > 0);
+            for (int c = 0; c < 3; ++c)
+                require(camera.ground[c] > camera.threshold + 8 && camera.ground[c] + camera.threshold < 195);
+        };
+        readView(primary, size);
+        std::string tag;
+        if (input >> tag && tag == "AXLE1") {
             auto& a = v.axle.emplace();
-            read(tag, a.version, a.forwardGain, a.reverseGain, a.relaxationMetres, a.maxAngle, a.effectiveRatio,
+            read(a.version, a.forwardGain, a.reverseGain, a.relaxationMetres, a.maxAngle, a.effectiveRatio,
                  a.angleTolerance, a.sweepError, layout.hookZ, layout.wheelZ[0], layout.wheelZ[1], layout.wheelZ[2],
                  layout.halfTrack, layout.tolerance);
-            require(tag == "AXLE1" && wheels == 6 && correction == 0 && a.valid() &&
-                    layout.valid() && (input >> std::ws).eof());
+            require(wheels == 6 && correction == 0 && a.valid() && layout.valid());
+            tag.clear();
+            input >> tag;
         }
-        for (int c = 0; c < 3; ++c) require(ground[c] > threshold + 8 && ground[c] + threshold < 195);
+        if (tag == "VIEW2") {
+            cv::Size resolution;
+            readView(additional, resolution);
+            require(additional.id != primary.id && resolution == size);
+            tag.clear();
+            input >> tag;
+        }
+        if (!tag.empty()) {
+            require(tag == "ARRIVAL1");
+            auto& a = v.arrival;
+            read(a.longitudinalMetres, a.lateralMetres, a.headingRadians, a.finalArticulationRadians,
+                 a.actionArticulationRadians);
+            require(a.valid());
+            if (input >> tag || !input.eof()) throw std::invalid_argument("invalid world calibration");
+        }
     }
 
     Scene observe(const Observation& obs, const Frame& frame, double commandWindowSeconds = 0, Id lockedTarget = 0) {
@@ -361,13 +448,15 @@ public:
         if (vehicle.axle) {
             result.rig.axleAngle = .5 * (t.angles.radians[4] + t.angles.radians[5]);
             if (!vehicle.axle->matches(t, result.rig.axleAngle)) return reject("wrong_rig");
-            result.rig.trailer = offset(result.rig.trailer, -g.config.hook.z - vehicle.drawbar);
-        } else result.rig.trailer = offset(result.rig.trailer, -g.axleZ - correction);
+            result.trailerSdkToModel = -g.config.hook.z - vehicle.drawbar;
+            result.rearLayout = layout;
+        } else result.trailerSdkToModel = -g.axleZ - correction;
+        result.rig.trailer = trailerModelPose(result, result.rig.trailer);
         result.vehicle = vehicle;
         const bool obscured = lockedTarget && vehicle.axle && !obs.marker && !obs.candidates &&
             obs.reason == "no_marker" && (!obs.arcs || obs.arcs->verdict().status != "ambiguous");
         if (!obs.inspected || (!obscured && (!obs.marker || obs.candidates != 1)) || frame.image.size() != size ||
-            view != obs.view || !t.has(speed) || obs.age > 200000 || obs.frameAge > 200000)
+            !obs.view || (obs.view != primary.id && obs.view != additional.id) || !t.has(speed) || obs.age > 200000 || obs.frameAge > 200000)
             return reject("unconfirmed");
         result.vehicle.commandWindowSeconds = commandWindowSeconds;
         result.vehicle.drawbar += correction;
@@ -380,11 +469,13 @@ public:
             return reject("misaligned");
         auto stop = std::ranges::find_if(stops, [&](auto& s) { return s.kg >= g.cargoKg; });
         if (stop == stops.end()) return reject("overload");
+        result.maxCargoKg = stop->kg;
         result.vehicle.stopMetres = stop->metres;
         result.vehicle.stopSeconds = stop->seconds;
         result.yard = yard;
         result.calibratedYard = yard;
-        result.groundMask = visible;
+        const auto& camera = obs.view == primary.id ? primary : additional;
+        result.groundMask = camera.visible;
         result.obstacles = fixed;
         result.fixedCount = fixed.size();
         if (obscured) {
@@ -398,11 +489,12 @@ public:
             if (!std::ranges::any_of(vehicle.bodies, coversMarker)) return reject("unconfirmed");
             result.targetId = bay->id;
             result.target = offset(bay->marker, -bay->setback);
-            return checkOccupancy(std::move(result), obs, frame, *bay);
+            return checkOccupancy(std::move(result), obs, frame, *bay, camera);
         }
         std::vector<cv::Point2d> corners(obs.outline.begin(), obs.outline.end());
-        cv::perspectiveTransform(corners, corners, projection);
+        cv::perspectiveTransform(corners, corners, camera.projection);
         for (auto p : corners) {
+            const auto& surveyed = camera.surveyed;
             if (!(std::abs(p.x - surveyed.center.x) < surveyed.halfLength &&
                   std::abs(p.y - surveyed.center.y) < surveyed.halfWidth)) return reject("unconfirmed");
         }
@@ -424,12 +516,16 @@ public:
         if (*result.matches != 1 || (lockedTarget && lockedTarget != result.targetId))
             return reject("ambiguous_target");
         if (!fitsOutline(*selected, marker, corners)) return reject("unconfirmed");
-        return checkOccupancy(std::move(result), obs, frame, *selected);
+        return checkOccupancy(std::move(result), obs, frame, *selected, camera);
     }
 private:
-    Scene checkOccupancy(Scene result, const Observation& obs, const Frame& frame, const Bay& selected) {
+    Scene checkOccupancy(Scene result, const Observation& obs, const Frame& frame, const Bay& selected, const GroundView& camera) {
         auto age = double(std::max(obs.frameAge, obs.age)) / 1000000;
-        occupancy(result, obs, frame, age, selected);
+        occupancy(result, obs, frame, age, selected, camera);
+        const Box bay{selected.marker, selected.halfLength, selected.halfWidth};
+        result.targetOccupied = std::ranges::any_of(result.obstacles, [&](const Box& obstacle) {
+            return separation(bay, obstacle) < 0;
+        });
         result.available = clearance(result, result.rig);
         result.required = stoppingDistance(result.vehicle, obs.sample.speedMps, age);
         result.reason = result.available > result.required ? "clear" : "blocked";

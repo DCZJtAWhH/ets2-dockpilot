@@ -236,8 +236,8 @@ inline void replay(std::string_view recording, std::ostream& out, Id selected = 
     DecisionReview review;
     if (decisions) review = decisions(owner, std::stoull(std::string(recording)), folder);
     const auto profileSize = calibration.profile.resolution;
-    Observer observer(header.origin, std::move(calibration.profile));
     auto world = offline ? WorldModel{} : loadWorld(header.origin, folder);
+    Observer observer(header.origin, std::move(calibration.profile), world.groundMasks());
     if (yard && !world.worldVersion()) throw std::invalid_argument("missing yard calibration");
     const auto version = analysis.sample ? analysis.modelVersion : world.worldVersion();
     if (recordedWorld && version && recordedWorld != version)

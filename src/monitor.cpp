@@ -3,6 +3,7 @@
 #include "catalog.hpp"
 #ifdef DOCKPILOT_FAKE_CAPTURE
 #include "parking_capture.hpp"
+#include "parking_astra_transport.hpp"
 #else
 #include "capture.hpp"
 #endif
@@ -33,7 +34,13 @@ Command Monitor::update(const Message& request) {
     return parking.update(request);
 }
 
-Monitor::Monitor(Log& log, DWORD game, Id run) : parking(log, astra::openAI()), worker([this, &log, game, run](std::stop_token stop) {
+Monitor::Monitor(Log& log, DWORD game, Id run)
+#ifdef DOCKPILOT_FAKE_CAPTURE
+    : parking(log, fixture::astraTransport(game)),
+#else
+    : parking(log, astra::openAI()),
+#endif
+      worker([this, &log, game, run](std::stop_token stop) {
     try {
         JsonApartment apartment;
         GameCapture capture(game);
@@ -197,15 +204,15 @@ Monitor::Monitor(Log& log, DWORD game, Id run) : parking(log, astra::openAI()), 
             }
             if (attempt) parking.observe(attempt, seq, obs, frame, std::move(scene),
                                          response, world.calibratedView(), data,
-                                         site ? site->folder : fs::path{}, failure, changed);
-            if (changed && !data.fields.empty()) {
+                                         site ? site->folder : fs::path{}, failure, changed, world.additionalView());
+            if (changed) {
                 if ((trial.batch || manual) && latest.captured) {
                     auto reason = now - latest.captured > 150000 || latest.paused ? "STALE_TELEMETRY" :
                         trial.batch ? trial.check(latest, true) : TrialPlan::rig(latest);
                     log.record("trial.preflight", reason ? reason : "", 0, {}, {{}, latest.sim, recordingId},
                                ControlData{0, 0, {}, latest});
                 }
-                log.record("observation", "", attempt, {}, std::move(data));
+                if (!data.fields.empty()) log.record("observation", "", attempt, {}, std::move(data));
             }
         }
     } catch (...) {

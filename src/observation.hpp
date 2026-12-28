@@ -108,6 +108,7 @@ class Observer {
     Profile profile;
     Id lastFrame{}, changed{};
     std::optional<unsigned> previousView;
+    std::array<cv::Mat, 2> groundMasks;
     cv::Mat previous;
 
     std::optional<Marker> armed;
@@ -153,11 +154,15 @@ class Observer {
         if (matches(f.image, profile.skip)) result.prompt = "skip";
         else if (matches(f.image, profile.detach)) result.prompt = "detach";
         else if (matches(f.image, profile.acceptance)) result.prompt = "acceptance";
-        auto image = parking_arcs::normalized(f.image);
-        if (!image.empty()) result.arcs = parking_arcs::detect(image, result.view == 2);
-        auto reason = locate(f.image, result);
-        const auto& t = result.sample;
-        if (!result.arcs || !matchesJob(t, "lyon", "tradeaux")) return reason;
+        const bool lyon = matchesJob(result.sample, "lyon", "tradeaux");
+        const auto& ground = groundMasks[result.view - 1];
+        cv::Mat masked;
+        if (lyon && ground.size() == f.image.size()) f.image.copyTo(masked, ground);
+        const auto& pixels = masked.empty() ? f.image : masked;
+        auto image = parking_arcs::normalized(pixels);
+        if (!image.empty()) result.arcs = parking_arcs::detect(image, result.view == 2 && masked.empty());
+        auto reason = locate(pixels, result);
+        if (!result.arcs || !lyon) return reason;
         // A single complete set of arcs supplies the outline for projection.
         // Never infer the missing end from the map or a different view.
         if (result.arcs->verdict().status != "complete" || result.candidates) {
@@ -174,7 +179,8 @@ class Observer {
         return "marker";
     }
 public:
-    explicit Observer(Origin o, Profile p = {}) : origin(o), profile(std::move(p)) {}
+    explicit Observer(Origin o, Profile p = {}, std::array<cv::Mat, 2> masks = {})
+        : origin(o), profile(std::move(p)), groundMasks(std::move(masks)) {}
     const std::deque<Telemetry>& recentSamples() const { return history; }
     void push(Telemetry t) {
         if (!history.empty()) {

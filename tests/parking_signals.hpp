@@ -25,6 +25,7 @@ public:
 struct ParkingSignals {
     DWORD game;
     ImageSignal allowed{game, L"allowed"};
+    ImageSignal lyon{game, L"lyon"};
     ImageSignal alternateView{game, L"alternate-view"};
     ImageSignal blind{game, L"blind"};
     ImageSignal blocked{game, L"blocked"};

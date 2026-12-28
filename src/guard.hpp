@@ -1,4 +1,5 @@
 #pragma once
+#include "compatibility.hpp"
 #include "trial.hpp"
 #include <cmath>
 #include <numbers>
@@ -10,6 +11,9 @@ class Guard {
     Id attemptId{}, grant{};
     bool parkingMode{};
     double foldLimit{};
+    RigGeometry parkingGeometry{};
+    ParkingProfile approvedProfile{};
+    RearAxleAuthorization rearAxle{};
     Id firstMotion{}, firstAcceptance{}, acceptedJob{};
     bool held{};
     unsigned originalBrakes{};
@@ -21,9 +25,12 @@ class Guard {
     Command current{};
     Output last{};
     Id applied{}, sampled{};
+    PlanTrace appliedTrace{};
     enum class Batch { idle, pending, interrupted } batch{};
     struct Cleared {
         Id attempt{}, authorization{}, seq{}, at{};
+        PlanTrace trace{};
+        Id axleModel{};
     } cleared;
     Id mismatch{};
     static bool matches(float request, double value) {
@@ -116,6 +123,40 @@ class Guard {
         const double turns = std::remainder(t.truck.turns - t.trailer.turns, 1.);
         return !(std::abs(turns) * 2 * std::numbers::pi < foldLimit);
     }
+    static const char* axleSamples(const Telemetry& t) {
+        if ((t.angles.subscribed & 48) != 48) return "WHEEL_UNSUBSCRIBED";
+        if (!t.angles.measured(4) || !t.angles.measured(5)) return "WHEEL_MISSING";
+        return nullptr;
+    }
+    static const char* parkingCandidate(const Telemetry& t) {
+        const auto& g = t.geometry;
+        if (g.axleType() != AxleType::steerable) return g.trailerFailure();
+        // ADR 0012 defines the only steerable candidate that may wait under
+        // brake. The exact supported build and load still require backend READY.
+        constexpr AxleLayout lyon{-5.065781, {1.541647, 2.857392, 4.622883}, .82};
+        if (!matchesJob(t, "lyon", "tradeaux") || !matchesRig(g, "vehicle.volvo.fh_2024", "vehicle.scs.box") ||
+            !t.rearKnown || !g.build.front() || !(g.cargoKg >= 0 && std::isfinite(g.cargoKg)) ||
+            !(std::abs(g.wheelbase - 3.824060) < lyon.tolerance && std::abs(g.hitch - .460763) < lyon.tolerance) ||
+            !lyon.matches(g)) return "STEERABLE_TRAILER";
+        return axleSamples(t);
+    }
+    static const char* withinRearAxle(const Telemetry& t, const RearAxleAuthorization& profile) {
+        if (const auto reason = axleSamples(t)) return reason;
+        const double left = t.angles.radians[4];
+        const double right = t.angles.radians[5];
+        if (std::max(std::abs(left), std::abs(right)) > profile.maxAngle ||
+            std::abs(left - right) > 2 * profile.tolerance) return "REAR_AXLE_LIMIT";
+        return nullptr;
+    }
+    static const char* calibratedAxle(const Telemetry& t, const RearAxleAuthorization& profile) {
+        if (t.geometry.axleType() != AxleType::steerable)
+            return profile.version ? "INVALID_PROFILE" : nullptr;
+        if (!profile.version || !profile.layout.valid() || !profile.layout.matches(t.geometry) ||
+            !validRearAxleAngleLimits(profile.maxAngle, profile.tolerance) ||
+            profile.build != t.geometry.build ||
+            !(std::isfinite(profile.maxCargoKg) && t.geometry.cargoKg <= profile.maxCargoKg)) return "INVALID_PROFILE";
+        return withinRearAxle(t, profile);
+    }
     const char* hazard(Id now, Id instance, const Telemetry& t, bool focused) const {
         if (!focused) return "FOCUS_LOST";
         if (!ready(now, t)) return "STALE_TELEMETRY";
@@ -129,13 +170,20 @@ class Guard {
         }
         if (parkingMode) {
             if (rigFailure(t)) return "UNCONFIRMED";
-            if (auto reason = t.geometry.trailerFailure()) return reason;
+            if (t.geometry != parkingGeometry) {
+                if (auto reason = parkingCandidate(t)) return reason;
+                return "WRONG_RIG";
+            }
+            if (t.geometry.axleType() == AxleType::steerable) {
+                if (!matchesJob(t, "lyon", "tradeaux")) return "JOB_CHANGED";
+                if (const auto reason = grant ? withinRearAxle(t, rearAxle) : axleSamples(t)) return reason;
+            }
             if (grant && folding(t)) return "FOLD_LIMIT";
         }
         if (std::abs(t.speedMps) > 5.0 / 3.6) return "OVERSPEED";
         if (t.engineGear * t.speedMps < 0 && !stopped(t)) return "WRONG_DIRECTION";
-        if (shifting && now - shifting >= 2000000) return "SHIFT_FAILED";
-        if (unparking && now - unparking >= 2000000) return "PARK_FAILED";
+        if (shifting && now - shifting >= Command::shiftTimeoutUs) return "SHIFT_FAILED";
+        if (unparking && now - unparking >= Command::unparkTimeoutUs) return "PARK_FAILED";
         return nullptr;
     }
     Output protect(Id now, const Telemetry& t, auto& report) {
@@ -205,6 +253,7 @@ class Guard {
             phase == Phase::ready || (phase == Phase::rejected && !code.empty()));
         if (c.stop) return hold && (phase == Phase::accepted || (phase == Phase::incomplete && !code.empty()));
         if (firstAcceptance) return false;
+        if (phase == Phase::switching) return hold && c.status.requestedView != 0;
         if (phase == Phase::resuming) {
             const auto round = c.status.resumeRound;
             return hold && round >= grant && round <= c.issued && (round == notice.round || round > lastRound);
@@ -222,6 +271,8 @@ class Guard {
             (!c.stop && c.direction != 1 && c.direction != -1 &&
                 !(c.direction == 0 && c.brake == 1 && !c.steer))) return "INVALID_COMMAND";
         if (parkingMode && !validPhase(c)) return "INVALID_COMMAND";
+        if (parkingMode && grant && (c.status.rearAxle != rearAxle || c.status.parkingProfile != approvedProfile))
+            return "INVALID_PROFILE";
         if (trial && (std::abs(c.steer) > float(trial->steering) || c.throttle > .2f ||
             c.status.reason.back() || (c.stop && (c.throttle || c.steer || c.direction || c.brake != 1))))
             return "INVALID_COMMAND";
@@ -250,7 +301,7 @@ class Guard {
         report("attempt.finished", reason);
         bool down = held;
         Id locked = acceptedJob;
-        Cleared pending{attemptId, grant, applied, now};
+        Cleared pending{attemptId, grant, applied, now, appliedTrace, rearAxle.version};
         *this = {};
         acceptedJob = locked;
         held = down;
@@ -311,8 +362,9 @@ public:
         if (!attemptId || (output == last && seq == applied)) return;
         last = output;
         applied = seq;
+        appliedTrace = seq ? current.status.trace : PlanTrace{};
         sampled = t.captured;
-        emit(ControlEvent{"input.applied", "", attemptId, grant, applied, last});
+        emit(ControlEvent{"input.applied", "", attemptId, grant, applied, last, appliedTrace, rearAxle.version});
     }
 
     // Simulations consume all driving inputs at once.
@@ -328,17 +380,19 @@ public:
                       auto emit, bool parkingRequested, bool displayReady, Id visibleRound) {
         bool pressed = !std::exchange(held, keys.start) && keys.start;
         auto reject = [&](const char* reason) {
-            if (command.seq) emit(ControlEvent{"input.rejected", reason, attemptId, command.authorization, command.seq});
+            if (command.seq) emit(ControlEvent{"input.rejected", reason, attemptId, command.authorization,
+                                               command.seq, {}, command.status.trace, rearAxle.version});
         };
         if (!attemptId) reject("INVALID_COMMAND");
         if (cleared.at && t.captured >= cleared.at && ready(now, t)) {
             auto reason = !keys.driving && !keys.brakes && std::abs(t.steer) <= .05 &&
                 std::abs(t.accelerator) <= .05 && std::abs(t.serviceBrake) <= .05 ? "" : "UNCONFIRMED";
-            emit(ControlEvent{"input.feedback", reason, cleared.attempt, cleared.authorization, cleared.seq});
+            emit(ControlEvent{"input.feedback", reason, cleared.attempt, cleared.authorization, cleared.seq,
+                              {}, cleared.trace, cleared.axleModel});
             cleared = {};
         }
         auto report = [&](const char* event, const char* reason = "", Output out = {}) {
-            emit(ControlEvent{event, reason, attemptId, grant, current.seq, out});
+            emit(ControlEvent{event, reason, attemptId, grant, current.seq, out, current.status.trace, rearAxle.version});
         };
         if (attemptId && batch == Batch::pending) {
             batch = Batch::interrupted;
@@ -347,7 +401,7 @@ public:
         if (batch == Batch::idle) batch = Batch::pending;
         if (attemptId) {
             if (sampled && t.captured > sampled) {
-                emit(ControlEvent{"input.feedback", "", attemptId, grant, applied, last});
+                emit(ControlEvent{"input.feedback", "", attemptId, grant, applied, last, appliedTrace, rearAxle.version});
                 sampled = 0;
             }
             if (auto reason = takeover(keys, originalBrakes)) {
@@ -395,8 +449,14 @@ public:
                         const auto& status = current.status;
                         if (!(status.reserve > 0 && status.reserve < status.hard && status.hard < 1.57))
                             return refuse("INVALID_PROFILE");
+                        if (auto reason = calibratedAxle(t, status.rearAxle)) return refuse(reason);
+                        const auto* approved = approvedParking(t, status.parkingProfile, status.rearAxle.version);
+                        if (!approved) return refuse("UNSUPPORTED");
+                        if (!approved->permits(status)) return refuse("INVALID_PROFILE");
                         foldLimit = status.hard - status.reserve;
                         if (folding(t)) return refuse("FOLD_LIMIT");
+                        rearAxle = status.rearAxle;
+                        approvedProfile = status.parkingProfile;
                         grant = attemptId;
                         report("authorization.granted");
                         brakeVerified = !originalBrakes && t.captured >= released && current.issued >= released;
@@ -435,7 +495,7 @@ public:
                 else if (!parkingMode) revoke("TEST_STOP", report);
                 else if (current.status.phase == Phase::accepted) {
                     const auto sample = current.status.firstAcceptance;
-                    if (sample <= firstMotion || sample > current.issued || sample > t.captured ||
+                    if (!firstMotion || sample <= firstMotion || sample > current.issued || sample > t.captured ||
                         (firstAcceptance && sample != firstAcceptance)) revoke("UNCONFIRMED", report);
                     else firstAcceptance = sample;
                 } else revoke(current.status.reason.data(), report);
@@ -471,7 +531,7 @@ public:
         }
         else if (parkingRequested) {
             refusal = rigFailure(t);
-            if (!refusal) refusal = t.geometry.trailerFailure();
+            if (!refusal) refusal = parkingCandidate(t);
         }
         if (refusal) {
             report("attempt.finished", parkingRequested || trial ? refusal : "NOT_READY");
@@ -479,6 +539,7 @@ public:
             return {};
         }
         parkingMode = parkingRequested;
+        if (parkingMode) parkingGeometry = t.geometry;
         peer = instance;
         epoch = t.epoch;
         job = t.job;

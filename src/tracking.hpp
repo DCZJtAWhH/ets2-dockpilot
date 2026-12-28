@@ -111,38 +111,77 @@ inline void gains(int direction, const Vehicle& v, std::vector<Knot>& path) {
 }
 }
 
-inline bool profile(Route& route, const Scene& scene, double ageSeconds) {
+inline bool profile(TravelSegment& segment, const Scene& scene, double ageSeconds, double& minimum,
+                    std::optional<SweepClearance>* conflict = nullptr) {
     const auto& v = scene.vehicle;
-    for (auto& segment : route.segments) {
-        auto& path = segment.knots;
-        if (path.size() < 2) return false;
-        path.back().speed = 0;
-        const double deceleration = std::min(.6, 1. / v.stopSeconds);
-        for (size_t i = path.size() - 1; i > 0; --i) {
-            auto& current = path[i - 1];
-            auto& next = path[i];
-            double ds = next.s - current.s;
-            if (!(ds > 0)) return false;
-            double remaining = path.back().s - current.s;
-            auto error = poseError(current.rig.trailer, scene.target);
-            bool docking = segment.direction < 0 && std::hypot(error.x, error.y) <= 1.8;
-            double cap = docking || remaining <= 1.8 || std::abs(current.rig.articulation) > .8 * v.recoverable
-                ? .24 : 1.2;
-            double change = std::abs(current.steer - next.steer);
-            if (change > 0) cap = std::min(cap, .8 * v.steerRate * ds / change);
-            double steer = .5 * (current.steer + next.steer);
-            // Reduce cruise speed for tight swept envelopes before propagating
-            // the braking constraint back from the next knot.
-            while (!sweep(scene, current.rig, segment.direction * ds, steer, cap, ageSeconds, route.stats.minimum)) {
-                if (cap <= v.creep) return false;
-                cap = std::max(v.creep, .5 * cap);
-            }
-            next.speed = std::min(next.speed, cap);
-            current.speed = std::min(cap, std::sqrt(next.speed * next.speed + 2 * deceleration * ds));
+    auto& path = segment.knots;
+    if (path.size() < 2) return false;
+    path.back().speed = 0;
+    const double deceleration = std::min(.6, 1. / v.stopSeconds);
+    for (size_t i = path.size() - 1; i > 0; --i) {
+        auto& current = path[i - 1];
+        auto& next = path[i];
+        double ds = next.s - current.s;
+        if (!(ds > 0)) return false;
+        double remaining = path.back().s - current.s;
+        auto error = poseError(current.rig.trailer, scene.target);
+        bool docking = segment.direction < 0 && std::hypot(error.x, error.y) <= 1.8;
+        double cap = docking || remaining <= 1.8 || std::abs(current.rig.articulation) > .8 * v.recoverable
+            ? .24 : 1.2;
+        double change = std::abs(current.steer - next.steer);
+        if (change > 0) cap = std::min(cap, .8 * v.steerRate * ds / change);
+        double steer = .5 * (current.steer + next.steer);
+        // Reduce cruise speed for tight swept envelopes before propagating
+        // the braking constraint back from the next knot.
+        while (!sweep(scene, current.rig, segment.direction * ds, steer, cap, ageSeconds, minimum, false, conflict)) {
+            if (cap <= v.creep) return false;
+            cap = std::max(v.creep, .5 * cap);
         }
-        tracking::gains(segment.direction, v, path);
+        next.speed = std::min(next.speed, cap);
+        current.speed = std::min(cap, std::sqrt(next.speed * next.speed + 2 * deceleration * ds));
     }
+    tracking::gains(segment.direction, v, path);
+    return true;
+}
+
+inline bool profile(Route& route, const Scene& scene, double ageSeconds) {
+    for (auto& segment : route.segments)
+        if (!profile(segment, scene, ageSeconds, route.stats.minimum)) return false;
     return !route.segments.empty();
+}
+
+inline double estimatedSegmentSeconds(const TravelSegment& leg, const Vehicle& v, int gear, double age) {
+    double seconds = v.stopSeconds + v.reactionDelay(age);
+    if (leg.direction * double(gear) <= 0)
+        seconds += double(Command::shiftTimeoutUs) / 1e6 * std::abs(double(gear) - leg.direction);
+    for (size_t i = 1; i < leg.knots.size(); ++i) {
+        const auto& a = leg.knots[i - 1];
+        const auto& b = leg.knots[i];
+        const auto speed = a.speed + b.speed;
+        if (!(speed > 0 && std::isfinite(speed))) return INFINITY;
+        seconds += 2 * (b.s - a.s) / speed;
+    }
+    return seconds;
+}
+
+inline bool hasAdjustmentSpace(const Scene& scene, const Knot& stop, double age) {
+    const auto& v = scene.vehicle;
+    if (!(std::abs(stop.rig.articulation) < v.recoverable)) return false;
+    // Prove room to make a meaningful crawl in at least one direction while
+    // retaining the verified wheel angle. The probe is never an action.
+    constexpr double step = .2;
+    constexpr unsigned checks = 9;
+    for (const int direction : {-1, 1}) {
+        Rig rig = stop.rig;
+        double minimum = INFINITY;
+        unsigned i{};
+        for (; i < checks; ++i) {
+            if (!sweep(scene, rig, direction * step, stop.steer, v.creep, age, minimum)) break;
+            rig = advanceRig(v, rig, direction * step, stop.steer);
+        }
+        if (i == checks && std::abs(rig.articulation) < v.recoverable) return true;
+    }
+    return false;
 }
 
 class Tracking {

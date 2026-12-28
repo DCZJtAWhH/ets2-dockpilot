@@ -1,5 +1,6 @@
 """One corpus for the offline tool and the native transport double."""
 import json
+import math
 import os
 import subprocess
 import sys
@@ -42,6 +43,25 @@ class PlanningProtocol(unittest.TestCase):
                                ("align", "stage"), ("blind", "more_views"), ("blocked", "hold")):
             with self.subTest(name=name):
                 self.check_reply(SAMPLES["replies"][name], expected)
+
+    def test_local_arrival_calibration_controls_serialization_and_endpoint_rejection(self):
+        limits = {"longitudinal_m": .12, "lateral_m": .09, "heading_rad": .03, "articulation_rad": .24}
+        request = dict(SAMPLES["request"], arrival=limits)
+        if self.native:
+            print(json.dumps({"request": "initial", "strict_arrival": True}), file=self.native.stdin, flush=True)
+            self.assertEqual(json.loads(self.native.stdout.readline()), request)
+
+        full = SAMPLES["replies"]["reverse"]
+        for field, value in (("x_m", .15), ("y_m", .13), ("heading_rad", .036), ("articulation_rad", .3)):
+            with self.subTest(field=field):
+                answer = dict(full, actions=[dict(full["actions"][0], **{field: value})])
+                raw = json.dumps(answer)
+                self.assertEqual(astra_plan.review(SAMPLES["request"], raw), "full")
+                self.assertEqual(astra_plan.review(request, raw), "ASTRA_ENDPOINT")
+                if self.native:
+                    print(json.dumps({"stream": completed(raw), "strict_arrival": True}),
+                          file=self.native.stdin, flush=True)
+                    self.assertEqual(self.native.stdout.readline().strip(), "ASTRA_ENDPOINT")
 
     def test_read_only_transport_can_only_omit_the_target_for_stopped_replies(self):
         for name, expected in (("blind", "more_views"), ("blocked", "hold")):
@@ -121,7 +141,7 @@ class PlanningProtocol(unittest.TestCase):
     def test_local_request_is_in_target_frame_and_includes_feedback(self):
         if not self.native:
             return
-        for mode in ("initial", "arrived", "rejected"):
+        for mode in ("initial", "arrived", "rejected", "unknown", "changed"):
             print(json.dumps({"request": mode}), file=self.native.stdin, flush=True)
             request = json.loads(self.native.stdout.readline())
             previous = request.pop("previous")
@@ -131,9 +151,95 @@ class PlanningProtocol(unittest.TestCase):
             elif mode == "arrived":
                 self.assertEqual(previous, {"result": "arrived", "actual": [8, 0, 0, .25],
                                             "expected": [8, 1, 0, .2]})
-            else:
+            elif mode == "rejected":
                 self.assertEqual(previous, {"result": "rejected", "action": 2,
                                             "reason": "BLOCKED", "conflict_m": [3, 5], "shortfall_m": .4})
+            elif mode == "unknown":
+                self.assertEqual(previous, {"result": "rejected", "action": 0, "reason": "PLAN_OBSERVATION",
+                                            "conflict_m": None, "shortfall_m": None,
+                                            "required_m": .8, "missing": ["rear_axle_angles"]})
+            else:
+                self.assertEqual(previous["failed_action"], ["reverse", 8, 1, 0, .2])
+                self.assertEqual(previous["space_change"], {"occupied_added": 2, "occupied_removed": 1,
+                                                            "unknown_added": 0, "unknown_removed": 3})
+
+    def test_rotated_sdk_origin_in_request_and_feedback(self):
+        if not self.native:
+            return
+        for mode in ("arrived", "rejected", "unknown"):
+            with self.subTest(mode=mode):
+                print(json.dumps({"request": mode, "sdk_offset": True}), file=self.native.stdin, flush=True)
+                request = json.loads(self.native.stdout.readline())
+                self.assertEqual(request["target"], [0, 0, 0])
+                self.assertEqual(request["truck"], [9, 1, .25])
+                self.assertEqual(request["trailer"], [7, 3, .643501109])
+                self.assertEqual(request["yard"], [-5, 0, 0, 45, 32])
+                self.assertEqual(request["obstacles"], [[-2, 5, 0, 2, 1]])
+                self.assertEqual(request["unknown"], [[2, -9, 0, 1, 1]])
+                self.assertEqual(request["limits"]["bodies"], [[False, 3, 0, 2, 1.25], [True, -3, 0, 6, 1.25]])
+                previous = request["previous"]
+                if mode == "arrived":
+                    self.assertEqual(previous["expected"], [3, 1, 0, .2])
+                    self.assertEqual(previous["actual"][:3], request["trailer"])
+                    self.assertAlmostEqual(previous["actual"][3], -.3935011088)
+                elif mode == "rejected":
+                    self.assertEqual(previous, {"result": "rejected", "action": 2, "reason": "BLOCKED",
+                                                "conflict_m": [-2, 5], "shortfall_m": .4})
+                else:
+                    self.assertEqual(previous, {"result": "rejected", "action": 0, "reason": "PLAN_OBSERVATION",
+                                                "conflict_m": None, "shortfall_m": None,
+                                                "required_m": .8, "missing": ["rear_axle_angles"]})
+
+    def test_rotated_sdk_origin_in_decoded_actions_and_protocol_limits(self):
+        if not self.native:
+            return
+        print(json.dumps({"request": "initial", "sdk_offset": True}), file=self.native.stdin, flush=True)
+        request = json.loads(self.native.stdout.readline())
+        align = SAMPLES["replies"]["align"]
+        reverse = SAMPLES["replies"]["reverse"]
+        cases = (
+            (align, "stage", [99, 46, math.pi / 2 + .1, -.2]),
+            (reverse, "full", [100, 35, math.pi / 2, 0]),
+            (dict(align, actions=[dict(align["actions"][0], x_m=42)]), "ASTRA_RANGE", None),
+            (dict(align, actions=[dict(align["actions"][0], x_m=-48)]), "stage",
+             [99, -13, math.pi / 2 + .1, -.2]),
+            # The protocol bounds the requested SDK pose. Validation separately
+            # bounds the solved axle pose against the local target.
+            (dict(reverse, actions=[dict(reverse["actions"][0], x_m=.17, y_m=-.21, heading_rad=.04)]),
+             "full", [100.21, 35.17, math.pi / 2 + .04, 0]),
+            (dict(reverse, actions=[dict(reverse["actions"][0], y_m=-.221)]), "ASTRA_ENDPOINT", None),
+        )
+        for reply, expected, world_stop in cases:
+            with self.subTest(actions=reply["actions"], expected=expected):
+                stream = completed(json.dumps(reply))
+                self.assertEqual(astra_plan.review_stream(request, stream), expected)
+                print(json.dumps({"stream": stream, "sdk_offset": True}), file=self.native.stdin, flush=True)
+                result = self.native.stdout.readline().strip()
+                if world_stop is None:
+                    self.assertEqual(result, expected)
+                else:
+                    decoded = json.loads(result)
+                    self.assertEqual(decoded["kind"], expected)
+                    self.assertEqual(len(decoded["pose"]), len(world_stop))
+                    for actual, value in zip(decoded["pose"], world_stop):
+                        self.assertAlmostEqual(actual, value)
+
+    def test_invalid_ground_masks_stop_before_transport(self):
+        if not self.native:
+            return
+        for mask in ("missing", "size", "channels", "image"):
+            with self.subTest(mask=mask):
+                print(json.dumps({"mask": mask}), file=self.native.stdin, flush=True)
+                self.assertEqual(self.native.stdout.readline().strip(), "ASTRA_INVALID")
+
+    def test_model_hazards_need_same_class_current_pixel_evidence(self):
+        if not self.native:
+            return
+        for hazards, expected in (("matching", "corroborated"), ("swapped", "unverified"),
+                                  ("fixed", "unverified"), ("intrusion", "unverified"), ("hole", "unverified")):
+            with self.subTest(hazards=hazards):
+                print(json.dumps({"hazards": hazards}), file=self.native.stdin, flush=True)
+                self.assertEqual(self.native.stdout.readline().strip(), expected)
 
     def test_ambiguous_or_nonfinite_action_is_rejected(self):
         raw = json.dumps(SAMPLES["replies"]["reverse"])

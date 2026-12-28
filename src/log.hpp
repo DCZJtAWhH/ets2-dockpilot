@@ -13,6 +13,7 @@
 
 namespace dp {
 using Write = std::function<bool(std::string_view)>;
+inline constexpr size_t astraDiagnosticActionLimit = 64;
 inline bool enabled(const wchar_t* name) {
     wchar_t flag[2]{};
     return GetEnvironmentVariableW(name, flag, 2) == 1 && flag[0] == '1';
@@ -37,8 +38,13 @@ struct ObservationData {
     std::string fields;
     std::optional<Id> simulation;
     Id recording{};
-    enum class Change { none, target, acceptance, lost, parked, blocked } change{};
+    enum class Change { none, target, acceptance, lost, parked, blocked, routeCheck } change{};
 };
+
+inline std::string planTraceFields(PlanTrace trace) {
+    if (!trace.round) return {};
+    return std::format(R"(,"astra_round":{},"observation_id":{})", trace.round, trace.observation);
+}
 
 struct ControlData {
     static constexpr size_t contextLimit = 24;
@@ -47,6 +53,8 @@ struct ControlData {
     Telemetry sample{};
     Command request{};
     bool detailed{true};
+    PlanTrace trace{};
+    Id axleModel{};
     std::string fields() const {
         auto value = [](bool known, auto v) { return known ? std::format("{}", v) : "null"; };
         const auto& t = sample;
@@ -59,24 +67,35 @@ struct ControlData {
                 value(request.status.requestedView, request.status.requestedView));
         if (request.status.firstAcceptance)
             result += std::format(R"(,"first_acceptance_us":{})", request.status.firstAcceptance);
-        if (!detailed || !t.captured) return result;
+        result += planTraceFields(request.status.trace.round ? request.status.trace : trace);
+        const auto model = request.status.rearAxle.version ? request.status.rearAxle.version : axleModel;
+        if (model) result += std::format(R"(,"axle_model":{})", model);
+        // Keep the control fields needed to verify Astra view transitions even
+        // when the rest of the telemetry sample is deferred to fault context.
+        const bool detailedSample = detailed && t.captured;
+        const bool viewEvidence = request.seq && (request.status.phase == Phase::switching ||
+            (request.status.trace.round && !request.direction && output.brake == 1 && output.throttle == 0));
+        if (request.seq && (detailedSample || viewEvidence)) {
+            result += std::format(R"(,"direction":{},"stop":{},"issued_us":{},"expires_us":{})",
+                request.direction, request.stop, request.issued, request.expires);
+        }
+        if (detailedSample || viewEvidence) {
+            result += std::format(R"(,"target_throttle":{},"target_brake":{})", output.throttle, output.brake);
+        }
+        if (!detailedSample) return result;
         result += std::format(R"(,"connected":{},"sample_epoch":{},"sample_job":{})",
                               value(t.has(coupling), !!t.connected), t.epoch, t.job);
-        if (t.angles.subscribed)
+        if (model || t.angles.subscribed)
             result += std::format(R"(,"wheel_subscribed":{},"wheel_valid":{},"left_rad":{},"right_rad":{})",
                 t.angles.subscribed, t.angles.valid, value(t.angles.measured(4), t.angles.radians[4]),
                 value(t.angles.measured(5), t.angles.radians[5]));
         result += std::format(
             R"(,"speed_mps":{},"gear":{})"
             R"(,"steering":{},"brake":{},"throttle":{},"parking_brake":{})"
-            R"(,"target_steering":{},"target_throttle":{},"target_brake":{},"up":{},"down":{},"park":{})",
+            R"(,"target_steering":{},"up":{},"down":{},"park":{})",
             value(t.has(speed), t.speedMps), value(t.has(gear), t.engineGear), value(t.has(steering), t.steer),
             value(t.has(brake), t.serviceBrake), value(t.has(throttle), t.accelerator),
-            value(t.has(parkingBrake), !!t.parked), output.steer, output.throttle, output.brake,
-            output.up, output.down, output.park);
-        if (request.seq)
-            result += std::format(R"(,"direction":{},"stop":{},"issued_us":{},"expires_us":{})",
-                request.direction, request.stop, request.issued, request.expires);
+            value(t.has(parkingBrake), !!t.parked), output.steer, output.up, output.down, output.park);
         return result;
     }
 };
@@ -91,7 +110,8 @@ struct Row {
     ObservationData observation{};
     bool control{};
     bool accepted{}, parked{}, promptConflict{}, clear{}, moving{};
-    Id authorization{}, captured{}, frame{};
+    Id authorization{}, captured{}, frame{}, observationId{}, view{}, requestedView{}, issued{};
+    bool requestedViewTransition{}, commandHold{}, heldBrake{}, promptFree{};
     std::optional<Id> reportedAcceptance{};
     bool invalidAcceptance{}, invalidManeuverIdentity{};
     struct Target {
@@ -100,7 +120,8 @@ struct Row {
     } target;
     static bool isWarning(std::string_view code) {
         return !code.empty() && code != "COMPLETED" && code != "ALIGNED" &&
-               code != "RESUMING" && code != "SUPERSEDED" && code != "REVOKED";
+               code != "RESUMING" && code != "STAGE_REACHED" && code != "ACTION_STOPPED" &&
+               code != "SUPERSEDED" && code != "REVOKED";
     }
     bool warning() const { return isWarning(reason); }
     static bool isManeuverEvidence(std::string_view name) {
@@ -124,7 +145,7 @@ struct Row {
             utc, mono, observation.simulation ? std::to_string(*observation.simulation) : "null",
             attempt ? std::to_string(attempt) : "null", observation.recording ? std::to_string(observation.recording) : "null",
             warning() ? "warning" : "info",
-            event, maneuverEvidence() ? "M5" : control ? "M3" : m2 ? "M2" : "M1",
+            event, event.starts_with("astra.") ? "M6" : maneuverEvidence() ? "M5" : control ? "M3" : m2 ? "M2" : "M1",
             reason, dropped, peak, failures, connection.fields(), observation.fields);
     }
 };
@@ -223,6 +244,9 @@ class Log {
         auto kind = priority(event, reason, change, control);
         if (kind == Priority::sample || (kind == Priority::fault && queue.size() >= 120) ||
             (kind != Priority::terminal && queue.size() >= 126)) return false;
+        // A route diagnostic cites the specific observation rather than any
+        // earlier observation of the same kind from this attempt.
+        if (change == ObservationData::Change::routeCheck) return true;
         for (size_t i = sampleLimit; i < queue.size(); ++i) {
             const auto& prior = queue[i];
             if (prior.attempt == attempt && event == prior.name && reason == prior.reason &&
@@ -253,8 +277,9 @@ class Log {
         std::string_view event = item.name;
         if (event == "authorization.granted") nextDetail = {};
         const bool revoked = event == "authorization.revoked";
-        const bool blocked = event == "observation" && item.observation.change == ObservationData::Change::blocked;
-        const bool fault = (revoked || blocked || event == "control.request" || Row::isManeuverEvidence(event)) &&
+        const bool blocked = event == "observation" && item.reason == "BLOCKED";
+        const bool fault = (revoked || blocked || event == "control.request" || event.starts_with("astra.") ||
+                            Row::isManeuverEvidence(event)) &&
                            Row::isWarning(item.reason) && item.reason != "TEST_STOP";
         if (revoked || fault) protectionUntil = item.mono + 2000000;
         if (fault) attachContext(item);
@@ -336,7 +361,7 @@ public:
     }
 
     // Only stable event names and reason codes from the runtime enter the log.
-    void record(const char* name, const char* reason = "", Id attempt = 0, Connection connection = {},
+    bool record(const char* name, const char* reason = "", Id attempt = 0, Connection connection = {},
                 ObservationData observation = {}, std::optional<ControlData> control = {}) {
         std::lock_guard lock(mutex);
         ++seq;
@@ -344,12 +369,13 @@ public:
         const bool reserved = queue.size() >= sampleLimit;
         if (reserved && !reserve(event, reason, attempt, observation.change, control)) {
             ++dropped;
-            return;
+            return false;
         }
         queue.push_back({name, reason, seq, attempt, connection, std::move(observation), control, reserved});
         GetSystemTime(&queue.back().utc);
         peak = std::max<Id>(peak, queue.size());
         changed.notify_one();
+        return true;
     }
 };
 }

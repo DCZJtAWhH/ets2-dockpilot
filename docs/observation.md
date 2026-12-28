@@ -40,7 +40,7 @@ AxleProbe #4 trailer.0 result=steerable count=6 hookZ=-5.06578 expected=0x3F pos
 | `trailer_mean_z_m`、`trailer_hook_z_m`、`trailer_span_m` | 约 3.00731、−5.06578、8.07309。缺轮位时均值为空，缺均值或连接点时距离为空。 |
 | `axle_z_m`、`drawbar_m` | 本例均为 `null`。只有满足固定轴模型条件时才写入。 |
 
-空配置和摘挂均清除旧挂车数据，原因分别为 `empty` 和 `detached`。未收到配置为 `no_config`，旧样本为 `legacy`。缺轮数、轮位、转向标志或连接点时，可检查 `missing_count`、`missing_position`、`missing_steer`、`missing_hook` 及各掩码。可转向挂车以 `STEERABLE_TRAILER` 拒启，轴型未知以 `UNKNOWN_TRAILER_AXLES` 拒启，固定轴几何不完整或无效以 `INVALID_TRAILER_GEOMETRY` 拒启。
+空配置和摘挂均清除旧挂车数据，原因分别为 `empty` 和 `detached`。未收到配置为 `no_config`，旧样本为 `legacy`。缺轮数、轮位、转向标志或连接点时，可检查 `missing_count`、`missing_position`、`missing_steer`、`missing_hook` 及各掩码。首期末轴可转向车组按[标定与保护约定](adr/0012-lyon-tradeaux-steerable-trailer.md)核验。其它可转向布局以 `STEERABLE_TRAILER` 拒启，轴型未知以 `UNKNOWN_TRAILER_AXLES` 拒启，固定轴几何不完整或无效以 `INVALID_TRAILER_GEOMETRY` 拒启。
 
 ## 录制一次尝试
 

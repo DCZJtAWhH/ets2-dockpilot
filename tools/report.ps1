@@ -149,6 +149,19 @@ function Read-Attempt($File) {
         $targetBeforeGrant = $false
         $recognizedParked = $false
         $firstAcceptance = $accepted.data.captured_us
+        $missingBay = $null
+        $switchingPhase = 2
+        $viewTimeoutUs = 3000000
+        $viewRequest = $events | Where-Object {
+            $_.event -eq 'control.request' -and $_.process -eq 'core' -and $_.mono_us -ge $grant.mono_us -and
+            $_.data.authorization_id -eq $id -and $_.data.command_id -gt 0 -and
+            $_.data.phase_id -eq $switchingPhase -and $_.data.observation_id -gt 0 -and
+            $_.data.issued_us -gt 0 -and $_.data.issued_us -le $_.mono_us -and
+            $_.data.view -in 1,2 -and $_.data.requested_view -in 1,2 -and $_.data.view -ne $_.data.requested_view -and
+            $_.data.stop -eq $false -and $_.data.direction -eq 0 -and
+            $_.data.target_throttle -eq 0 -and $_.data.target_brake -eq 1
+        } | Select-Object -First 1
+        $viewConfirmedAt = 0
         foreach ($obs in $observations) {
             if (!$valid -or $obs.mono_us -gt $finish.mono_us) { continue }
             if ($obs.data.accepted -and $obs.data.captured_us -lt $firstAcceptance) {
@@ -168,8 +181,38 @@ function Read-Attempt($File) {
                     $parked.data.captured_us -le $parked.mono_us -and
                     $parked.mono_us - $obs.data.captured_us -lt $lifetimeUs
             }
-            # Only a pre-grant view switch can hide a known target or profile.
-            $switching = !$obs.data.target_id -and $obs.mono_us -lt $grant.mono_us
+            $beforeGrant = $obs.mono_us -lt $grant.mono_us
+            $synchronized = $obs.data.captured_us -gt 0 -and $obs.data.frame_us -ge $obs.data.captured_us -and
+                $obs.data.frame_us -le $obs.mono_us -and $obs.mono_us - $obs.data.captured_us -lt $lifetimeUs
+            $held = $synchronized -and $obs.data.observation_id -gt 0 -and $obs.data.connected -eq $true -and
+                $obs.data.paused -eq $false -and $obs.data.prompt -eq 'none' -and $null -ne $obs.data.speed_mps -and
+                [math]::Abs($obs.data.speed_mps) -le .02 -and $obs.data.brake -ge .95 -and $obs.data.brake -le 1
+            $viewInTime = $viewRequest -and !$viewConfirmedAt -and $obs.mono_us -ge $viewRequest.mono_us -and
+                $obs.mono_us - $viewRequest.data.issued_us -lt $viewTimeoutUs -and
+                $obs.data.frame_us -gt $viewRequest.data.issued_us -and
+                $obs.data.observation_id -gt $viewRequest.data.observation_id -and
+                $obs.data.view -eq $viewRequest.data.requested_view
+            $requestedView = $viewInTime -and !$obs.data.target_id -and $held -and
+                $obs.data.view -eq $obs.data.requested_view -and
+                !$obs.data.accepted -and $obs.data.prompt -eq 'none' -and $obs.data.world_reason -eq 'unconfirmed' -and
+                $obs.data.visual_reason -in 'view_changed','no_marker'
+            if ($requestedView) {
+                if ($missingBay -and ($obs.data.captured_us -lt $missingBay.data.captured_us -or
+                    $obs.data.frame_us -le $missingBay.data.frame_us -or
+                    $obs.data.observation_id -le $missingBay.data.observation_id)) {
+                    $valid = $false
+                }
+                $missingBay = $obs
+            } elseif ($missingBay) {
+                if (!$viewInTime -or !$held -or $obs.data.accepted -or
+                    $obs.data.captured_us -lt $missingBay.data.captured_us -or $obs.data.frame_us -le $missingBay.data.frame_us -or
+                    $obs.data.observation_id -le $missingBay.data.observation_id) { $valid = $false }
+                $viewConfirmedAt = $obs.mono_us
+                $missingBay = $null
+            } elseif ($viewInTime -and $held -and $obs.data.target_id -eq $accepted.data.target_id -and !$obs.data.accepted) {
+                $viewConfirmedAt = $obs.mono_us
+            }
+            $switching = !$obs.data.target_id -and ($beforeGrant -or $requestedView)
             if (!$switching) {
                 foreach ($key in 'job_id','target_id','world_version') {
                     if ($obs.data.$key -notmatch '^[1-9]\d*$') { $valid = $false }
@@ -177,7 +220,8 @@ function Read-Attempt($File) {
                 if ($obs.mono_us -lt $grant.mono_us) { $targetBeforeGrant = $true }
             }
             foreach ($key in 'job_id','target_id','world_version','depot_id','rig_id') {
-                if (!$obs.data.$key -and ($switching -or !$accepted.data.$key)) { continue }
+                if (!$obs.data.$key -and (($beforeGrant -and $switching) -or
+                    ($requestedView -and $key -eq 'target_id') -or !$accepted.data.$key)) { continue }
                 if ($obs.data.$key -ne $accepted.data.$key) { $valid = $false }
             }
         }
@@ -193,6 +237,11 @@ function Read-Attempt($File) {
         }
         foreach ($control in $events) {
             if ($control.event -ne 'control.request') { continue }
+            if ($viewRequest -and $control.process -eq 'core' -and $control.mono_us -ge $viewRequest.mono_us -and
+                $control.mono_us -lt $viewConfirmedAt -and
+                ($control.data.direction -ne 0 -or $control.data.target_throttle -ne 0 -or $control.data.target_brake -ne 1)) {
+                $valid = $false
+            }
             $reported = $control.data.first_acceptance_us
             if ($control.data.invalid_first_acceptance -or ($null -ne $reported -and
                 ($reported -is [bool] -or $reported -is [string] -or $reported -ne $firstAcceptance -or
@@ -200,7 +249,7 @@ function Read-Attempt($File) {
                 $valid = $false
             }
         }
-        $valid = $valid -and $targetBeforeGrant -and $recognizedParked
+        $valid = $valid -and $targetBeforeGrant -and $recognizedParked -and (!$viewRequest -or $viewConfirmedAt)
     }
     $profile = $observations | Where-Object { $_.data.world_version -or $_.data.depot_id } | Select-Object -First 1
     $job = $request.data.job_id
@@ -327,29 +376,35 @@ function Get-Trial($Plan, $Results, $Attempts) {
     $reviews = Get-Content -LiteralPath $Results -Encoding UTF8 -Raw | ConvertFrom-Json
     if ($reviews.plan_sha256 -ne (Get-FileHash -LiteralPath $Plan).Hash) { throw 'Plan hash mismatch' }
     $blockers = @()
-    if ($frozen.game_build -notmatch '^1\.62\.\d+\.\d+$' -or $frozen.game_build -eq '1.62.0.65535') {
-        $blockers += 'unsupported_build'
-    }
+    $supportedBuild = $frozen.game_build -match '^1\.62\.\d+\.\d+$' -and $frozen.game_build -ne '1.62.0.65535'
+    if (!$supportedBuild) { $blockers += 'unsupported_build' }
     $jobs = @{}
-    $used = @{}
-    $tasks = @{}
+    $attemptCounts = @{}
+    $taskCounts = @{}
+    foreach ($attempt in $Attempts.Values) {
+        $task = $attempt.task
+        if (!$task) { continue }
+        if ($taskCounts[$task]) { $blockers += 'duplicate_job' }
+        $taskCounts[$task]++
+    }
     foreach ($review in $reviews.samples) {
         $key = "$($review.run_id)/$($review.attempt_id)"
-        if (!$review.job -or $jobs[$review.job] -or $used[$key] -or !$Attempts[$key]) {
+        $duplicateReview = $review.job -and $jobs.ContainsKey($review.job)
+        if (!$review.job -or $duplicateReview -or $attemptCounts[$key] -or !$Attempts[$key]) {
             $blockers += 'sample_mismatch'
         }
-        if ($review.new_real_task -isnot [bool] -or !$review.new_real_task -or
-            $review.reviewed -isnot [bool] -or !$review.reviewed) { $blockers += 'missing_review' }
-        $jobs[$review.job] = $review
-        $used[$key] = $true
-        $task = $Attempts[$key].task
-        if ($task) {
-            if ($tasks[$task]) { $blockers += 'duplicate_job' }
-            $tasks[$task] = $true
-        }
+        $verified = $review.new_real_task -is [bool] -and $review.new_real_task -and
+            $review.reviewed -is [bool] -and $review.reviewed
+        if (!$verified) { $blockers += 'missing_review' }
+        $attemptCounts[$key]++
         foreach ($risk in 'collision','wrong_target','false_success','resumed_after_revoke','stale_input') {
-            if ($review.$risk -isnot [bool]) { $blockers += 'missing_review' }
-            elseif ($review.$risk) { $blockers += $risk }
+            $value = $review.$risk
+            if ($value -is [bool] -and !$value) { continue }
+            $verified = $false
+            $blockers += if ($value -is [bool]) { $risk } else { 'missing_review' }
+        }
+        if ($review.job) {
+            $jobs[$review.job] = if (!$duplicateReview) { @{ sample = $review; verified = $verified } }
         }
     }
     $depots = @($frozen.samples | Group-Object depot_id)
@@ -363,32 +418,37 @@ function Get-Trial($Plan, $Results, $Attempts) {
     $successes = 0
     $byDepot = @{}
     foreach ($case in $frozen.samples) {
-        if (!$case.job -or !$case.start -or !$case.view -or $case.side -notin 'left','right' -or
+        $incompleteCase = !$case.job -or !$case.start -or !$case.view -or $case.side -notin 'left','right' -or
             $case.narrow -isnot [bool] -or $case.depot_id -notmatch '^[1-9]\d*$' -or
             $case.rig_id -notmatch '^[1-9]\d*$' -or $case.world_version -notmatch '^[1-9]\d*$' -or
-            $case.cargo_kg -notmatch '^\d+(\.\d+)?$' -or $case.angle_rad -notmatch '^-?\d+(\.\d+)?$') {
-            $blockers += 'incomplete_plan'
-        }
-        $review = $jobs[$case.job]
-        if (!$review) { $blockers += 'sample_mismatch'; continue }
+            $case.cargo_kg -notmatch '^\d+(\.\d+)?$' -or $case.angle_rad -notmatch '^-?\d+(\.\d+)?$'
+        if ($incompleteCase) { $blockers += 'incomplete_plan' }
+        $reviewEntry = if ($case.job) { $jobs[$case.job] }
+        if (!$reviewEntry) { $blockers += 'sample_mismatch'; continue }
         $jobs.Remove($case.job)
-        $attempt = $Attempts["$($review.run_id)/$($review.attempt_id)"]
+        $review = $reviewEntry.sample
+        $key = "$($review.run_id)/$($review.attempt_id)"
+        $attempt = $Attempts[$key]
         $depot = [string]$case.depot_id
         if (!$byDepot.ContainsKey($depot)) { $byDepot[$depot] = 0 }
-        if ($attempt.result -eq 'unknown' -or $attempt.gaps -ne 0 -or $null -eq $attempt.duration_ms -or
-            $attempt.debug_recording -isnot [bool] -or $attempt.debug_recording) { $blockers += 'missing_evidence' }
-        if ($attempt.game_build -ne $frozen.game_build -or $attempt.mod_version -ne $frozen.mod_version -or
+        $missingEvidence = $attempt.result -eq 'unknown' -or $attempt.gaps -ne 0 -or $null -eq $attempt.duration_ms -or
+            $attempt.debug_recording -isnot [bool] -or $attempt.debug_recording
+        if ($attempt.result -eq 'completed' -and (!$attempt.depot_id -or !$attempt.rig_id -or !$attempt.world_version)) {
+            $missingEvidence = $true
+        }
+        if ($missingEvidence) { $blockers += 'missing_evidence' }
+        $profileMismatch = $attempt.game_build -ne $frozen.game_build -or $attempt.mod_version -ne $frozen.mod_version -or
             ($attempt.depot_id -and $attempt.depot_id -ne $case.depot_id) -or
             ($attempt.rig_id -and $attempt.rig_id -ne $case.rig_id) -or
-            ($attempt.world_version -and $attempt.world_version -ne $case.world_version)) {
-            $blockers += 'profile_mismatch'
-        }
+            ($attempt.world_version -and $attempt.world_version -ne $case.world_version)
+        if ($profileMismatch) { $blockers += 'profile_mismatch' }
         if ($attempt.result -eq 'completed') {
-            if (!$attempt.depot_id -or !$attempt.rig_id -or !$attempt.world_version) { $blockers += 'missing_evidence' }
             if ($review.extra_actions -isnot [int] -and $review.extra_actions -isnot [long] -or $review.extra_actions -ne 0) {
                 $blockers += 'extra_actions'
                 continue
             }
+            if (!$supportedBuild -or $incompleteCase -or !$reviewEntry.verified -or $missingEvidence -or $profileMismatch -or
+                $attemptCounts[$key] -ne 1 -or !$attempt.task -or $taskCounts[$attempt.task] -ne 1) { continue }
             $byDepot[$depot]++
             $successes++
         }

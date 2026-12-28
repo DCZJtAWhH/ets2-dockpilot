@@ -136,8 +136,13 @@ inline bool matchesRig(const RigGeometry& g, std::string_view truck, std::string
     return !g.additionalTrailer && matchesCode(g.truck, truck) && matchesCode(g.trailer, trailer);
 }
 
+inline bool validRearAxleAngleLimits(double maximum, double agreement) {
+    return maximum > 0 && maximum < 1.57 && agreement > 0 && agreement <= maximum;
+}
+
 struct AxleLayout {
     double hookZ{}, wheelZ[3]{}, halfTrack{}, tolerance{.02};
+    bool operator==(const AxleLayout&) const = default;
 
     bool valid() const {
         return hookZ < wheelZ[0] && wheelZ[0] < wheelZ[1] && wheelZ[1] < wheelZ[2] &&
