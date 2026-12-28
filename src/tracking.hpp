@@ -150,10 +150,27 @@ inline bool profile(Route& route, const Scene& scene, double ageSeconds) {
     return !route.segments.empty();
 }
 
-inline double estimatedSegmentSeconds(const TravelSegment& leg, const Vehicle& v, int gear, double age) {
-    double seconds = v.stopSeconds + v.reactionDelay(age);
-    if (leg.direction * double(gear) <= 0)
-        seconds += double(Command::shiftTimeoutUs) / 1e6 * std::abs(double(gear) - leg.direction);
+class GearTiming {
+    int selected, engine;
+    bool separateDashboard;
+public:
+    explicit GearTiming(const Telemetry& t)
+        : selected(t.selectedGear()), engine(t.engineGear),
+          separateDashboard(t.dashboardSubscribed() && t.has(displayedGear)) {}
+
+    double shiftAndEngagementSeconds(int direction) {
+        double intervals = separateDashboard && direction * double(engine) <= 0 ? 1 : 0;
+        if (direction * double(selected) <= 0)
+            intervals += std::abs(double(selected) - direction);
+        selected = direction;
+        // Each action ends under service brake. The automatic can disengage before the next action.
+        engine = 0;
+        return intervals * double(Command::shiftTimeoutUs) / 1e6;
+    }
+};
+
+inline double estimatedSegmentSeconds(const TravelSegment& leg, const Vehicle& v, GearTiming& gear, double age) {
+    double seconds = v.stopSeconds + v.reactionDelay(age) + gear.shiftAndEngagementSeconds(leg.direction);
     for (size_t i = 1; i < leg.knots.size(); ++i) {
         const auto& a = leg.knots[i - 1];
         const auto& b = leg.knots[i];
@@ -162,13 +179,6 @@ inline double estimatedSegmentSeconds(const TravelSegment& leg, const Vehicle& v
         seconds += 2 * (b.s - a.s) / speed;
     }
     return seconds;
-}
-
-inline double estimatedEngagementSeconds(const Telemetry& t, int direction) {
-    // The requested dashboard gear can already be selected before the engine engages.
-    if (direction * double(t.selectedGear()) > 0 && direction * double(t.engineGear) <= 0)
-        return double(Command::shiftTimeoutUs) / 1e6;
-    return 0;
 }
 
 inline bool hasAdjustmentSpace(const Scene& scene, const Knot& stop, double age) {
