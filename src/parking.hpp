@@ -255,8 +255,12 @@ class ParkingSession {
         if (work.observationQueued && logRoute(work, "release", elapsedUs, rejected))
             logged.push_back({rejected.action, center});
     }
-    void logMeasuredStop(const Work& work, const Decision& decision, const astra::MeasuredStop& measured,
+    void logMeasuredStop(Work& work, const Decision& decision, const astra::MeasuredStop& measured,
                          const std::optional<astra::PlanRejection>& rejected) {
+        if (!work.evidence.fields.empty()) {
+            work.evidence.change = ObservationData::Change::routeCheck;
+            if (!recordObservation(work.attempt, work.evidence)) return;
+        }
         const auto actual = trailerSdkPose(work.scene, measured.actual.trailer);
         const auto [error, articulationError] = measured.error(actual);
         auto fields = roundFields(work, "stop") + std::format(
@@ -268,7 +272,10 @@ class ParkingSession {
             actual.x, actual.y, actual.angle, measured.actualArticulation(),
             error.x, error.y, error.angle, articulationError);
         if (rejected) fields += rejectedRouteFields(*rejected);
-        log.record("astra.route", decision.reason, work.attempt, {}, {std::move(fields), {}});
+        if (const auto& failed = decision.failedAction; failed && failed->observation != work.observation)
+            fields += std::format(R"(,"failed_action_observation":{})", failed->observation);
+        log.record("astra.route", decision.reason, work.attempt, {},
+                   {.fields = std::move(fields), .change = ObservationData::Change::routeCheck});
     }
     void changeView(Id frame, const Observation& obs, unsigned requested) {
         active.viewChange.emplace(Attempt::ViewChange{frame, obs.sample.job, obs.sample.epoch,
@@ -317,10 +324,14 @@ class ParkingSession {
                 if (evidence.change == ObservationData::Change::none)
                     evidence.change = ObservationData::Change::routeCheck;
                 observationQueued = recordObservation(active.id, evidence);
+            } else if (logNow && active.following && !evidence.fields.empty()) {
+                // Keep an ordinary observation that the queue dropped available
+                // to the worker in case it becomes evidence for a route stop.
+                if (log.record("observation", "", active.id, {}, evidence)) evidence = {};
             }
             active.controlled = t.captured;
             active.pending.emplace(Work{active.instance, active.id, seq, captured, t, std::move(scene), response,
-                                        logNow ? ObservationData{} : std::move(evidence), folder, obs,
+                                        logNow && !active.following ? ObservationData{} : std::exchange(evidence, {}), folder, obs,
                                         active.round, active.reading->observation, observationQueued});
             changed.notify_one();
             return;
@@ -564,13 +575,15 @@ class ParkingSession {
                 const auto& action = *decision.stopTarget;
                 const astra::MeasuredStop measured{action.trailer, action.articulation, work.scene.rig};
                 const bool alignedStop = std::string_view(decision.reason) == "ALIGNED";
-                if ((!decision.failedAction || decision.failedAction->observation == work.observation) &&
+                const bool current = active.observation == work.observation;
+                // Keep the original conflict and the measured stop used for replanning.
+                if ((!decision.failedAction || decision.failedAction->observation == work.observation ||
+                     (decision.replan && current)) &&
                     (!alignedStop || active.finalStopRound != work.round)) {
                     if (alignedStop) active.finalStopRound = work.round;
-                    recordObservation(work.attempt, work.evidence);
                     logMeasuredStop(work, decision, measured, rejected);
                 }
-                if (decision.replan && active.observation == work.observation) {
+                if (decision.replan && current) {
                     if (rejected) {
                         auto feedback = rejected->feedback();
                         feedback.reason = decision.reason;

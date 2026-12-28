@@ -19,9 +19,16 @@ struct Lyon {
     std::set<Id> observationLog;
     std::atomic<bool> recorded{}, chosen{}, leaked{}, unknownUsage{}, sourceSaved{}, rejectedRound{}, stoppedRound{};
     std::atomic<Id> blockedObservation{};
-    std::atomic<bool> measuredFirstStop{}, releaseObstructionObserved{};
+    std::atomic<Id> measuredFirstStop{}, failedActionObservation{};
+    std::atomic<double> measuredStopY{};
+    std::atomic<bool> releaseObstructionObserved{};
     std::atomic<unsigned> releaseObstructionLogs{};
+    std::atomic<bool> holdLogWrite{}, logHeld{}, resumeLog{};
     Log log{[this](std::string_view line) {
+        if (holdLogWrite.exchange(false)) {
+            logHeld = true;
+            eventually([&] { return resumeLog.load(); });
+        }
         if (line.find("private explanation") != line.npos || line.find("base64") != line.npos) leaked = true;
         if (line.find(R"("event":"observation")") != line.npos) {
             if (line.find(R"("axle_model":1)") != line.npos) sourceSaved = true;
@@ -62,8 +69,17 @@ struct Lyon {
             if (row.event == "astra.route" && row.reason == "PLAN_CHANGED" &&
                 fields.find(R"("route_check":"stop")") != fields.npos &&
                 fields.find(R"("action":1)") != fields.npos && fields.find(R"("expected_x_m":10)") != fields.npos &&
-                fields.find(R"("failed_action":3)") != fields.npos && fields.find(R"("conflict_x_m":-1)") != fields.npos)
-                measuredFirstStop = true;
+                fields.find(R"("failed_action":3)") != fields.npos && fields.find(R"("conflict_x_m":-1)") != fields.npos) {
+                const auto data = JsonObject::Parse(winrt::to_hstring(line)).GetNamedObject(L"data");
+                const auto observed = number(data, L"observation_id");
+                const auto conflict = data.HasKey(L"failed_action_observation") ?
+                    number(data, L"failed_action_observation") : observed;
+                if (observationLog.contains(observed) && observationLog.contains(conflict)) {
+                    failedActionObservation = conflict;
+                    measuredStopY = data.GetNamedNumber(L"actual_y_m");
+                    measuredFirstStop = observed;
+                }
+            }
             if (row.event == "astra.route" && row.reason == "PLAN_UNSAFE" &&
                 fields.find(R"("route_check":"release")") != fields.npos &&
                 fields.find(R"("astra_round":2)") != fields.npos &&
@@ -240,11 +256,14 @@ void fullPlanShiftsWithoutAskingAgain() {
     CHECK(calls == 1);
 }
 
-void laterObstructionIdentifiesTheFailedActionAfterStopping() {
+void laterObstructionIdentifiesTheFailedActionAfterStopping(bool superseded, bool logBacklogged = false) {
     Lyon yard;
     yard.request.attempt = yard.simulatedTime = 1000000;
-    std::atomic<unsigned> calls{};
+    const auto pipe = std::this_thread::get_id();
+    const double finalY = superseded ? -.09 : -.06;
+    std::atomic<unsigned> calls{}, stoppedUpdates{};
     std::atomic<bool> feedbackReceived{}, failedLaterAction{}, measuredStop{};
+    std::atomic<bool> watchStop{}, checkingConflict{}, releaseCheck{};
     ParkingSession session(yard.log, [&](std::string body) {
         if (++calls == 1) return actionsReply("full", {{1, {10, 0, 0}, 0}, {1, {12, 0, 0}, 0}, {-1, {}, 0}});
         const auto previous = planningInput(std::move(body)).GetNamedObject(L"previous");
@@ -265,17 +284,52 @@ void laterObstructionIdentifiesTheFailedActionAfterStopping() {
             return true;
         };
         measuredStop = matchesPose(L"expected", {10, 0, 0, 0}) &&
-            matchesPose(L"actual", {10, -.06, 0, 0}) &&
-            matchesPose(L"stop_error", {0, -.06, 0, 0});
+            matchesPose(L"actual", {10, finalY, 0, 0}) &&
+            matchesPose(L"stop_error", {0, finalY, 0, 0});
         feedbackReceived = true;
         return completed("stop");
-    }, [&] { return yard.simulatedTime.load(); });
+    }, [&] {
+        // The first stop sample begins the stationary check. Pause the worker
+        // before handling the second sample, which checks the remaining route.
+        if (watchStop && std::this_thread::get_id() != pipe && ++stoppedUpdates == 2) {
+            checkingConflict = true;
+            eventually([&] { return releaseCheck.load(); });
+        }
+        return yard.simulatedTime.load();
+    });
     authorize(yard, session);
     yard.obs.sample.engineGear = 1;
     driveDirection(yard, session, 1);
     yard.setStop(10, -.06);
     yard.scene.obstacles = {{{-1, 0, 0}, .4, 3}};
     yard.scene.occupiedCount = 1;
+    Id conflictObservation{}, stopObservation{};
+    if (superseded) {
+        watchStop = true;
+        yard.tick(session);
+        eventually([&] { return stoppedUpdates == 1; });
+        if (logBacklogged) {
+            yard.holdLogWrite = true;
+            CHECK(yard.log.record("heartbeat"));
+            eventually([&] { return yard.logHeld.load(); });
+            // Fill the ordinary slots while leaving the evidence reserve free.
+            while (yard.log.record("heartbeat")) {}
+        }
+        // The monitor logs a changed obstacle scene even before the worker
+        // decides whether it prevents the next action.
+        yard.capture(session, 0, false, logBacklogged);
+        eventually([&] { return checkingConflict.load(); });
+        conflictObservation = yard.observation;
+        yard.setStop(10, finalY);
+        yard.capture(session, 0, false);
+        stopObservation = yard.observation;
+        releaseCheck = true;
+        eventually([&] {
+            ++yard.request.seq;
+            return std::string_view(session.update(yard.request).status.reason.data()) == "PLAN_CHANGED";
+        });
+        yard.resumeLog = true;
+    }
     eventually([&] {
         const auto c = yard.tick(session);
         CHECK(!c.direction && !c.throttle && c.brake == 1);
@@ -283,7 +337,11 @@ void laterObstructionIdentifiesTheFailedActionAfterStopping() {
     });
     CHECK(failedLaterAction && calls == 2);
     CHECK(measuredStop);
-    eventually([&] { return yard.measuredFirstStop.load(); });
+    if (superseded) {
+        eventually([&] { return yard.measuredFirstStop == stopObservation; });
+        CHECK(yard.failedActionObservation == conflictObservation);
+        CHECK(std::abs(yard.measuredStopY - finalY) < 1e-6);
+    } else eventually([&] { return yard.measuredFirstStop.load(); });
 }
 
 void firstDirectionNeedsTheLatestWholeRouteCheck() {
@@ -1002,7 +1060,9 @@ int main() try {
     };
     run("release validated plan", validatesThenReleasesOnlyAfterGrant);
     run("full plan with shift", fullPlanShiftsWithoutAskingAgain);
-    run("later obstruction identifies the failed action after stopping", laterObstructionIdentifiesTheFailedActionAfterStopping);
+    run("later obstruction identifies the failed action after stopping", [] { laterObstructionIdentifiesTheFailedActionAfterStopping(false); });
+    run("rejected route links the superseding measured stop to the original conflict", [] { laterObstructionIdentifiesTheFailedActionAfterStopping(true); });
+    run("rejected route preserves both observations in the log reserve", [] { laterObstructionIdentifiesTheFailedActionAfterStopping(true, true); });
     run("first direction rechecks the full route against the newest observation", firstDirectionNeedsTheLatestWholeRouteCheck);
     run("stage with left deviation", [] { stageUsesMeasuredArrival(-1); });
     run("stage with right deviation", [] { stageUsesMeasuredArrival(1); });

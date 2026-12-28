@@ -105,7 +105,13 @@ $route.data | Add-Member -NotePropertyMembers @{
     astra_round=1; request_observation=10; observation_id=11; route_check='validate'
     target_id=2; failed_action=1; available_m=0.4; required_m=0.8; adopted=$false; reason='PRIVATE'
 }
-$review, $route | ForEach-Object { $_ | ConvertTo-Json -Depth 6 -Compress } |
+$stop = New-Event core 5 62 astra.route 44 | ConvertFrom-Json
+$stop.reason_code = 'PLAN_CHANGED'
+$stop.data | Add-Member -NotePropertyMembers @{
+    astra_round=1; request_observation=10; observation_id=12; route_check='stop'; target_id=2
+    action=1; failed_action=2; failed_action_observation=11; expected_y_m=0; actual_y_m=-0.09; error_y_m=-0.09
+}
+$review, $route, $stop | ForEach-Object { $_ | ConvertTo-Json -Depth 6 -Compress } |
     Add-Content -LiteralPath $core -Encoding Ascii
 $firstEnd = New-Event plugin 6 62 attempt.finished 44 | ConvertFrom-Json
 $firstEnd.reason_code = 'PLAN_UNSAFE'
@@ -119,13 +125,19 @@ $conflictingEnd.reason_code = 'CORE_LOST'
 $roundExport = & (Join-Path $Bin 'dockpilot-diag.exe') export 123 44
 $rows = $roundExport | ConvertFrom-Json
 $reply = ($rows | Where-Object event -eq 'astra.review').data
-$checkedRoute = ($rows | Where-Object event -eq 'astra.route').data
+$checkedRoute = ($rows | Where-Object { $_.event -eq 'astra.route' -and $_.data.route_check -eq 'validate' }).data
+$measuredStop = ($rows | Where-Object { $_.event -eq 'astra.route' -and $_.data.route_check -eq 'stop' }).data
 if ($LASTEXITCODE -or $roundExport -match 'PRIVATE' -or $reply.model -ne 'gpt-6.3-astra' -or
     $reply.actions[0].direction -ne -1 -or $reply.actions[0].trailer_y_m -ne 3 -or
     $reply.astra_round -ne 1 -or $reply.request_observation -ne $checkedRoute.request_observation -or
     $checkedRoute.observation_id -ne 11 -or $checkedRoute.failed_action -ne 1 -or
     $checkedRoute.available_m -ne 0.4 -or $checkedRoute.required_m -ne 0.8 -or $checkedRoute.adopted) {
     throw 'Lost or unsanitized Astra round evidence'
+}
+if ($measuredStop.astra_round -ne $reply.astra_round -or $measuredStop.request_observation -ne $reply.request_observation -or
+    $measuredStop.observation_id -ne 12 -or $measuredStop.failed_action_observation -ne 11 -or
+    $measuredStop.actual_y_m -ne -0.09 -or $measuredStop.error_y_m -ne -0.09 -or $measuredStop.failed_action -ne 2) {
+    throw 'Lost the rejected action or superseding measured stop in the exported attempt'
 }
 if ($rows[-1].result -ne 'unknown' -or $null -ne $rows[-1].final_reason) {
     throw 'Contradictory terminals cannot become a known outcome'
