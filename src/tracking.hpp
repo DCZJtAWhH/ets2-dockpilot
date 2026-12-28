@@ -150,10 +150,28 @@ inline bool profile(Route& route, const Scene& scene, double ageSeconds) {
     return !route.segments.empty();
 }
 
-inline double estimatedSegmentSeconds(const TravelSegment& leg, const Vehicle& v, int gear, double age) {
-    double seconds = v.stopSeconds + v.reactionDelay(age);
-    if (leg.direction * double(gear) <= 0)
-        seconds += double(Command::shiftTimeoutUs) / 1e6 * std::abs(double(gear) - leg.direction);
+class GearTiming {
+    int selected, engine;
+    bool separateDashboard;
+public:
+    explicit GearTiming(const Telemetry& t)
+        : selected(t.selectedGear()), engine(t.engineGear),
+          separateDashboard(t.dashboardSubscribed() && t.has(displayedGear)) {}
+
+    double shiftAndEngagementSeconds(int direction) {
+        const bool needsSelection = direction * double(selected) <= 0;
+        double intervals = separateDashboard && (needsSelection || direction * double(engine) <= 0) ? 1 : 0;
+        if (needsSelection)
+            intervals += std::abs(double(selected) - direction);
+        selected = direction;
+        // Each action ends under service brake. The automatic can disengage before the next action.
+        engine = 0;
+        return intervals * double(Command::shiftTimeoutUs) / 1e6;
+    }
+};
+
+inline double estimatedSegmentSeconds(const TravelSegment& leg, const Vehicle& v, GearTiming& gear, double age) {
+    double seconds = v.stopSeconds + v.reactionDelay(age) + gear.shiftAndEngagementSeconds(leg.direction);
     for (size_t i = 1; i < leg.knots.size(); ++i) {
         const auto& a = leg.knots[i - 1];
         const auto& b = leg.knots[i];

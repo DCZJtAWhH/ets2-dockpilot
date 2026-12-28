@@ -19,9 +19,18 @@ struct Lyon {
     std::set<Id> observationLog;
     std::atomic<bool> recorded{}, chosen{}, leaked{}, unknownUsage{}, sourceSaved{}, rejectedRound{}, stoppedRound{};
     std::atomic<Id> blockedObservation{};
-    std::atomic<bool> measuredFirstStop{}, releaseObstructionObserved{};
+    std::atomic<Id> measuredFirstStop{}, failedActionObservation{};
+    std::atomic<bool> supersededRecovery{}, limitedRecoveryLogged{};
+    std::atomic<unsigned> recognitionLimitLogs{};
+    std::atomic<double> measuredStopY{};
+    std::atomic<bool> releaseObstructionObserved{};
     std::atomic<unsigned> releaseObstructionLogs{};
+    std::atomic<bool> holdLogWrite{}, logHeld{}, resumeLog{};
     Log log{[this](std::string_view line) {
+        if (holdLogWrite.exchange(false)) {
+            logHeld = true;
+            eventually([&] { return resumeLog.load(); });
+        }
         if (line.find("private explanation") != line.npos || line.find("base64") != line.npos) leaked = true;
         if (line.find(R"("event":"observation")") != line.npos) {
             if (line.find(R"("axle_model":1)") != line.npos) sourceSaved = true;
@@ -38,6 +47,13 @@ struct Lyon {
             JsonApartment apartment;
             auto row = decode(line, "18");
             auto& fields = row.observation.fields;
+            if (row.event == "astra.review" && row.reason == "SUPERSEDED" &&
+                fields.find(R"("astra_round":2)") != fields.npos) supersededRecovery = true;
+            if (row.event == "astra.route" && row.reason == "RECOGNITION_LIMIT") {
+                if (fields.find(R"("required_m":)") != fields.npos && fields.find(R"("available_m":)") != fields.npos)
+                    limitedRecoveryLogged = true;
+                ++recognitionLimitLogs;
+            }
             if (row.reason == "ASTRA_UNAVAILABLE" &&
                 fields.find(R"("input_tokens":null)") != fields.npos &&
                 fields.find(R"("output_tokens":null)") != fields.npos &&
@@ -62,8 +78,17 @@ struct Lyon {
             if (row.event == "astra.route" && row.reason == "PLAN_CHANGED" &&
                 fields.find(R"("route_check":"stop")") != fields.npos &&
                 fields.find(R"("action":1)") != fields.npos && fields.find(R"("expected_x_m":10)") != fields.npos &&
-                fields.find(R"("failed_action":3)") != fields.npos && fields.find(R"("conflict_x_m":-1)") != fields.npos)
-                measuredFirstStop = true;
+                fields.find(R"("failed_action":3)") != fields.npos && fields.find(R"("conflict_x_m":-1)") != fields.npos) {
+                const auto data = JsonObject::Parse(winrt::to_hstring(line)).GetNamedObject(L"data");
+                const auto observed = number(data, L"observation_id");
+                const auto conflict = data.HasKey(L"failed_action_observation") ?
+                    number(data, L"failed_action_observation") : observed;
+                if (observationLog.contains(observed) && observationLog.contains(conflict)) {
+                    failedActionObservation = conflict;
+                    measuredStopY = data.GetNamedNumber(L"actual_y_m");
+                    measuredFirstStop = observed;
+                }
+            }
             if (row.event == "astra.route" && row.reason == "PLAN_UNSAFE" &&
                 fields.find(R"("route_check":"release")") != fields.npos &&
                 fields.find(R"("astra_round":2)") != fields.npos &&
@@ -176,7 +201,8 @@ std::string actionsReply(std::string_view kind, std::initializer_list<ParkingAct
         stop.SetNamedValue(L"articulation_rad", JsonValue::CreateNumberValue(action.articulation));
         list.Append(stop);
     }
-    proposal.SetNamedValue(L"actions", list);
+    if (kind == "hold") proposal.Remove(L"actions");
+    else proposal.SetNamedValue(L"actions", list);
     if (kind == "stage") {
         proposal.SetNamedValue(L"improvement", JsonValue::CreateStringValue(L"Increase adjustment space"));
         winrt::Windows::Data::Json::JsonArray recheck;
@@ -187,11 +213,13 @@ std::string actionsReply(std::string_view kind, std::initializer_list<ParkingAct
     return "data: " + winrt::to_string(event.Stringify()) + "\n\n";
 }
 
-JsonObject planningInput(std::string body) {
+JsonObject planningInput(std::string body, std::string* instructions = nullptr) {
     auto envelope = JsonObject::Parse(winrt::to_hstring(body));
     auto content = envelope.GetNamedArray(L"input").GetObjectAt(0).GetNamedArray(L"content");
     auto prompt = winrt::to_string(content.GetObjectAt(0).GetNamedString(L"text"));
-    return JsonObject::Parse(winrt::to_hstring(prompt.substr(prompt.find('\n') + 1)));
+    const auto end = prompt.find('\n');
+    if (instructions) *instructions = prompt.substr(0, end);
+    return JsonObject::Parse(winrt::to_hstring(prompt.substr(end + 1)));
 }
 
 void authorize(Lyon& yard, ParkingSession& session) {
@@ -240,11 +268,14 @@ void fullPlanShiftsWithoutAskingAgain() {
     CHECK(calls == 1);
 }
 
-void laterObstructionIdentifiesTheFailedActionAfterStopping() {
+void laterObstructionIdentifiesTheFailedActionAfterStopping(bool superseded, bool logBacklogged = false) {
     Lyon yard;
     yard.request.attempt = yard.simulatedTime = 1000000;
-    std::atomic<unsigned> calls{};
+    const auto pipe = std::this_thread::get_id();
+    const double finalY = superseded ? -.09 : -.06;
+    std::atomic<unsigned> calls{}, stoppedUpdates{};
     std::atomic<bool> feedbackReceived{}, failedLaterAction{}, measuredStop{};
+    std::atomic<bool> watchStop{}, checkingConflict{}, releaseCheck{};
     ParkingSession session(yard.log, [&](std::string body) {
         if (++calls == 1) return actionsReply("full", {{1, {10, 0, 0}, 0}, {1, {12, 0, 0}, 0}, {-1, {}, 0}});
         const auto previous = planningInput(std::move(body)).GetNamedObject(L"previous");
@@ -265,17 +296,52 @@ void laterObstructionIdentifiesTheFailedActionAfterStopping() {
             return true;
         };
         measuredStop = matchesPose(L"expected", {10, 0, 0, 0}) &&
-            matchesPose(L"actual", {10, -.06, 0, 0}) &&
-            matchesPose(L"stop_error", {0, -.06, 0, 0});
+            matchesPose(L"actual", {10, finalY, 0, 0}) &&
+            matchesPose(L"stop_error", {0, finalY, 0, 0});
         feedbackReceived = true;
         return completed("stop");
-    }, [&] { return yard.simulatedTime.load(); });
+    }, [&] {
+        // The first stop sample begins the stationary check. Pause the worker
+        // before handling the second sample, which checks the remaining route.
+        if (watchStop && std::this_thread::get_id() != pipe && ++stoppedUpdates == 2) {
+            checkingConflict = true;
+            eventually([&] { return releaseCheck.load(); });
+        }
+        return yard.simulatedTime.load();
+    });
     authorize(yard, session);
     yard.obs.sample.engineGear = 1;
     driveDirection(yard, session, 1);
     yard.setStop(10, -.06);
     yard.scene.obstacles = {{{-1, 0, 0}, .4, 3}};
     yard.scene.occupiedCount = 1;
+    Id conflictObservation{}, stopObservation{};
+    if (superseded) {
+        watchStop = true;
+        yard.tick(session);
+        eventually([&] { return stoppedUpdates == 1; });
+        if (logBacklogged) {
+            yard.holdLogWrite = true;
+            CHECK(yard.log.record("heartbeat"));
+            eventually([&] { return yard.logHeld.load(); });
+            // Fill the ordinary slots while leaving the evidence reserve free.
+            while (yard.log.record("heartbeat")) {}
+        }
+        // The monitor logs a changed obstacle scene even before the worker
+        // decides whether it prevents the next action.
+        yard.capture(session, 0, false, logBacklogged);
+        eventually([&] { return checkingConflict.load(); });
+        conflictObservation = yard.observation;
+        yard.setStop(10, finalY);
+        yard.capture(session, 0, false);
+        stopObservation = yard.observation;
+        releaseCheck = true;
+        eventually([&] {
+            ++yard.request.seq;
+            return std::string_view(session.update(yard.request).status.reason.data()) == "PLAN_CHANGED";
+        });
+        yard.resumeLog = true;
+    }
     eventually([&] {
         const auto c = yard.tick(session);
         CHECK(!c.direction && !c.throttle && c.brake == 1);
@@ -283,7 +349,11 @@ void laterObstructionIdentifiesTheFailedActionAfterStopping() {
     });
     CHECK(failedLaterAction && calls == 2);
     CHECK(measuredStop);
-    eventually([&] { return yard.measuredFirstStop.load(); });
+    if (superseded) {
+        eventually([&] { return yard.measuredFirstStop == stopObservation; });
+        CHECK(yard.failedActionObservation == conflictObservation);
+        CHECK(std::abs(yard.measuredStopY - finalY) < 1e-6);
+    } else eventually([&] { return yard.measuredFirstStop.load(); });
 }
 
 void firstDirectionNeedsTheLatestWholeRouteCheck() {
@@ -478,6 +548,127 @@ void changesDuringModelWait(bool accepted) {
     CHECK(!late.direction && !late.throttle && calls == 2);
     if (accepted) CHECK(late.stop && late.status.phase == Phase::accepted);
     else CHECK(!late.seq);
+}
+
+enum class RecognitionOutcome { hold, accepted, corrected, noProgress, retryAfterRejection };
+
+void missedRecognitionReplansFromMeasuredStop(RecognitionOutcome outcome) {
+    const bool accepted = outcome == RecognitionOutcome::accepted;
+    const bool corrected = outcome == RecognitionOutcome::corrected;
+    const bool exhausted = outcome == RecognitionOutcome::noProgress;
+    const bool retry = outcome == RecognitionOutcome::retryAfterRejection;
+    const double expectedX = exhausted ? -.20 : 0;
+    const double actualX = exhausted ? -.22 : .02;
+    Lyon yard;
+    yard.request.attempt = yard.simulatedTime = 1000000;
+    yard.setStop(2);
+    const auto attempted = yard.request.attempt;
+    std::atomic<unsigned> calls{};
+    std::atomic<bool> waiting{}, release{}, retryHasRecoveryLimit{};
+    double initialBudget{};
+    ParkingSession session(yard.log, [&](std::string body) {
+        std::string instructions;
+        const auto input = planningInput(std::move(body), &instructions);
+        const bool hasRecoveryLimit = instructions.find("The game has not recognized this stop.") != instructions.npos;
+        const auto budget = input.GetNamedNumber(L"remaining_s");
+        if (++calls == 1) {
+            CHECK(!hasRecoveryLimit);
+            initialBudget = budget;
+            return actionsReply("full", {{-1, {expectedX, 0, 0}, 0}});
+        }
+        CHECK(input.GetNamedNumber(L"target_id") == 1 && budget > 0 && initialBudget - budget >= .75);
+        const auto previous = input.GetNamedObject(L"previous");
+        CHECK(previous.GetNamedString(L"result") == L"rejected");
+        if (retry && calls == 3) {
+            const auto reason = previous.GetNamedString(L"reason");
+            CHECK(reason == L"PLAN_NODE_LIMIT" || reason == L"NO_SAFE_PLAN" || reason == L"PLAN_UNSAFE");
+            CHECK(input.Size() == 23);
+            retryHasRecoveryLimit = hasRecoveryLimit &&
+                instructions.find("within arrival.longitudinal_m of travel") != instructions.npos;
+            return actionsReply("hold", {});
+        }
+        if (exhausted && calls == 3) {
+            CHECK(previous.GetNamedString(L"reason") == L"RECOGNITION_LIMIT");
+            CHECK(previous.GetNamedNumber(L"required_m") > previous.GetNamedNumber(L"available_m"));
+            return actionsReply("stage", {{1, {-.02, .06, 0}, 0}});
+        }
+        CHECK(calls == 2);
+        CHECK(previous.GetNamedString(L"reason") == L"NOT_RECOGNIZED" && previous.GetNamedNumber(L"action") == 1);
+        const auto expected = previous.GetNamedArray(L"expected");
+        const auto actual = previous.GetNamedArray(L"actual");
+        const auto error = previous.GetNamedArray(L"stop_error");
+        CHECK(expected.GetNumberAt(0) == expectedX && expected.GetNumberAt(1) == 0);
+        CHECK(std::abs(actual.GetNumberAt(0) - actualX) < 1e-6 && std::abs(actual.GetNumberAt(1) - .06) < 1e-6);
+        CHECK(std::abs(error.GetNumberAt(0) - (actualX - expectedX)) < 1e-6 &&
+              std::abs(error.GetNumberAt(1) - .06) < 1e-6);
+        waiting = true;
+        if (accepted || corrected) eventually([&] { return release.load(); });
+        if (exhausted) return actionsReply("full", {{1, {.23, .06, 0}, 0}});
+        // The requested SDK point is in the yard, but its stopped trailer overhangs the boundary.
+        if (retry) return actionsReply("stage", {{1, {4, 31.5, 0}, 0}});
+        if (accepted || corrected) return actionsReply("full", {{1, {.22, .06, 0}, 0}});
+        return actionsReply("hold", {});
+    }, [&] { return yard.simulatedTime.load(); });
+    authorize(yard, session);
+    yard.obs.sample.engineGear = -1;
+    driveDirection(yard, session, -1);
+    yard.setStop(actualX, .06);
+    auto checkHold = [&](const Command& command) {
+        CHECK(!command.direction && !command.throttle && command.brake == 1 && command.authorization == attempted);
+    };
+    eventually([&] {
+        const auto command = yard.tick(session);
+        if (command.stop) throw std::runtime_error(command.status.reason.data());
+        if (std::string_view(command.status.reason.data()) != "ALIGNED") return false;
+        checkHold(command);
+        return true;
+    });
+    eventually([&] {
+        const auto command = yard.tick(session);
+        checkHold(command);
+        if (command.stop) throw std::runtime_error(command.status.reason.data());
+        return std::string_view(command.status.reason.data()) == "NOT_RECOGNIZED";
+    });
+    for (int frame = 0; frame < 3; ++frame) {
+        const auto command = yard.tick(session, 0, true);
+        checkHold(command);
+        CHECK(!command.stop && calls == 1);
+    }
+    eventually([&] {
+        const auto command = yard.tick(session);
+        checkHold(command);
+        return waiting.load();
+    });
+    if (accepted) {
+        yard.obs.accepted = true;
+        yard.obs.prompt = "acceptance";
+        const auto command = yard.tick(session);
+        release = true;
+        checkHold(command);
+        CHECK(command.stop && command.status.phase == Phase::accepted);
+        CHECK(command.status.firstAcceptance > yard.request.firstMotion);
+    } else if (corrected) {
+        yard.obs.sample.engineGear = 1;
+        release = true;
+        driveDirection(yard, session, 1);
+        yard.setStop(.22, .06);
+    }
+    eventually([&] {
+        const auto command = yard.tick(session);
+        checkHold(command);
+        if (!command.stop) return false;
+        if (accepted) {
+            CHECK(command.status.phase == Phase::accepted);
+            return yard.supersededRecovery.load();
+        }
+        CHECK(command.status.phase == Phase::incomplete);
+        CHECK(std::string_view(command.status.reason.data()) ==
+            (exhausted ? "NO_PROGRESS" : corrected ? "NOT_RECOGNIZED" : "ASTRA_STOP"));
+        return true;
+    });
+    CHECK(calls == (exhausted || retry ? 3u : 2u) && session.attempt() == attempted);
+    if (retry) CHECK(retryHasRecoveryLimit);
+    if (exhausted) eventually([&] { return yard.limitedRecoveryLogged && yard.recognitionLimitLogs == 2; });
 }
 
 void modelWaitExpiresWithinOriginalAttempt() {
@@ -1002,7 +1193,9 @@ int main() try {
     };
     run("release validated plan", validatesThenReleasesOnlyAfterGrant);
     run("full plan with shift", fullPlanShiftsWithoutAskingAgain);
-    run("later obstruction identifies the failed action after stopping", laterObstructionIdentifiesTheFailedActionAfterStopping);
+    run("later obstruction identifies the failed action after stopping", [] { laterObstructionIdentifiesTheFailedActionAfterStopping(false); });
+    run("rejected route links the superseding measured stop to the original conflict", [] { laterObstructionIdentifiesTheFailedActionAfterStopping(true); });
+    run("rejected route preserves both observations in the log reserve", [] { laterObstructionIdentifiesTheFailedActionAfterStopping(true, true); });
     run("first direction rechecks the full route against the newest observation", firstDirectionNeedsTheLatestWholeRouteCheck);
     run("stage with left deviation", [] { stageUsesMeasuredArrival(-1); });
     run("stage with right deviation", [] { stageUsesMeasuredArrival(1); });
@@ -1011,6 +1204,21 @@ int main() try {
     run("three attempts with unresolved conflict", repeatedRejectionStopsOneAttempt);
     run("authorization revoked while replanning", [] { changesDuringModelWait(false); });
     run("acceptance while replanning", [] { changesDuringModelWait(true); });
+    run("unrecognized final stop replans with measured feedback", [] {
+        missedRecognitionReplansFromMeasuredStop(RecognitionOutcome::hold);
+    });
+    run("acceptance preempts final stop replanning", [] {
+        missedRecognitionReplansFromMeasuredStop(RecognitionOutcome::accepted);
+    });
+    run("one measured parking correction may move without earning success", [] {
+        missedRecognitionReplansFromMeasuredStop(RecognitionOutcome::corrected);
+    });
+    run("long and staged corrections exhaust the original recovery limit without motion", [] {
+        missedRecognitionReplansFromMeasuredStop(RecognitionOutcome::noProgress);
+    });
+    run("recognition constraint persists after a failed recovery plan", [] {
+        missedRecognitionReplansFromMeasuredStop(RecognitionOutcome::retryAfterRejection);
+    });
     run("model wait exhausts the attempt budget", modelWaitExpiresWithinOriginalAttempt);
     run("obstacle hold and display countdown", obstacleNoticeUsesFreshObservationAndActualDisplay);
     run("settled obstruction replans without bypassing the displayed countdown", [] { settledObstructionReplansWithinTheSameHold(false); });

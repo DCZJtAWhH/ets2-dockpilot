@@ -15,7 +15,19 @@ inline const dp::Vehicle lyonVehicle{3.824060, .460763, 7, .6, .8, .12, .15, .85
     {{false, 3, 0, 2, 1.25}, {false, 0, 0, 2, 1}, {true, 2, 0, 6, 1.25}}, .35, .5, dp::Command::lifetimeSeconds,
     dp::AxleResponse{1, -.5, -.2, .4, .45, .35, .04, .08}};
 
-inline void lyonCalibration(const std::filesystem::path& root, std::string_view scenario) {
+inline constexpr dp::Box lyonYard{{0, -15, 0}, 21, 25};
+inline constexpr dp::Box lyonProbeYard{{0, -22, 0}, 72, 33};
+inline constexpr double lyonIntrusion = .15;
+
+inline dp::Box lyonSafetyYard(bool wide, double age = .02) {
+    auto yard = wide ? lyonProbeYard : lyonYard;
+    const auto reserve = lyonIntrusion * (lyonVehicle.reactionDelay(age) + lyonVehicle.stopSeconds);
+    yard.halfLength -= reserve;
+    yard.halfWidth -= reserve;
+    return yard;
+}
+
+inline void lyonCalibration(const std::filesystem::path& root, std::string_view scenario, bool wide) {
     auto folder = root / "calibration" / "1";
     std::filesystem::create_directories(folder);
     std::ofstream(folder.parent_path() / "catalog.txt")
@@ -27,23 +39,31 @@ inline void lyonCalibration(const std::filesystem::path& root, std::string_view 
     }
     // Independent synthetic ground landmarks. Longitudinally, y_px=121.5
     // maps to the bay centre and successive pixels span 0.12 metres.
+    const auto yard = wide ? lyonProbeYard : lyonYard;
     std::ofstream(folder / "world.txt") << R"(1 7 1.62.0.65535 lyon tradeaux vehicle.volvo.fh_2024 vehicle.scs.box 0 0
 3.824060 .460763 7 6 0
 .6 .8 .12 .15 .85 1.15 .1
 1 10000 .35 .5
 3 0 3 0 2 1.25  0 0 0 2 1  1 2 0 6 1.25
-0 -15 21 25
-)" << (scenario == "parking_astra_reject" ? "1 0 -20 0 21 .2\n" :
+)" << std::format("{} {} {} {}\n", yard.center.x, yard.center.y, yard.halfLength, yard.halfWidth)
+   << (scenario == "parking_astra_reject" ? "1 0 -20 0 21 .2\n" :
        scenario == "parking_astra_narrow" ? "2 -2.5 -24 0 .2 15 2.5 -24 0 .2 15\n" : "0\n")
-   << R"(1 1 0 0 -1.5707963267948966 0 7.38 2.55 1.20 1.65
+   // The wider synthetic projection preserves the painted frame's centre and
+   // heading while keeping every unmodified recorded start inside surveyed ground.
+   << (wide ? R"(1 1 0 0 -1.5707963267948966 0 9.225 7.91 3.70 2.1
+1 1920 1080
+280 20 -72.8 15.225
+1510 20 99.4 15.225
+1510 560 99.4 -65.775
+280 560 -72.8 -65.775
+)" : R"(1 1 0 0 -1.5707963267948966 0 7.38 2.55 1.20 1.65
 1 1920 1080
 310 20 -22.05 12.18
 1290 20 22.05 12.18
 1290 560 22.05 -52.62
 310 560 -22.05 -52.62
-80 80 80 8 0.15
-AXLE1 1 -.5 -.2 .4 .45 .35 .04 .08 -5.065781 1.541647 2.857392 4.622883 .82 .00001
-)";
+)") << "80 80 80 8 " << lyonIntrusion
+   << "\nAXLE1 1 -.5 -.2 .4 .45 .35 .04 .08 -5.065781 1.541647 2.857392 4.622883 .82 .00001\n";
     std::ofstream(folder / "parking.txt") << "1 -.6 -.3 0 .3 .6 .175";
 }
 

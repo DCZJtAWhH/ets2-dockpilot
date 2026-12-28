@@ -102,6 +102,7 @@ class Display {
         if (reason == "UNSUPPORTED_BUILD") return L"当前游戏版本尚未适配";
         if (reason == "UNSUPPORTED") return L"当前游戏与标定组合未经验证";
         if (reason == "NOT_RECOGNIZED") return L"游戏尚未认可停靠";
+        if (reason == "RECOGNITION_LIMIT") return L"微调方案超出限制";
         if (reason == "CONTACT_RISK") return L"无法排除碰撞";
         if (reason == "OLD_PROMPT") return L"无法确认提示属于本次停车";
         if (reason == "NOT_READY") return L"请核对车组、任务和停车条件";

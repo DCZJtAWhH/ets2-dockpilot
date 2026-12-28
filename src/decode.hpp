@@ -203,7 +203,7 @@ inline Row decode(std::string_view line, std::string_view run) {
         "PLAN_OBSERVATION", "PLAN_IDENTITY", "PLAN_ACTION", "PLAN_NODE_LIMIT", "PLAN_UNSAFE",
         "STAGE_NO_SPACE", "STAGE_REACHED", "ACTION_STOPPED", "NOT_STOPPED", "PLAN_CHANGED",
         "AUTHORIZATION_REVOKED", "REAR_AXLE_LIMIT",
-        "LOCAL_OVERRIDE", "REFINING", "NOT_RECOGNIZED", "CONTACT_RISK", "OLD_PROMPT", "LOW_RATE", "UNSUPPORTED_BUILD"};
+        "LOCAL_OVERRIDE", "REFINING", "NOT_RECOGNIZED", "RECOGNITION_LIMIT", "CONTACT_RISK", "OLD_PROMPT", "LOW_RATE", "UNSUPPORTED_BUILD"};
     auto json = JsonObject::Parse(winrt::to_hstring(line));
     auto text = [&](const wchar_t* key) { return winrt::to_string(json.GetNamedString(key)); };
     auto data = json.GetNamedObject(L"data");
@@ -257,6 +257,7 @@ inline Row decode(std::string_view line, std::string_view run) {
             {L"request_observation", L"view", L"astra_us", L"input_tokens", L"output_tokens", L"suggestion",
              L"verified_corners", L"observation_id", L"target_id", L"plan_id", L"first_direction", L"search_stage",
              L"astra_round", L"captured_us", L"plan_kind", L"action_count", L"validation_us", L"failed_action",
+             L"failed_action_observation",
              L"available_m", L"required_m", L"conflict_x_m", L"conflict_y_m", L"action", L"direction",
              L"expected_x_m", L"expected_y_m", L"expected_rad", L"expected_articulation_rad",
              L"actual_x_m", L"actual_y_m", L"actual_rad", L"actual_articulation_rad",

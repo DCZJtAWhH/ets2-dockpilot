@@ -9,6 +9,7 @@
 #include <map>
 #include <tlhelp32.h>
 #include <bit>
+#include <charconv>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -620,7 +621,18 @@ void preload(const fs::path& root) {
     CHECK(log.find("profile.loaded") == log.rfind("profile.loaded"));
 }
 
-void parkWithAstra(const fs::path& root, ParkingSignals& signals, std::string_view scenario) {
+dp::Id observationIn(std::string_view row, std::string_view field) {
+    const auto pos = row.find(field);
+    CHECK(pos != row.npos);
+    const auto end = row.data() + row.size();
+    dp::Id value{};
+    const auto [parsed, error] = std::from_chars(row.data() + pos + field.size(), end, value);
+    CHECK(error == std::errc{} && parsed < end && value);
+    return value;
+}
+
+void parkWithAstra(const fs::path& root, ParkingSignals& signals, std::string_view scenario,
+                   const std::optional<fixture::LyonProbe>& probe) {
     signals.lyon.set();
     if (scenario == "parking_astra_adjacent") signals.alternateView.set();
     if (scenario == "parking_astra_unknown") signals.blocked.set();
@@ -655,12 +667,12 @@ void parkWithAstra(const fs::path& root, ParkingSignals& signals, std::string_vi
     double minimum = INFINITY;
     dp::Scene safety;
     safety.vehicle = fixture::lyonVehicle;
-    safety.yard = {{0,-15,0}, 20.883,24.883};
+    safety.yard = fixture::lyonSafetyYard(probe.has_value());
     if (rejected) safety.obstacles.push_back({{0,-20,0}, 21,.2});
     if (scenario == "parking_astra_narrow")
         safety.obstacles = {{{-2.5,-24,0}, .2,15}, {{2.5,-24,0}, .2,15}};
     while (messages.find("attempt.finished") == std::string::npos) {
-        if (GetTickCount64() - start >= 55000)
+        if (GetTickCount64() - start >= (probe ? 183000u : 55000u))
             throw std::runtime_error("native simulation did not terminate\n" + messages);
         Sleep(20);
         const auto now = GetTickCount64();
@@ -703,8 +715,9 @@ void parkWithAstra(const fs::path& root, ParkingSignals& signals, std::string_vi
             return readLogs(root, "core-").find("SUPERSEDED") != std::string::npos;
         });
     }
-    const bool modelHeld = stressed && messages.find("attempt.finished ASTRA_STOP") != messages.npos;
-    const bool recordedRefused = recorded && modelHeld && messages.find("authorization.granted") == messages.npos;
+    const bool modelHeld = (stressed || probe) && messages.find("attempt.finished ASTRA_STOP") != messages.npos;
+    const bool recordedRefused = (recorded || probe) && modelHeld &&
+        messages.find("authorization.granted") == messages.npos;
     const auto terminal = rejected || modelHeld ? "ASTRA_STOP" : disconnect ? "ASTRA_UNAVAILABLE" :
         late ? "EXIT" : scenario == "parking_astra_adjacent" ? "ASTRA_VIEW_UNAVAILABLE" :
         scenario == "parking_astra_unknown" ? "BLOCKED" : "COMPLETED";
@@ -717,7 +730,9 @@ void parkWithAstra(const fs::path& root, ParkingSignals& signals, std::string_vi
         CHECK(messages.find("authorization.granted") != messages.npos &&
               messages.find("authorization.granted") == messages.rfind("authorization.granted"));
         if (recordedStage) CHECK(modelHeld && directions == std::vector{1});
-        else if (multi) CHECK((directions == std::vector{1, -1, 1, -1}));
+        else if (probe && probe->staged) {
+            CHECK((directions == std::vector{1, -1} || (modelHeld && directions == std::vector{1})));
+        } else if (multi) CHECK((directions == std::vector{1, -1, 1, -1}));
         else if (side || scenario == "parking_astra_shift") CHECK((directions == std::vector{1, -1}));
         else CHECK(directions == std::vector{-1});
         if (side) {
@@ -733,7 +748,12 @@ void parkWithAstra(const fs::path& root, ParkingSignals& signals, std::string_vi
     unsigned calls{};
     for (size_t pos = 0; (pos = logs.find(R"("event":"astra.review")", pos)) != logs.npos; ++pos) ++calls;
     if (recorded && modelHeld) CHECK(calls == 2 || calls == 3);
-    else CHECK(calls == expectedCalls);
+    else if (probe) {
+        CHECK(calls == (probe->staged ? 2u : 1u) + unsigned(modelHeld) ||
+              (probe->staged && modelHeld && calls == 2));
+        if (probe->staged && calls == 3)
+            CHECK(logs.find(R"("reason_code":"STAGE_REACHED")") != logs.npos);
+    } else CHECK(calls == expectedCalls);
     if (side || recordedStage) CHECK(logs.find(R"("reason_code":"STAGE_REACHED")") != logs.npos);
     if (scenario == "parking_astra_adjacent")
         CHECK(logs.find(R"("arc_reason":"multiple_outlines")") != logs.npos);
@@ -742,18 +762,36 @@ void parkWithAstra(const fs::path& root, ParkingSignals& signals, std::string_vi
         CHECK(logs.find(R"("reason_code":"SATURATION")") != logs.npos);
     const auto& endpoint = plant.rig.trailer;
     const auto shifts = directions.empty() ? 0 : directions.size() - 1;
+    const auto placement = probe ? std::format(R"(,"start_observation":{},"strategy":"{}")",
+        probe->start.observation, probe->staged ? "staged" : "full") : std::string{};
     const auto result = std::format(
-        R"({{"source":"native_transport_double","scenario":"{}","elapsed_ms":{},"requests":{},"shifts":{},"minimum_static_clearance_m":{},"distance_m":{},"final_error_m":{},"final_heading_error_rad":{},"terminal":"{}"}})",
+        R"({{"source":"native_transport_double","scenario":"{}","elapsed_ms":{},"requests":{},"shifts":{},"minimum_static_clearance_m":{},"distance_m":{},"final_error_m":{},"final_heading_error_rad":{},"terminal":"{}"{}}})",
         scenario, previous - start, calls, shifts, minimum, plant.distance,
-        std::hypot(endpoint.x, endpoint.y), std::abs(dp::wrap(endpoint.angle - fixture::heading)), terminal);
-    std::ofstream(root / "astra-summary.json") << result << '\n';
+        std::hypot(endpoint.x, endpoint.y), std::abs(dp::wrap(endpoint.angle - fixture::heading)), terminal, placement);
     std::ofstream rounds(root / "astra-rounds.jsonl");
     std::istringstream rows(logs);
     std::string row;
-    while (std::getline(rows, row))
-        if (row.find(R"("event":"astra.review")") != row.npos || row.find(R"("event":"astra.route")") != row.npos)
-            rounds << row << '\n';
+    dp::Id arrivedObservation{};
+    while (std::getline(rows, row)) {
+        const bool review = row.find(R"("event":"astra.review")") != row.npos;
+        if (!review && row.find(R"("event":"astra.route")") == row.npos) continue;
+        if (probe && probe->staged) {
+            if (!review && row.find(R"("reason_code":"STAGE_REACHED")") != row.npos) {
+                arrivedObservation = observationIn(row, R"("observation_id":)");
+            } else if (review && arrivedObservation) {
+                CHECK(observationIn(row, R"("request_observation":)") > arrivedObservation);
+                arrivedObservation = 0;
+            }
+        }
+        rounds << row << '\n';
+    }
+    CHECK(!arrivedObservation);
+    rounds.close();
     CHECK(rounds.good());
+    std::ofstream summary(root / "astra-summary.json");
+    summary << result << '\n';
+    summary.close();
+    CHECK(summary.good());
     std::cout << result << '\n';
 }
 
@@ -934,14 +972,16 @@ int main(int argc, char** argv) try {
     auto plugin = root / "dockpilot.dll";
     parking = scenario.starts_with("parking_");
     astraParking = scenario.starts_with("parking_astra_");
+    const auto probe = fixture::lyonProbe(scenario);
     if (astraParking) {
         const int angleSide = scenario == "parking_astra_oblique_left" ? 1 :
                               scenario == "parking_astra_oblique_right" ? -1 : 0;
-        if (scenario.starts_with("parking_astra_recorded"))
+        if (probe) lyon.emplace(fixture::LyonPlant::fromRecordedStart(probe->start));
+        else if (scenario.starts_with("parking_astra_recorded"))
             lyon.emplace(fixture::LyonPlant::fromRecordedStart(lyonStarts.back()));
         else if (scenario == "parking_astra_saturation") lyon.emplace(11, .6, .10, .04);
         else lyon.emplace(5, angleSide * .15, angleSide * .03);
-        fixture::lyonCalibration(root, scenario);
+        fixture::lyonCalibration(root, scenario, probe.has_value());
     }
     bool simulatedView = parking && scenario != "parking_reject";
     if (scenario == "parking_catalog" || scenario == "parking_preload" || scenario == "parking_unwritable" ||
@@ -1243,7 +1283,7 @@ int main(int argc, char** argv) try {
             ParkingSignals signals{GetCurrentProcessId()};
             if (scenario == "parking_camera") signals.alternateView.set();
             if (astraParking) {
-                try { parkWithAstra(root, signals, scenario); }
+                try { parkWithAstra(root, signals, scenario, probe); }
                 catch (const std::exception&) {
                     std::ofstream(root / "astra-failure.txt") << scenario << '\n' << messages;
                     throw;

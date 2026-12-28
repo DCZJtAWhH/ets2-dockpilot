@@ -231,7 +231,7 @@ class Maneuver {
                 std::chrono::duration<double>(Clock::now() - tick.started).count();
             return seconds + attemptSeconds < double(timeLimit) / 1e6;
         };
-        int gear = tick.t.engineGear;
+        GearTiming gear(tick.t);
         if (progressAlong) {
             auto& path = suffix.front().knots;
             auto next = std::ranges::upper_bound(path, *progressAlong + 1e-6, {}, &Knot::s);
@@ -256,7 +256,6 @@ class Maneuver {
             if (!profile(leg, tick.scene, tick.age, minimum, &conflict)) return failedAt(tick, index, std::move(conflict));
             seconds += estimatedSegmentSeconds(leg, v, gear, tick.age);
             if (!withinBudget()) return failedAt(tick, index);
-            gear = leg.direction;
         }
         const bool validEnd = stage ? hasAdjustmentSpace(tick.scene, suffix.back().knots.back(), tick.age)
                                     : atTarget(rig, tick.scene.target, v.arrival);
