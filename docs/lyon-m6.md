@@ -1,12 +1,39 @@
 # 里昂 Tradeaux 单场验证记录
 
-[任务 #20](https://github.com/DCZJtAWhH/ets2-dockpilot/issues/20) 依照[实机验收清单第 3 节](real-game-acceptance.md)记录。**尚未实机验收。** 正式允许清单仍为空，DLL 仍拒绝末轴可转向车组。没有部署候选包、发送真实画面或控制游戏。
+[任务 #42](https://github.com/DCZJtAWhH/ets2-dockpilot/issues/42) 依照[实机验收清单第 3 节](real-game-acceptance.md)记录。**首场正式入库尚未验收。** 正式允许清单仍为空。下表统计候选包的正式尝试。实机输入试跑另见下节。
 
 | 真实任务 | 次数 | 证据 |
 | --- | ---: | --- |
 | 发起入库 | 0 | 无运行编号或尝试编号 |
 | 成功 | 0 | 无 |
 | 失败 | 0 | 无 |
+
+## 2026-12-28 至 29 实机输入试跑
+
+在 ETS2 1.62.4.2 的里昂 Tradeaux 医用疫苗任务中，加载「停车-场地勘察」，现场拍到当前停车框的六个白色弧角。临时脚本在游戏前台发送键盘输入，读取只读 SDK 录制中的实时位姿、挡位、速度和驻车状态，跟踪同一货场既有手动入库的参考路线。该试跑没有部署正式驾驶候选包。
+
+| 实机操作 | 结果 |
+| --- | --- |
+| 直倒摆位 | 牵引车后轴净位移 1.63 m，采到的峰值速度为 1.79 km/h。末帧车速约 0.004 m/s，驻车制动生效。 |
+| 连续多阶段 | 一次启动完成前进摆位、倒车、再次前拉，每段结束均核实驻车。第四段继续倒车时，牵引车距参考点 0.04 m，挂车偏离约 1.36 m，脚本触发制动并驻车。该轮采到的峰值速度为 2.58 km/h。 |
+| 夜间改正 | 独立前拉后挂车 SDK 参考点距预期约 0.06 m。牵引车仍偏离约 1.70 m，脚本在下一倒车段起步前中止。 |
+| 夜间复测 | 游戏时间 21:54 的录制有 353 条遥测样本。23:43 的录制有 80 条，末帧挂接和挂车位姿可读，挂车型号字段为空。身份核验失败的尝试保持停车。 |
+
+游戏未给出停靠认可。白天全景与夜间外部画面都保留了停车框或边界标记，夜间未被车灯照到的路沿和障碍更难辨认。两批画面的镜头、车组位置和照明不同，无法比较识别率或确定型号缺失原因。夜间复测应固定同一停车位、停姿和镜头，配对采集日间与不同夜间灯光的画面和遥测，记录完整框识别、误锁与障碍漏检。原始画面、录制和逐帧轨迹留在采样机。
+
+### 导出手动参考路线
+
+在有本机录制 `12258056496` 的机器上，从仓库根目录运行。输出包括每段方向、参考行程、牵引车后轴与挂车 SDK 参考点的位姿。坐标沿用里昂勘测原点。路线用于离线对照，停靠认可仍按本次任务的游戏提示独立核验。
+
+```powershell
+New-Item -ItemType Directory -Force build/lyon-field-review | Out-Null
+& ./build/vs/Release/dockpilot-replay.exe calibrate 12258056496 calibration/surveys/lyon-tradeaux.json |
+    Set-Content -Encoding UTF8 build/lyon-field-review/reference.jsonl
+if ($LASTEXITCODE -ne 0) { throw 'Replay failed' }
+python tools/lyon-route.py build/lyon-field-review/reference.jsonl --first 905 --last 4099 |
+    Set-Content -Encoding UTF8 build/lyon-field-review/approach.json
+if ($LASTEXITCODE -ne 0) { throw 'Route export failed' }
+```
 
 ## 离线证据
 
